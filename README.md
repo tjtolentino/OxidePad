@@ -4,27 +4,11 @@ OxidePad is a fast, minimal, GPU-accelerated tabbed notepad replacement built in
 
 ## Features
 
-- **Clean, Consolidated Menu UI**: Minimal top menu bar (`File`, `Edit`, `View`, `Help`) with custom vector notepad branding (`assets/oxidepad.svg` and `assets/oxidepad.ico` embedded as the native Windows executable, titlebar, and taskbar icon), crisp monospace canvas, and compact status bar.
-  - **File Menu**: `New Tab`, `Open...`, **`Recent Files ▸`** submenu (with one-click reopen and `Clear Recent Files`), `Save`, `Save As...`, `Autosave`, `Close Tab`, `Reopen Closed Tab`, `Exit`.
-  - **Edit Menu**: `Undo`, `Redo`, `Cut`, `Copy`, `Paste`, `Select All`, `Duplicate Line`, `Delete Line` (`Ctrl+Shift+K`), `Find...`, `Replace...`, `Go to Line...`.
-  - **View Menu**: `Word Wrap`, `Line Numbers`, **`Tab Position ▸`** submenu (`Top`, `Left`, `Right`), **`Themes ▸`** submenu (dynamically loaded from `plugins\themes\`), **`Font Family ▸`** submenu (auto-discovers installed system & coding fonts), **`Font Size ▸`** submenu (`10`–`32` pt presets + Zoom In/Out/Reset), and `Reload Plugins`.
-  - **Help Menu**: **`About OxidePad`** (`F1` — displays app name, version, `"Created by Ozom + AI"`, and a clickable link to `https://github.com/tjtolentino/OxidePad`).
-- **Right-Click Editor Context Menu**: Right-click anywhere in the editor (preserving active text selections) for quick access to `Cut`, `Copy`, `Paste`, `Delete`, `Delete Line`, `Duplicate Line`, `UPPERCASE`, `lowercase`, `Sort Lines`, `Trim Trailing Whitespace`, `Undo`, `Redo`, and `Select All`.
-- **Top, Left, or Right Tabs**: Move the tab bar between **Top** (horizontal strip), **Left** (vertical sidebar), or **Right** (vertical sidebar) from `View` or cycle with `Ctrl+Shift+T`.
-- **100% Plugin-Driven Themes (`plugins\themes\`)**:
-  - Themes are loaded dynamically from `.toml` files in `./plugins/themes/` (and `%LOCALAPPDATA%\OxidePad\plugins\themes\`).
-  - Ships with **Oxide Dark**, **Oxide Light**, **Nord**, and **Paper Light**; switch anytime via `View` or cycle with `Ctrl+Shift+L`.
-- **100% Plugin-Driven Syntax Highlighting (`plugins\syntax\`)**:
-  - All code languages live as external `.toml` plugin definitions in `./plugins/syntax/` (and `%LOCALAPPDATA%\OxidePad\plugins\syntax\`) rather than being hardcoded into the binary.
-  - Ships with 14 language plugins: **Rust**, **Python**, **JavaScript / TypeScript**, **JSON**, **TOML / INI**, **YAML**, **Markdown**, **HTML / XML**, **CSS**, **C / C++**, **SQL**, **Shell / PowerShell**, **Go**, and **Dockerfile**.
-  - Hot-reload both syntax and theme plugins at runtime via `View -> Reload Plugins`.
-- **Crash-Safe Autosave & Session Restore**:
-  - Periodically autosaves open tabs and session state every 3 seconds using atomic file replacement.
-  - Scratch (`Untitled`) tabs persist automatically across restarts without prompting.
-- **Essential Notepad Productivity**:
-  - Undo / Redo (`Ctrl+Z` / `Ctrl+Y`), Auto-indent, Block Indent / Unindent (`Tab` / `Shift+Tab`), Duplicate Line (`Ctrl+D`).
-  - Inline Find (`Ctrl+F`), Find & Replace (`Ctrl+H`) with case-sensitivity toggle and live match highlights, and Go to Line (`Ctrl+G`).
-  - Word Wrap (`Alt+Z`), Line Numbers toggle, `CRLF` / `LF` line-ending preservation & toggle, Font Zoom (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`), and Reopen Closed Tab (`Ctrl+Shift+W`).
+- **GPU-Accelerated, Minimal UI**: Powered by Zed's GPUI framework for responsive rendering in a clean, distraction-free workspace.
+- **Flexible Tabbed Workspace**: Position tabs on the **Top**, **Left**, or **Right**, with recent-file history and closed-tab restoration.
+- **Plugin-Driven Syntax Highlighting**: All language definitions live externally in `plugins\syntax\*.toml` (14 languages included) and can be extended or hot-reloaded without recompiling.
+- **Plugin-Driven Color Themes**: Dark and light schemes load from `plugins\themes\*.toml` (includes Oxide Dark, Oxide Light, Nord, and Paper Light).
+- **Autosave & Session Restore**: Periodically saves open documents, untitled scratch tabs, and workspace preferences (font family, font size, layout, and theme) across restarts.
 
 ## Rust Setup
 
@@ -58,6 +42,7 @@ cargo --version
 `build.rs` embeds the native Windows `.ico` resource (`assets/oxidepad.rc`), and GPUI links against Windows DirectX 11 system libraries. Choose **either** toolchain below:
 
 #### Option A: MinGW-w64 (`gnu` target)
+
 Requires MinGW-w64 (`gcc.exe`, `ld.exe`, and `windres.exe`) on your `PATH`:
 
 ```powershell
@@ -66,6 +51,7 @@ rustup default stable-x86_64-pc-windows-gnu
 ```
 
 #### Option B: Visual Studio Build Tools (`msvc` target)
+
 Requires Visual Studio (or Build Tools for Visual Studio) with the **Desktop development with C++** workload (MSVC x64 C/C++ libraries + Windows 10/11 SDK with `rc.exe`):
 
 ```powershell
@@ -73,7 +59,7 @@ rustup toolchain install stable-x86_64-pc-windows-msvc
 rustup default stable-x86_64-pc-windows-msvc
 ```
 
-*(Note: If GNU Coreutils is installed on Windows, ensure `C:\Program Files\coreutils\bin\link.exe` does not shadow MSVC's `link.exe` on `PATH`.)*
+_(Note: If GNU Coreutils is installed on Windows, ensure `C:\Program Files\coreutils\bin\link.exe` does not shadow MSVC's `link.exe` on `PATH`.)_
 
 ## Compiling & Running
 
@@ -96,6 +82,7 @@ cargo build --release
 ```
 
 The self-contained production folder is `target\release\`, containing:
+
 - `target\release\oxidepad.exe` (single standalone executable)
 - `target\release\plugins\syntax\*.toml` (14 external syntax definitions)
 - `target\release\plugins\themes\*.toml` (4 external theme definitions)
