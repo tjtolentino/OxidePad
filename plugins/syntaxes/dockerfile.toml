@@ -1,0 +1,25 @@
+id = "dockerfile"
+name = "Dockerfile"
+extensions = ["dockerfile", "containerfile"]
+line_comments = ["#"]
+
+[[rules]]
+pattern = '^(?i)(?:FROM|RUN|CMD|LABEL|MAINTAINER|EXPOSE|ENV|ADD|COPY|ENTRYPOINT|VOLUME|USER|WORKDIR|ARG|ONBUILD|STOPSIGNAL|HEALTHCHECK|SHELL)\b'
+token = "keyword"
+
+[[rules]]
+pattern = '"(?:\\.|[^"\\])*"'
+token = "string"
+
+[[rules]]
+pattern = "'(?:\\\\.|[^'\\\\])*'"
+token = "string"
+
+[[rules]]
+pattern = '\$\{?[a-zA-Z_][a-zA-Z0-9_]*\}?'
+token = "attribute"
+
+[[rules]]
+pattern = '--[a-zA-Z0-9_-]+(?:=[^\s]+)?'
+token = "attribute"
+

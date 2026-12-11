@@ -1,0 +1,87 @@
+use oxidepad::editor::{Document, LineEnding};
+
+#[test]
+fn editing_undo_redo_and_dirty_state_roundtrip() {
+    let mut doc = Document::new_untitled("tab-1", 1);
+    assert!(!doc.is_dirty());
+    assert_eq!(doc.line_count(), 1);
+
+    doc.insert_text("fn main() {\n    println!(\"hi\");\n}");
+    assert!(doc.is_dirty());
+    assert_eq!(doc.line_count(), 3);
+    assert_eq!(doc.line_text(1), "    println!(\"hi\");");
+
+    doc.mark_saved();
+    assert!(!doc.is_dirty());
+
+    doc.insert_text("\n// trailing comment");
+    assert!(doc.is_dirty());
+
+    assert!(doc.undo());
+    assert!(!doc.is_dirty(), "undoing back to saved revision clears dirty flag");
+
+    assert!(doc.redo());
+    assert!(doc.is_dirty());
+}
+
+#[test]
+fn crlf_normalization_and_disk_encoding() {
+    let raw = "first line\r\nsecond line\r\nthird line";
+    let mut doc = Document::from_raw_text("tab-2", "notes.txt", None, raw, "plain");
+    assert_eq!(doc.line_ending, LineEnding::CrLf);
+    assert_eq!(doc.text(), "first line\nsecond line\nthird line");
+    assert_eq!(doc.encoded_for_disk(), raw);
+
+    doc.line_ending = doc.line_ending.toggled();
+    assert_eq!(doc.line_ending, LineEnding::Lf);
+    assert_eq!(doc.encoded_for_disk(), "first line\nsecond line\nthird line");
+}
+
+#[test]
+fn auto_indent_and_block_indent_unindent() {
+    let mut doc = Document::from_raw_text("tab-3", "main.rs", None, "    let x = 1;", "rust");
+    doc.move_line_end(false);
+    doc.insert_newline_auto_indent();
+    doc.insert_text("let y = 2;");
+    assert_eq!(doc.text(), "    let x = 1;\n    let y = 2;");
+
+    doc.select_all();
+    doc.indent_selection(4);
+    assert_eq!(doc.text(), "        let x = 1;\n        let y = 2;");
+
+    doc.unindent_selection(4);
+    assert_eq!(doc.text(), "    let x = 1;\n    let y = 2;");
+}
+
+#[test]
+fn utf16_surrogate_pair_conversion_and_unicode_find_replace() {
+    let mut doc = Document::from_raw_text("tab-4", "unicode.txt", None, "A🙂漢Z hello HELLO", "plain");
+    // 'A' = 1 UTF-16 CU (1 byte), '🙂' = 2 UTF-16 CUs (4 bytes), '漢' = 1 UTF-16 CU (3 bytes)
+    assert_eq!(doc.utf8_to_utf16_offset(0), 0);
+    assert_eq!(doc.utf8_to_utf16_offset(1), 1);
+    assert_eq!(doc.utf8_to_utf16_offset(5), 3);
+    assert_eq!(doc.utf8_to_utf16_offset(8), 4);
+    assert_eq!(doc.utf16_to_utf8_offset(3), 5);
+    assert_eq!(doc.utf16_to_utf8_offset(4), 8);
+
+    let matches = doc.find_all("hello", false);
+    assert_eq!(matches.len(), 2);
+
+    let replaced = doc.replace_all("hello", "world", false);
+    assert_eq!(replaced, 2);
+    assert_eq!(doc.text(), "A🙂漢Z world world");
+}
+
+#[test]
+fn smart_home_and_go_to_line() {
+    let mut doc = Document::from_raw_text("tab-5", "code.py", None, "line1\n    indented\nline3", "python");
+    doc.go_to_line(2);
+    assert_eq!(doc.cursor_line_col_1based(), (2, 1));
+
+    doc.move_line_home(false);
+    assert_eq!(doc.cursor_line_col_1based(), (2, 5));
+
+    doc.move_line_home(false);
+    assert_eq!(doc.cursor_line_col_1based(), (2, 1));
+}
+

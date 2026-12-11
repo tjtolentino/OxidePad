@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="padBody" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f8fafd"/>
+      <stop offset="100%" stop-color="#e5ebf5"/>
+    </linearGradient>
+    <linearGradient id="headerBand" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+    <linearGradient id="oxidePen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Pad backing shadow & body -->
+  <rect x="34" y="34" width="188" height="198" rx="26" fill="#182234" opacity="0.22"/>
+  <rect x="34" y="28" width="188" height="198" rx="26" fill="url(#padBody)" stroke="#2b3a55" stroke-width="6"/>
+
+  <!-- Cobalt notepad top header -->
+  <path d="M34 54 C34 39.64 45.64 28 60 28 H196 C210.36 28 222 39.64 222 54 V74 H34 Z" fill="url(#headerBand)"/>
+
+  <!-- Spiral binding rings -->
+  <rect x="68" y="14" width="16" height="32" rx="8" fill="#dce3ef" stroke="#26334d" stroke-width="4"/>
+  <rect x="120" y="14" width="16" height="32" rx="8" fill="#dce3ef" stroke="#26334d" stroke-width="4"/>
+  <rect x="172" y="14" width="16" height="32" rx="8" fill="#dce3ef" stroke="#26334d" stroke-width="4"/>
+
+  <!-- Ruled notepad lines -->
+  <rect x="62" y="102" width="132" height="12" rx="6" fill="#3b82f6" opacity="0.85"/>
+  <rect x="62" y="132" width="116" height="12" rx="6" fill="#64748b" opacity="0.75"/>
+  <rect x="62" y="162" width="96" height="12" rx="6" fill="#64748b" opacity="0.75"/>
+  <rect x="62" y="192" width="72" height="12" rx="6" fill="#94a3b8" opacity="0.8"/>
+
+  <!-- Warm Oxide accent nib badge -->
+  <g transform="translate(178, 178) rotate(-45)">
+    <rect x="-14" y="-36" width="28" height="58" rx="8" fill="url(#oxidePen)" stroke="#1e293b" stroke-width="5"/>
+    <polygon points="-12,22 12,22 0,40" fill="#1e293b"/>
+  </g>
+</svg>
+

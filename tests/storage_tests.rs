@@ -1,0 +1,80 @@
+use std::fs;
+
+use oxidepad::editor::Document;
+use oxidepad::storage::{AppSettings, SessionStore, TabOrientation};
+use oxidepad::syntax::SyntaxRegistry;
+use oxidepad::theme::ThemeMode;
+
+#[test]
+fn autosave_persists_scratch_tabs_and_direct_file_edits() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+    let backed_file = dir.path().join("backed.rs");
+    fs::write(&backed_file, "fn old() {}\n").unwrap();
+
+    let mut scratch = Document::new_untitled("tab-1", 1);
+    scratch.insert_text("scratch note preserved across restart");
+
+    let mut file_doc = Document::from_raw_text(
+        "tab-2",
+        "backed.rs",
+        Some(backed_file.clone()),
+        "fn old() {}\n",
+        "rust",
+    );
+    file_doc.mark_saved();
+    file_doc.select_all();
+    file_doc.insert_text("fn updated() {}\n");
+    assert!(file_doc.is_dirty());
+
+    let settings = AppSettings {
+        theme: ThemeMode::Light,
+        tab_orientation: TabOrientation::Vertical,
+        autosave_enabled: true,
+        ..AppSettings::default()
+    };
+
+    let mut docs = vec![scratch, file_doc];
+    let saved = store.perform_autosave(&settings, &mut docs, 1, 3).unwrap();
+    assert!(saved >= 2);
+    assert!(!docs[1].is_dirty(), "file-backed tab autosaved to disk");
+    assert!(fs::read_to_string(&backed_file).unwrap().contains("fn updated()"));
+
+    let reg = SyntaxRegistry::with_builtins();
+    let (manifest, restored) = store.load_session(&reg).expect("session loads");
+    assert_eq!(manifest.settings.theme, ThemeMode::Light);
+    assert_eq!(manifest.settings.tab_orientation, TabOrientation::Vertical);
+    assert_eq!(manifest.active_tab_index, 1);
+    assert_eq!(restored.len(), 2);
+    assert_eq!(
+        restored[0].document.text(),
+        "scratch note preserved across restart"
+    );
+    assert!(restored[1].document.text().contains("fn updated()"));
+}
+
+#[test]
+fn autosave_rejects_path_traversal_buffer_ids() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+    let bad_doc = Document::new_untitled("../escape", 1);
+    let mut docs = vec![bad_doc];
+    let result = store.perform_autosave(&AppSettings::default(), &mut docs, 0, 2);
+    assert!(result.is_err());
+}
+
+#[test]
+fn notepad_icon_assets_have_valid_headers_and_resolutions() {
+    let ico_bytes = fs::read("assets/oxidepad.ico").expect("assets/oxidepad.ico exists");
+    assert!(ico_bytes.len() > 6 + 16 * 4);
+    // Standard ICO header: reserved = 0, type = 1 (ICON), count = 4 (16, 32, 48, 256)
+    assert_eq!(&ico_bytes[0..6], &[0, 0, 1, 0, 4, 0]);
+    assert_eq!(ico_bytes[6], 16);
+    assert_eq!(ico_bytes[6 + 16], 32);
+    assert_eq!(ico_bytes[6 + 32], 48);
+    assert_eq!(ico_bytes[6 + 48], 0); // 0 encodes 256px in ICO directory entries
+
+    let glyph_svg =
+        fs::read_to_string("assets/oxidepad_glyph.svg").expect("assets/oxidepad_glyph.svg exists");
+    assert!(glyph_svg.contains("<svg") && glyph_svg.contains("<path"));
+}

@@ -1,0 +1,910 @@
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use ropey::Rope;
+use serde::{Deserialize, Serialize};
+
+use crate::editor::history::{EditHistory, HistoryEntry};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LineEnding {
+    Lf,
+    #[default]
+    CrLf,
+}
+
+impl LineEnding {
+    pub fn detect(raw_text: &str) -> Self {
+        if raw_text.contains("\r\n") {
+            Self::CrLf
+        } else if raw_text.contains('\n') {
+            Self::Lf
+        } else if cfg!(windows) {
+            Self::CrLf
+        } else {
+            Self::Lf
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Lf => Self::CrLf,
+            Self::CrLf => Self::Lf,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lf => "LF",
+            Self::CrLf => "CRLF",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::CrLf => "\r\n",
+        }
+    }
+}
+
+/// Normalizes CRLF and lone CR line breaks to LF inside the in-memory Rope so cursor,
+/// selection, UTF-16 IME offsets, and line regexes never split a two-byte `\r\n` pair.
+/// The original or user-selected `LineEnding` is restored when encoding back to disk.
+pub fn normalize_line_endings(raw_text: &str) -> String {
+    if !raw_text.contains('\r') {
+        return raw_text.to_owned();
+    }
+    raw_text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+#[derive(Debug, Clone)]
+pub struct Document {
+    pub id: String,
+    pub title: String,
+    pub file_path: Option<PathBuf>,
+    pub syntax_id: String,
+    pub line_ending: LineEnding,
+    rope: Rope,
+    anchor: usize,
+    head: usize,
+    preferred_column: Option<usize>,
+    pub marked_range: Option<Range<usize>>,
+    pub scroll_offset_lines: f32,
+    revision: u64,
+    saved_revision: u64,
+    autosaved_revision: u64,
+    history: EditHistory,
+}
+
+impl Document {
+    pub fn new_untitled(id: impl Into<String>, untitled_index: usize) -> Self {
+        Self {
+            id: id.into(),
+            title: format!("Untitled {}", untitled_index),
+            file_path: None,
+            syntax_id: "plain".to_owned(),
+            line_ending: LineEnding::default(),
+            rope: Rope::new(),
+            anchor: 0,
+            head: 0,
+            preferred_column: None,
+            marked_range: None,
+            scroll_offset_lines: 0.0,
+            revision: 0,
+            saved_revision: 0,
+            autosaved_revision: 0,
+            history: EditHistory::default(),
+        }
+    }
+
+    pub fn from_raw_text(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        file_path: Option<PathBuf>,
+        raw_text: &str,
+        syntax_id: impl Into<String>,
+    ) -> Self {
+        let line_ending = LineEnding::detect(raw_text);
+        let normalized = normalize_line_endings(raw_text);
+        Self {
+            id: id.into(),
+            title: title.into(),
+            file_path,
+            syntax_id: syntax_id.into(),
+            line_ending,
+            rope: Rope::from_str(&normalized),
+            anchor: 0,
+            head: 0,
+            preferred_column: None,
+            marked_range: None,
+            scroll_offset_lines: 0.0,
+            revision: 0,
+            saved_revision: 0,
+            autosaved_revision: 0,
+            history: EditHistory::default(),
+        }
+    }
+
+    pub fn display_title(&self) -> String {
+        if let Some(path) = &self.file_path
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        {
+            return name.to_owned();
+        }
+        self.title.clone()
+    }
+
+    pub fn set_file_path(&mut self, path: PathBuf, detected_syntax: Option<String>) {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            self.title = name.to_owned();
+        }
+        if let Some(syntax) = detected_syntax {
+            self.syntax_id = syntax;
+        }
+        self.file_path = Some(path);
+    }
+
+    pub fn text(&self) -> String {
+        self.rope.to_string()
+    }
+
+    pub fn encoded_for_disk(&self) -> String {
+        let content = self.rope.to_string();
+        match self.line_ending {
+            LineEnding::Lf => content,
+            LineEnding::CrLf => content.replace('\n', "\r\n"),
+        }
+    }
+
+    pub fn len_bytes(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
+    pub fn len_utf16(&self) -> usize {
+        self.rope.len_utf16_cu()
+    }
+
+    pub fn word_count(&self) -> usize {
+        let mut count = 0usize;
+        let mut in_word = false;
+        for ch in self.rope.chars() {
+            if ch.is_whitespace() {
+                in_word = false;
+            } else if !in_word {
+                in_word = true;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rope.len_bytes() == 0
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+
+    pub fn needs_autosave(&self) -> bool {
+        self.revision != self.autosaved_revision
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.saved_revision = self.revision;
+        self.autosaved_revision = self.revision;
+    }
+
+    pub fn mark_autosaved(&mut self) {
+        self.autosaved_revision = self.revision;
+    }
+
+    pub fn mark_dirty_recovered(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.autosaved_revision = self.revision;
+    }
+
+    pub fn cursor_offset(&self) -> usize {
+        self.head
+    }
+
+    pub fn anchor_offset(&self) -> usize {
+        self.anchor
+    }
+
+    pub fn selected_range(&self) -> Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
+    }
+
+    pub fn is_selection_reversed(&self) -> bool {
+        self.head < self.anchor
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.anchor != self.head
+    }
+
+    pub fn selected_text(&self) -> String {
+        let range = self.selected_range();
+        self.slice_bytes(range)
+    }
+
+    pub fn slice_bytes(&self, range: Range<usize>) -> String {
+        let start = self.clamp_to_char_boundary(range.start);
+        let end = self.clamp_to_char_boundary(range.end).max(start);
+        let start_char = self.rope.byte_to_char(start);
+        let end_char = self.rope.byte_to_char(end);
+        self.rope.slice(start_char..end_char).to_string()
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.rope.len_lines().max(1)
+    }
+
+    pub fn line_byte_range(&self, line_idx: usize) -> Range<usize> {
+        if line_idx >= self.rope.len_lines() {
+            let end = self.len_bytes();
+            return end..end;
+        }
+        let start = self.rope.line_to_byte(line_idx);
+        let slice = self.rope.line(line_idx);
+        let mut len = slice.len_bytes();
+        if len > 0 && slice.byte(len - 1) == b'\n' {
+            len -= 1;
+        }
+        start..(start + len)
+    }
+
+    pub fn line_text(&self, line_idx: usize) -> String {
+        if line_idx >= self.rope.len_lines() {
+            return String::new();
+        }
+        let mut s = self.rope.line(line_idx).to_string();
+        if s.ends_with('\n') {
+            s.pop();
+        }
+        s
+    }
+
+    pub fn byte_to_line_col(&self, byte_offset: usize) -> (usize, usize) {
+        let clamped = self.clamp_to_char_boundary(byte_offset);
+        let line_idx = self.rope.byte_to_line(clamped);
+        let line_start_char = self.rope.line_to_char(line_idx);
+        let target_char = self.rope.byte_to_char(clamped);
+        (line_idx, target_char.saturating_sub(line_start_char))
+    }
+
+    /// Returns 1-based `(line, column)` for the status bar.
+    pub fn cursor_line_col_1based(&self) -> (usize, usize) {
+        let (line, col) = self.byte_to_line_col(self.head);
+        (line + 1, col + 1)
+    }
+
+    pub fn line_col_to_byte(&self, line_idx: usize, char_col: usize) -> usize {
+        let clamped_line = line_idx.min(self.line_count().saturating_sub(1));
+        let range = self.line_byte_range(clamped_line);
+        let line_start_char = self.rope.byte_to_char(range.start);
+        let line_end_char = self.rope.byte_to_char(range.end);
+        let max_cols = line_end_char.saturating_sub(line_start_char);
+        let target_char = line_start_char + char_col.min(max_cols);
+        self.rope.char_to_byte(target_char)
+    }
+
+    pub fn clamp_to_char_boundary(&self, byte_offset: usize) -> usize {
+        let mut pos = byte_offset.min(self.rope.len_bytes());
+        while pos > 0 {
+            let char_idx = self.rope.byte_to_char(pos);
+            if self.rope.char_to_byte(char_idx) == pos {
+                break;
+            }
+            pos -= 1;
+        }
+        pos
+    }
+
+    pub fn utf8_to_utf16_offset(&self, byte_offset: usize) -> usize {
+        let clamped = self.clamp_to_char_boundary(byte_offset);
+        let char_idx = self.rope.byte_to_char(clamped);
+        self.rope.char_to_utf16_cu(char_idx)
+    }
+
+    pub fn utf16_to_utf8_offset(&self, utf16_offset: usize) -> usize {
+        let clamped_cu = utf16_offset.min(self.rope.len_utf16_cu());
+        let char_idx = self.rope.utf16_cu_to_char(clamped_cu);
+        self.rope.char_to_byte(char_idx)
+    }
+
+    pub fn utf8_range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.utf8_to_utf16_offset(range.start)..self.utf8_to_utf16_offset(range.end)
+    }
+
+    pub fn utf16_range_to_utf8(&self, range: &Range<usize>) -> Range<usize> {
+        self.utf16_to_utf8_offset(range.start)..self.utf16_to_utf8_offset(range.end)
+    }
+
+    pub fn set_cursor(&mut self, byte_offset: usize) {
+        let clamped = self.clamp_to_char_boundary(byte_offset);
+        self.anchor = clamped;
+        self.head = clamped;
+        self.preferred_column = None;
+    }
+
+    pub fn set_selection(&mut self, anchor: usize, head: usize) {
+        self.anchor = self.clamp_to_char_boundary(anchor);
+        self.head = self.clamp_to_char_boundary(head);
+        self.preferred_column = None;
+    }
+
+    pub fn extend_selection_to(&mut self, head: usize) {
+        self.head = self.clamp_to_char_boundary(head);
+        self.preferred_column = None;
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.head = self.len_bytes();
+        self.preferred_column = None;
+    }
+
+    fn snapshot(&self) -> HistoryEntry {
+        HistoryEntry {
+            rope: self.rope.clone(),
+            anchor: self.anchor,
+            head: self.head,
+            revision: self.revision,
+        }
+    }
+
+    fn record_undo_snapshot(&mut self) {
+        let snap = self.snapshot();
+        self.history.record(snap);
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let current = self.snapshot();
+        if let Some(prev) = self.history.undo(current) {
+            self.rope = prev.rope;
+            self.anchor = prev.anchor;
+            self.head = prev.head;
+            self.revision = prev.revision;
+            self.marked_range = None;
+            self.preferred_column = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let current = self.snapshot();
+        if let Some(next) = self.history.redo(current) {
+            self.rope = next.rope;
+            self.anchor = next.anchor;
+            self.head = next.head;
+            self.revision = next.revision;
+            self.marked_range = None;
+            self.preferred_column = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn replace_byte_range(&mut self, range: Range<usize>, replacement: &str) {
+        self.replace_byte_range_internal(range, replacement, true);
+    }
+
+    pub fn replace_byte_range_without_history(&mut self, range: Range<usize>, replacement: &str) {
+        self.replace_byte_range_internal(range, replacement, false);
+    }
+
+    fn replace_byte_range_internal(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        record_history: bool,
+    ) {
+        let start = self.clamp_to_char_boundary(range.start);
+        let end = self.clamp_to_char_boundary(range.end).max(start);
+        let normalized = normalize_line_endings(replacement);
+
+        if start == end && normalized.is_empty() {
+            return;
+        }
+
+        if record_history {
+            self.record_undo_snapshot();
+        }
+
+        let start_char = self.rope.byte_to_char(start);
+        let end_char = self.rope.byte_to_char(end);
+        if start_char < end_char {
+            self.rope.remove(start_char..end_char);
+        }
+        if !normalized.is_empty() {
+            self.rope.insert(start_char, &normalized);
+        }
+
+        let new_cursor = start + normalized.len();
+        self.anchor = new_cursor;
+        self.head = new_cursor;
+        self.marked_range = None;
+        self.preferred_column = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn insert_text(&mut self, text: &str) {
+        let target = self
+            .marked_range
+            .clone()
+            .unwrap_or_else(|| self.selected_range());
+        self.replace_byte_range(target, text);
+    }
+
+    pub fn insert_newline_auto_indent(&mut self) {
+        let sel = self.selected_range();
+        let (line_idx, _) = self.byte_to_line_col(sel.start);
+        let line = self.line_text(line_idx);
+        let leading_ws: String = line
+            .chars()
+            .take_while(|ch| *ch == ' ' || *ch == '\t')
+            .collect();
+        let inserted = format!("\n{}", leading_ws);
+        self.replace_byte_range(sel, &inserted);
+    }
+
+    pub fn indent_selection(&mut self, tab_spaces: usize) {
+        let indent_unit = " ".repeat(tab_spaces.max(1));
+        let sel = self.selected_range();
+        if sel.is_empty() {
+            self.replace_byte_range(sel, &indent_unit);
+            return;
+        }
+
+        let (start_line, _) = self.byte_to_line_col(sel.start);
+        let (mut end_line, end_col) = self.byte_to_line_col(sel.end);
+        if end_line > start_line && end_col == 0 {
+            end_line -= 1;
+        }
+
+        self.record_undo_snapshot();
+        let mut added_before_start = 0usize;
+        let mut total_added = 0usize;
+
+        for line_idx in start_line..=end_line {
+            let line_start = self.rope.line_to_byte(line_idx);
+            let line_char = self.rope.byte_to_char(line_start);
+            self.rope.insert(line_char, &indent_unit);
+            if line_idx == start_line && sel.start > line_start {
+                added_before_start += indent_unit.len();
+            }
+            total_added += indent_unit.len();
+        }
+
+        self.anchor = sel.start + added_before_start;
+        self.head = sel.end + total_added;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn unindent_selection(&mut self, tab_spaces: usize) {
+        let step = tab_spaces.max(1);
+        let sel = self.selected_range();
+        let (start_line, _) = self.byte_to_line_col(sel.start);
+        let (mut end_line, end_col) = self.byte_to_line_col(sel.end);
+        if end_line > start_line && end_col == 0 {
+            end_line -= 1;
+        }
+
+        let mut any_removals = false;
+        for line_idx in start_line..=end_line {
+            let line = self.line_text(line_idx);
+            if line.starts_with(' ') || line.starts_with('\t') {
+                any_removals = true;
+                break;
+            }
+        }
+        if !any_removals {
+            return;
+        }
+
+        self.record_undo_snapshot();
+        let mut new_start = sel.start;
+        let mut new_end = sel.end;
+
+        for line_idx in start_line..=end_line {
+            let line_start = self.rope.line_to_byte(line_idx);
+            let line = self.line_text(line_idx);
+            let remove_bytes = if line.starts_with('\t') {
+                1
+            } else {
+                line.chars()
+                    .take(step)
+                    .take_while(|ch| *ch == ' ')
+                    .count()
+            };
+
+            if remove_bytes > 0 {
+                let start_char = self.rope.byte_to_char(line_start);
+                let end_char = self.rope.byte_to_char(line_start + remove_bytes);
+                self.rope.remove(start_char..end_char);
+
+                if line_idx == start_line {
+                    let offset_in_line = new_start.saturating_sub(line_start);
+                    new_start = line_start + offset_in_line.saturating_sub(remove_bytes);
+                }
+                let end_offset = new_end.saturating_sub(line_start);
+                new_end = line_start + end_offset.saturating_sub(remove_bytes);
+            }
+        }
+
+        self.anchor = new_start.min(self.len_bytes());
+        self.head = new_end.min(self.len_bytes()).max(self.anchor);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn backspace(&mut self) -> bool {
+        if self.has_selection() {
+            self.replace_byte_range(self.selected_range(), "");
+            return true;
+        }
+        if self.head == 0 {
+            return false;
+        }
+        let prev = self.previous_char_boundary(self.head);
+        self.replace_byte_range(prev..self.head, "");
+        true
+    }
+
+    pub fn delete_forward(&mut self) -> bool {
+        if self.has_selection() {
+            self.replace_byte_range(self.selected_range(), "");
+            return true;
+        }
+        if self.head >= self.len_bytes() {
+            return false;
+        }
+        let next = self.next_char_boundary(self.head);
+        self.replace_byte_range(self.head..next, "");
+        true
+    }
+
+    pub fn duplicate_current_line(&mut self) {
+        let (line_idx, col) = self.byte_to_line_col(self.head);
+        let range = self.line_byte_range(line_idx);
+        let line_content = self.line_text(line_idx);
+        let inserted = format!("\n{}", line_content);
+        self.replace_byte_range(range.end..range.end, &inserted);
+        let new_pos = self.line_col_to_byte(line_idx + 1, col);
+        self.set_cursor(new_pos);
+    }
+
+    pub fn previous_char_boundary(&self, byte_offset: usize) -> usize {
+        let clamped = self.clamp_to_char_boundary(byte_offset);
+        let char_idx = self.rope.byte_to_char(clamped);
+        if char_idx == 0 {
+            0
+        } else {
+            self.rope.char_to_byte(char_idx - 1)
+        }
+    }
+
+    pub fn next_char_boundary(&self, byte_offset: usize) -> usize {
+        let clamped = self.clamp_to_char_boundary(byte_offset);
+        let char_idx = self.rope.byte_to_char(clamped);
+        if char_idx >= self.rope.len_chars() {
+            self.len_bytes()
+        } else {
+            self.rope.char_to_byte(char_idx + 1)
+        }
+    }
+
+    pub fn previous_word_boundary(&self, byte_offset: usize) -> usize {
+        let clamped = self.clamp_to_char_boundary(byte_offset);
+        let mut char_idx = self.rope.byte_to_char(clamped);
+        while char_idx > 0 && is_word_whitespace(self.rope.char(char_idx - 1)) {
+            char_idx -= 1;
+        }
+        if char_idx == 0 {
+            return 0;
+        }
+        let target_is_word = is_word_char(self.rope.char(char_idx - 1));
+        while char_idx > 0 {
+            let ch = self.rope.char(char_idx - 1);
+            if is_word_whitespace(ch) || is_word_char(ch) != target_is_word {
+                break;
+            }
+            char_idx -= 1;
+        }
+        self.rope.char_to_byte(char_idx)
+    }
+
+    pub fn next_word_boundary(&self, byte_offset: usize) -> usize {
+        let clamped = self.clamp_to_char_boundary(byte_offset);
+        let total = self.rope.len_chars();
+        let mut char_idx = self.rope.byte_to_char(clamped);
+        while char_idx < total && is_word_whitespace(self.rope.char(char_idx)) {
+            char_idx += 1;
+        }
+        if char_idx >= total {
+            return self.len_bytes();
+        }
+        let target_is_word = is_word_char(self.rope.char(char_idx));
+        while char_idx < total {
+            let ch = self.rope.char(char_idx);
+            if is_word_whitespace(ch) || is_word_char(ch) != target_is_word {
+                break;
+            }
+            char_idx += 1;
+        }
+        self.rope.char_to_byte(char_idx)
+    }
+
+    pub fn move_left(&mut self, extend: bool) {
+        if !extend && self.has_selection() {
+            self.set_cursor(self.selected_range().start);
+            return;
+        }
+        let target = self.previous_char_boundary(self.head);
+        self.apply_horizontal_move(target, extend);
+    }
+
+    pub fn move_right(&mut self, extend: bool) {
+        if !extend && self.has_selection() {
+            self.set_cursor(self.selected_range().end);
+            return;
+        }
+        let target = self.next_char_boundary(self.head);
+        self.apply_horizontal_move(target, extend);
+    }
+
+    pub fn move_word_left(&mut self, extend: bool) {
+        let target = self.previous_word_boundary(self.head);
+        self.apply_horizontal_move(target, extend);
+    }
+
+    pub fn move_word_right(&mut self, extend: bool) {
+        let target = self.next_word_boundary(self.head);
+        self.apply_horizontal_move(target, extend);
+    }
+
+    pub fn move_line_home(&mut self, extend: bool) {
+        let (line_idx, col) = self.byte_to_line_col(self.head);
+        let line = self.line_text(line_idx);
+        let first_non_ws = line
+            .chars()
+            .take_while(|ch| *ch == ' ' || *ch == '\t')
+            .count();
+        let target_col = if col == first_non_ws { 0 } else { first_non_ws };
+        let target = self.line_col_to_byte(line_idx, target_col);
+        self.apply_horizontal_move(target, extend);
+    }
+
+    pub fn move_line_end(&mut self, extend: bool) {
+        let (line_idx, _) = self.byte_to_line_col(self.head);
+        let target = self.line_byte_range(line_idx).end;
+        self.apply_horizontal_move(target, extend);
+    }
+
+    pub fn move_document_start(&mut self, extend: bool) {
+        self.apply_horizontal_move(0, extend);
+    }
+
+    pub fn move_document_end(&mut self, extend: bool) {
+        self.apply_horizontal_move(self.len_bytes(), extend);
+    }
+
+    pub fn move_vertical(&mut self, line_delta: isize, extend: bool) {
+        let (line_idx, col) = self.byte_to_line_col(self.head);
+        let desired_col = self.preferred_column.unwrap_or(col);
+        let max_line = self.line_count().saturating_sub(1) as isize;
+        let target_line = (line_idx as isize + line_delta).clamp(0, max_line) as usize;
+        let target_byte = self.line_col_to_byte(target_line, desired_col);
+
+        if extend {
+            self.head = target_byte;
+        } else {
+            self.anchor = target_byte;
+            self.head = target_byte;
+        }
+        self.preferred_column = Some(desired_col);
+    }
+
+    pub fn go_to_line(&mut self, one_based_line: usize) {
+        let target_line = one_based_line
+            .saturating_sub(1)
+            .min(self.line_count().saturating_sub(1));
+        let target_byte = self.line_col_to_byte(target_line, 0);
+        self.set_cursor(target_byte);
+    }
+
+    fn apply_horizontal_move(&mut self, target: usize, extend: bool) {
+        if extend {
+            self.extend_selection_to(target);
+        } else {
+            self.set_cursor(target);
+        }
+    }
+
+    pub fn find_all(&self, query: &str, case_sensitive: bool) -> Vec<Range<usize>> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let haystack = self.text();
+        find_matches_in_str(&haystack, query, case_sensitive)
+    }
+
+    pub fn find_next(&mut self, query: &str, case_sensitive: bool) -> Option<Range<usize>> {
+        let matches = self.find_all(query, case_sensitive);
+        if matches.is_empty() {
+            return None;
+        }
+        let search_from = self.selected_range().end;
+        let found = matches
+            .iter()
+            .find(|m| m.start >= search_from)
+            .unwrap_or(&matches[0])
+            .clone();
+        self.set_selection(found.start, found.end);
+        Some(found)
+    }
+
+    pub fn find_previous(&mut self, query: &str, case_sensitive: bool) -> Option<Range<usize>> {
+        let matches = self.find_all(query, case_sensitive);
+        if matches.is_empty() {
+            return None;
+        }
+        let search_before = self.selected_range().start;
+        let found = matches
+            .iter()
+            .rev()
+            .find(|m| m.end <= search_before)
+            .unwrap_or_else(|| matches.last().expect("matches non-empty"))
+            .clone();
+        self.set_selection(found.start, found.end);
+        Some(found)
+    }
+
+    pub fn replace_current_or_next(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        case_sensitive: bool,
+    ) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        let current_sel = self.selected_range();
+        let selected_str = self.slice_bytes(current_sel.clone());
+        let matches_current = if case_sensitive {
+            selected_str == query
+        } else {
+            selected_str.to_lowercase() == query.to_lowercase()
+        };
+
+        if matches_current {
+            self.replace_byte_range(current_sel, replacement);
+            let _ = self.find_next(query, case_sensitive);
+            return true;
+        }
+
+        if let Some(found) = self.find_next(query, case_sensitive) {
+            self.replace_byte_range(found, replacement);
+            let _ = self.find_next(query, case_sensitive);
+            return true;
+        }
+        false
+    }
+
+    pub fn replace_all(&mut self, query: &str, replacement: &str, case_sensitive: bool) -> usize {
+        let matches = self.find_all(query, case_sensitive);
+        if matches.is_empty() {
+            return 0;
+        }
+        let count = matches.len();
+        let source = self.text();
+        let normalized_replacement = normalize_line_endings(replacement);
+        let mut rebuilt = String::with_capacity(source.len());
+        let mut last_end = 0usize;
+
+        for m in &matches {
+            rebuilt.push_str(&source[last_end..m.start]);
+            rebuilt.push_str(&normalized_replacement);
+            last_end = m.end;
+        }
+        rebuilt.push_str(&source[last_end..]);
+
+        self.record_undo_snapshot();
+        self.rope = Rope::from_str(&rebuilt);
+        let clamped_cursor = self.head.min(self.len_bytes());
+        self.set_cursor(clamped_cursor);
+        self.revision = self.revision.wrapping_add(1);
+        count
+    }
+
+    pub fn file_extension(&self) -> Option<String> {
+        path_extension_or_filename(self.file_path.as_deref())
+    }
+}
+
+pub fn path_extension_or_filename(path: Option<&Path>) -> Option<String> {
+    let path = path?;
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        return Some(ext.to_ascii_lowercase());
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase())
+}
+
+fn is_word_whitespace(ch: char) -> bool {
+    ch.is_whitespace()
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn find_matches_in_str(haystack: &str, needle: &str, case_sensitive: bool) -> Vec<Range<usize>> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    if case_sensitive {
+        return haystack
+            .match_indices(needle)
+            .map(|(idx, s)| idx..(idx + s.len()))
+            .collect();
+    }
+
+    // Build a char-by-char lowercase mapping back to original UTF-8 byte offsets so
+    // case-insensitive search remains safe even when Unicode case-folding alters byte length.
+    let mut lowered = String::with_capacity(haystack.len());
+    let mut lower_to_orig: Vec<usize> = Vec::with_capacity(haystack.len() + 1);
+
+    for (orig_byte, ch) in haystack.char_indices() {
+        for lower_ch in ch.to_lowercase() {
+            let start_len = lowered.len();
+            lowered.push(lower_ch);
+            for _ in start_len..lowered.len() {
+                lower_to_orig.push(orig_byte);
+            }
+        }
+    }
+    lower_to_orig.push(haystack.len());
+
+    let lowered_needle = needle.to_lowercase();
+    if lowered_needle.is_empty() {
+        return Vec::new();
+    }
+
+    let mut results = Vec::new();
+    let mut search_pos = 0usize;
+    while let Some(rel) = lowered[search_pos..].find(&lowered_needle) {
+        let lower_start = search_pos + rel;
+        let lower_end = lower_start + lowered_needle.len();
+        let orig_start = lower_to_orig[lower_start];
+        let orig_end = if lower_end < lowered.len() {
+            lower_to_orig[lower_end]
+        } else {
+            haystack.len()
+        };
+        if orig_end > orig_start {
+            results.push(orig_start..orig_end);
+        }
+        search_pos = lower_end.max(search_pos + 1);
+        while search_pos < lowered.len() && !lowered.is_char_boundary(search_pos) {
+            search_pos += 1;
+        }
+    }
+    results
+}
+
