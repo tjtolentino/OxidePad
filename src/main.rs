@@ -39,11 +39,11 @@ fn register_keybindings(cx: &mut App) {
         bind_mod!("s", SaveFile, None),
         bind_mod!("shift-s", SaveFileAs, None),
         bind_mod!("w", CloseActiveTab, None),
-        bind_mod!("shift-t", ToggleTabOrientation, None),
+        bind_mod!("shift-t", CycleTabPosition, None),
         bind_mod!("shift-w", ReopenClosedTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
-        bind_mod!("shift-l", ToggleTheme, None),
+        bind_mod!("shift-l", CycleTheme, None),
         KeyBinding::new("alt-z", ToggleWordWrap, None),
         bind_mod!("=", ZoomIn, None),
         bind_mod!("-", ZoomOut, None),
@@ -52,6 +52,7 @@ fn register_keybindings(cx: &mut App) {
         bind_mod!("h", ShowReplace, None),
         bind_mod!("g", ShowGoToLine, None),
         KeyBinding::new("escape", DismissOverlay, None),
+        KeyBinding::new("f1", ShowAbout, None),
         KeyBinding::new("f3", FindNextAction, None),
         KeyBinding::new("shift-f3", FindPreviousAction, None),
         bind_mod!("q", QuitApp, None),
@@ -92,6 +93,7 @@ fn register_keybindings(cx: &mut App) {
         bind_mod!("y", EditorRedo, Some("EditorView")),
         bind_mod!("shift-z", EditorRedo, Some("EditorView")),
         bind_mod!("d", EditorDuplicateLine, Some("EditorView")),
+        bind_mod!("shift-k", EditorDeleteLine, Some("EditorView")),
         // Single-line overlay inputs (Find / Replace / Go to Line)
         KeyBinding::new("backspace", MiniBackspace, Some("MiniTextInput")),
         KeyBinding::new("delete", MiniDelete, Some("MiniTextInput")),
@@ -109,7 +111,8 @@ fn register_keybindings(cx: &mut App) {
     ]);
 }
 
-fn register_menus(cx: &mut App) {
+/// Registers OS system menus (used on platforms with a global menu bar such as macOS).
+fn register_system_menus(cx: &mut App) {
     cx.set_menus([
         Menu::new("File").items([
             MenuItem::action("New Tab", NewTab),
@@ -122,7 +125,7 @@ fn register_menus(cx: &mut App) {
             MenuItem::action("Close Tab", CloseActiveTab),
             MenuItem::action("Reopen Closed Tab", ReopenClosedTab),
             MenuItem::separator(),
-            MenuItem::action("Quit", QuitApp),
+            MenuItem::action("Exit", QuitApp),
         ]),
         Menu::new("Edit").items([
             MenuItem::action("Undo", EditorUndo),
@@ -132,23 +135,29 @@ fn register_menus(cx: &mut App) {
             MenuItem::action("Copy", EditorCopy),
             MenuItem::action("Paste", EditorPaste),
             MenuItem::action("Select All", EditorSelectAll),
+            MenuItem::action("Duplicate Line", EditorDuplicateLine),
+            MenuItem::action("Delete Line", EditorDeleteLine),
             MenuItem::separator(),
             MenuItem::action("Find...", ShowFind),
             MenuItem::action("Replace...", ShowReplace),
             MenuItem::action("Go to Line...", ShowGoToLine),
         ]),
         Menu::new("View").items([
-            MenuItem::action("Toggle Horizontal / Vertical Tabs", ToggleTabOrientation),
-            MenuItem::action("Toggle Dark / Light Theme", ToggleTheme),
+            MenuItem::action("Tabs on Top", SetTabsTop),
+            MenuItem::action("Tabs on Left", SetTabsLeft),
+            MenuItem::action("Tabs on Right", SetTabsRight),
+            MenuItem::separator(),
+            MenuItem::action("Cycle Theme", CycleTheme),
             MenuItem::action("Toggle Word Wrap", ToggleWordWrap),
             MenuItem::action("Toggle Line Numbers", ToggleLineNumbers),
             MenuItem::separator(),
-            MenuItem::action("Reload Syntax Plugins", ReloadSyntaxPlugins),
+            MenuItem::action("Reload Plugins", ReloadPlugins),
             MenuItem::separator(),
             MenuItem::action("Zoom In", ZoomIn),
             MenuItem::action("Zoom Out", ZoomOut),
             MenuItem::action("Reset Zoom", ZoomReset),
         ]),
+        Menu::new("Help").items([MenuItem::action("About OxidePad", ShowAbout)]),
     ]);
 }
 
@@ -158,7 +167,7 @@ fn main() {
     application().run(move |cx: &mut App| {
         cx.on_action(|_: &QuitApp, cx| cx.quit());
         register_keybindings(cx);
-        register_menus(cx);
+        register_system_menus(cx);
 
         let bounds = Bounds::centered(None, size(px(1080.0), px(720.0)), cx);
         let cli_files_for_window = cli_files.clone();
@@ -185,4 +194,3 @@ fn main() {
         cx.activate(true);
     });
 }
-

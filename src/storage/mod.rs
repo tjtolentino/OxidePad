@@ -1,7 +1,6 @@
 mod session;
 
 pub use session::{
-    AppSettings, RestoredTab, SessionManifest, SessionStore, TabOrientation, TabSessionEntry,
-    write_file_atomic,
+    AppSettings, MAX_RECENT_FILES, RestoredTab, SessionManifest, SessionStore, TabPosition,
+    TabSessionEntry, default_editor_font_family, record_recent_file, write_file_atomic,
 };
-

@@ -1,0 +1,23 @@
+id = "json"
+name = "JSON"
+extensions = ["json", "jsonc", "jsonl"]
+line_comments = ["//"]
+block_comment_start = "/*"
+block_comment_end = "*/"
+
+[[rules]]
+pattern = '"(?:\\.|[^"\\])*"\s*:'
+token = "attribute"
+
+[[rules]]
+pattern = '"(?:\\.|[^"\\])*"'
+token = "string"
+
+[[rules]]
+pattern = '(?:true|false|null)\b'
+token = "constant"
+
+[[rules]]
+pattern = '-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b'
+token = "number"
+

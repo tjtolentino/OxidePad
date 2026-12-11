@@ -1,30 +1,29 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, bail};
 use gpui::{Rgba, rgb, rgba};
 use serde::{Deserialize, Serialize};
 
 use crate::syntax::TokenKind;
 
+/// Maximum theme manifest file size (128 KiB) to guard against malformed files.
+const MAX_THEME_FILE_BYTES: u64 = 128 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum ThemeMode {
+pub enum ThemeAppearance {
     #[default]
     Dark,
     Light,
 }
 
-impl ThemeMode {
-    pub fn toggled(self) -> Self {
-        match self {
-            Self::Dark => Self::Light,
-            Self::Light => Self::Dark,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Dark => "Dark",
-            Self::Light => "Light",
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemeInfo {
+    pub id: String,
+    pub name: String,
+    pub appearance: ThemeAppearance,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -44,7 +43,7 @@ pub struct SyntaxPalette {
 
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
-    pub mode: ThemeMode,
+    pub appearance: ThemeAppearance,
     pub app_bg: Rgba,
     pub toolbar_bg: Rgba,
     pub tab_bar_bg: Rgba,
@@ -71,31 +70,25 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    pub fn for_mode(mode: ThemeMode) -> Self {
-        match mode {
-            ThemeMode::Dark => Self::oxide_dark(),
-            ThemeMode::Light => Self::oxide_light(),
-        }
-    }
-
-    pub fn oxide_dark() -> Self {
+    /// Minimal neutral fallback used ONLY if `plugins/themes` is missing or empty on disk.
+    pub fn emergency_fallback() -> Self {
         Self {
-            mode: ThemeMode::Dark,
-            app_bg: rgb(0x131519),
-            toolbar_bg: rgb(0x171a20),
-            tab_bar_bg: rgb(0x14171c),
-            tab_active_bg: rgb(0x1c2027),
-            tab_hover_bg: rgb(0x191d24),
-            editor_bg: rgb(0x181b21),
-            gutter_bg: rgb(0x181b21),
+            appearance: ThemeAppearance::Dark,
+            app_bg: rgb(0x16181d),
+            toolbar_bg: rgb(0x1a1d23),
+            tab_bar_bg: rgb(0x16191f),
+            tab_active_bg: rgb(0x20242c),
+            tab_hover_bg: rgb(0x1c2028),
+            editor_bg: rgb(0x1a1d24),
+            gutter_bg: rgb(0x1a1d24),
             active_line_bg: rgba(0xffffff08),
-            status_bar_bg: rgb(0x14171c),
-            elevated_bg: rgb(0x20252e),
-            border: rgb(0x282e39),
-            border_subtle: rgb(0x20252f),
+            status_bar_bg: rgb(0x16191f),
+            elevated_bg: rgb(0x222730),
+            border: rgb(0x2c323d),
+            border_subtle: rgb(0x232832),
             text_primary: rgb(0xe4e8ef),
             text_secondary: rgb(0xa3adbd),
-            text_muted: rgb(0x636d7e),
+            text_muted: rgb(0x687282),
             accent: rgb(0x5b9dff),
             accent_soft: rgba(0x5b9dff26),
             selection_bg: rgba(0x4c8dff3d),
@@ -119,47 +112,6 @@ impl ThemePalette {
         }
     }
 
-    pub fn oxide_light() -> Self {
-        Self {
-            mode: ThemeMode::Light,
-            app_bg: rgb(0xf3f5f8),
-            toolbar_bg: rgb(0xf6f7fa),
-            tab_bar_bg: rgb(0xedeff4),
-            tab_active_bg: rgb(0xffffff),
-            tab_hover_bg: rgb(0xf5f7fb),
-            editor_bg: rgb(0xffffff),
-            gutter_bg: rgb(0xffffff),
-            active_line_bg: rgba(0x14233c09),
-            status_bar_bg: rgb(0xedeff4),
-            elevated_bg: rgb(0xffffff),
-            border: rgb(0xd8dde7),
-            border_subtle: rgb(0xe6eaf1),
-            text_primary: rgb(0x1e2430),
-            text_secondary: rgb(0x525c6e),
-            text_muted: rgb(0x8a94a6),
-            accent: rgb(0x2468d8),
-            accent_soft: rgba(0x2468d81c),
-            selection_bg: rgba(0x2468d82b),
-            find_match_bg: rgba(0xf0b42945),
-            cursor: rgb(0x1e5cc8),
-            dirty_dot: rgb(0xd47a17),
-            saved_badge: rgb(0x20884c),
-            syntax: SyntaxPalette {
-                plain: rgb(0x222936),
-                keyword: rgb(0x7c3aed),
-                type_name: rgb(0x0d7a6f),
-                function: rgb(0x1d5fd1),
-                string: rgb(0x257942),
-                number: rgb(0xb85614),
-                comment: rgb(0x8792a3),
-                operator: rgb(0x0b7299),
-                attribute: rgb(0x9e630c),
-                heading: rgb(0x1855c6),
-                constant: rgb(0xc03535),
-            },
-        }
-    }
-
     pub fn color_for_token(&self, kind: TokenKind) -> Rgba {
         match kind {
             TokenKind::Plain => self.syntax.plain,
@@ -177,3 +129,286 @@ impl ThemePalette {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiColorsSpec {
+    pub app_bg: String,
+    pub toolbar_bg: String,
+    pub tab_bar_bg: String,
+    pub tab_active_bg: String,
+    pub tab_hover_bg: String,
+    pub editor_bg: String,
+    pub gutter_bg: String,
+    pub active_line_bg: String,
+    pub status_bar_bg: String,
+    pub elevated_bg: String,
+    pub border: String,
+    pub border_subtle: String,
+    pub text_primary: String,
+    pub text_secondary: String,
+    pub text_muted: String,
+    pub accent: String,
+    pub accent_soft: String,
+    pub selection_bg: String,
+    pub find_match_bg: String,
+    pub cursor: String,
+    pub dirty_dot: String,
+    pub saved_badge: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyntaxColorsSpec {
+    pub plain: String,
+    pub keyword: String,
+    pub type_name: String,
+    pub function: String,
+    pub string: String,
+    pub number: String,
+    pub comment: String,
+    pub operator: String,
+    pub attribute: String,
+    pub heading: String,
+    pub constant: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemePluginManifest {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub appearance: ThemeAppearance,
+    pub ui: UiColorsSpec,
+    pub syntax: SyntaxColorsSpec,
+}
+
+impl ThemePluginManifest {
+    pub fn compile(self) -> anyhow::Result<(ThemeInfo, ThemePalette)> {
+        let trimmed_id = self.id.trim();
+        let trimmed_name = self.name.trim();
+        if trimmed_id.is_empty() || trimmed_name.is_empty() {
+            bail!("theme plugin id and name must not be empty");
+        }
+        if !trimmed_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            bail!(
+                "theme plugin id '{}' must contain only ASCII letters, digits, '-' or '_'",
+                trimmed_id
+            );
+        }
+
+        let u = &self.ui;
+        let s = &self.syntax;
+        let palette = ThemePalette {
+            appearance: self.appearance,
+            app_bg: parse_hex_color(&u.app_bg).context("ui.app_bg")?,
+            toolbar_bg: parse_hex_color(&u.toolbar_bg).context("ui.toolbar_bg")?,
+            tab_bar_bg: parse_hex_color(&u.tab_bar_bg).context("ui.tab_bar_bg")?,
+            tab_active_bg: parse_hex_color(&u.tab_active_bg).context("ui.tab_active_bg")?,
+            tab_hover_bg: parse_hex_color(&u.tab_hover_bg).context("ui.tab_hover_bg")?,
+            editor_bg: parse_hex_color(&u.editor_bg).context("ui.editor_bg")?,
+            gutter_bg: parse_hex_color(&u.gutter_bg).context("ui.gutter_bg")?,
+            active_line_bg: parse_hex_color(&u.active_line_bg).context("ui.active_line_bg")?,
+            status_bar_bg: parse_hex_color(&u.status_bar_bg).context("ui.status_bar_bg")?,
+            elevated_bg: parse_hex_color(&u.elevated_bg).context("ui.elevated_bg")?,
+            border: parse_hex_color(&u.border).context("ui.border")?,
+            border_subtle: parse_hex_color(&u.border_subtle).context("ui.border_subtle")?,
+            text_primary: parse_hex_color(&u.text_primary).context("ui.text_primary")?,
+            text_secondary: parse_hex_color(&u.text_secondary).context("ui.text_secondary")?,
+            text_muted: parse_hex_color(&u.text_muted).context("ui.text_muted")?,
+            accent: parse_hex_color(&u.accent).context("ui.accent")?,
+            accent_soft: parse_hex_color(&u.accent_soft).context("ui.accent_soft")?,
+            selection_bg: parse_hex_color(&u.selection_bg).context("ui.selection_bg")?,
+            find_match_bg: parse_hex_color(&u.find_match_bg).context("ui.find_match_bg")?,
+            cursor: parse_hex_color(&u.cursor).context("ui.cursor")?,
+            dirty_dot: parse_hex_color(&u.dirty_dot).context("ui.dirty_dot")?,
+            saved_badge: parse_hex_color(&u.saved_badge).context("ui.saved_badge")?,
+            syntax: SyntaxPalette {
+                plain: parse_hex_color(&s.plain).context("syntax.plain")?,
+                keyword: parse_hex_color(&s.keyword).context("syntax.keyword")?,
+                type_name: parse_hex_color(&s.type_name).context("syntax.type_name")?,
+                function: parse_hex_color(&s.function).context("syntax.function")?,
+                string: parse_hex_color(&s.string).context("syntax.string")?,
+                number: parse_hex_color(&s.number).context("syntax.number")?,
+                comment: parse_hex_color(&s.comment).context("syntax.comment")?,
+                operator: parse_hex_color(&s.operator).context("syntax.operator")?,
+                attribute: parse_hex_color(&s.attribute).context("syntax.attribute")?,
+                heading: parse_hex_color(&s.heading).context("syntax.heading")?,
+                constant: parse_hex_color(&s.constant).context("syntax.constant")?,
+            },
+        };
+
+        let info = ThemeInfo {
+            id: trimmed_id.to_ascii_lowercase(),
+            name: trimmed_name.to_owned(),
+            appearance: self.appearance,
+        };
+        Ok((info, palette))
+    }
+}
+
+pub fn parse_hex_color(raw: &str) -> anyhow::Result<Rgba> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    match hex.len() {
+        6 => {
+            let rgb_val = u32::from_str_radix(hex, 16)
+                .with_context(|| format!("invalid 6-digit hex color '{}'", raw))?;
+            Ok(rgb(rgb_val))
+        }
+        8 => {
+            let rgba_val = u32::from_str_radix(hex, 16)
+                .with_context(|| format!("invalid 8-digit hex color '{}'", raw))?;
+            Ok(rgba(rgba_val))
+        }
+        _ => bail!(
+            "expected #RRGGBB or #RRGGBBAA hex color, got '{}'",
+            raw
+        ),
+    }
+}
+
+pub fn load_theme_file(path: &Path) -> anyhow::Result<(ThemeInfo, ThemePalette)> {
+    let meta = fs::metadata(path)
+        .with_context(|| format!("cannot stat theme plugin '{}'", path.display()))?;
+    if !meta.is_file() {
+        bail!("theme plugin '{}' is not a regular file", path.display());
+    }
+    if meta.len() > MAX_THEME_FILE_BYTES {
+        bail!(
+            "theme plugin '{}' exceeds {} byte limit",
+            path.display(),
+            MAX_THEME_FILE_BYTES
+        );
+    }
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed reading theme plugin '{}'", path.display()))?;
+    let manifest: ThemePluginManifest = toml::from_str(&raw)
+        .with_context(|| format!("invalid TOML in theme plugin '{}'", path.display()))?;
+    manifest.compile()
+}
+
+#[derive(Default)]
+pub struct ThemeRegistry {
+    palettes: HashMap<String, ThemePalette>,
+    infos: HashMap<String, ThemeInfo>,
+    ordered_ids: Vec<String>,
+    pub load_warnings: Vec<String>,
+}
+
+impl ThemeRegistry {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, info: ThemeInfo, palette: ThemePalette) {
+        let id = info.id.to_ascii_lowercase();
+        if !self.palettes.contains_key(&id) {
+            self.ordered_ids.push(id.clone());
+        }
+        self.infos.insert(id.clone(), info);
+        self.palettes.insert(id, palette);
+    }
+
+    pub fn load_themes_dir(&mut self, dir: &Path) -> usize {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut paths: Vec<_> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+            })
+            .collect();
+        paths.sort();
+
+        let mut count = 0usize;
+        for path in paths {
+            match load_theme_file(&path) {
+                Ok((info, palette)) => {
+                    self.register(info, palette);
+                    count += 1;
+                }
+                Err(err) => {
+                    self.load_warnings
+                        .push(format!("{}: {:#}", path.display(), err));
+                }
+            }
+        }
+        count
+    }
+
+    pub fn resolve_id(&self, requested_id: &str) -> Option<String> {
+        let lowered = requested_id.to_ascii_lowercase();
+        if self.palettes.contains_key(&lowered) {
+            return Some(lowered);
+        }
+        // Compatibility aliases for earlier `dark` / `light` session values.
+        if lowered == "dark" {
+            if self.palettes.contains_key("oxide-dark") {
+                return Some("oxide-dark".to_owned());
+            }
+            return self
+                .ordered_ids
+                .iter()
+                .find(|id| {
+                    self.infos
+                        .get(*id)
+                        .is_some_and(|i| i.appearance == ThemeAppearance::Dark)
+                })
+                .cloned();
+        }
+        if lowered == "light" {
+            if self.palettes.contains_key("oxide-light") {
+                return Some("oxide-light".to_owned());
+            }
+            return self
+                .ordered_ids
+                .iter()
+                .find(|id| {
+                    self.infos
+                        .get(*id)
+                        .is_some_and(|i| i.appearance == ThemeAppearance::Light)
+                })
+                .cloned();
+        }
+        self.ordered_ids.first().cloned()
+    }
+
+    pub fn get(&self, id: &str) -> Option<ThemePalette> {
+        let resolved = self.resolve_id(id)?;
+        self.palettes.get(&resolved).copied()
+    }
+
+    pub fn get_or_fallback(&self, id: &str) -> ThemePalette {
+        self.get(id).unwrap_or_else(ThemePalette::emergency_fallback)
+    }
+
+    pub fn display_name(&self, id: &str) -> String {
+        self.resolve_id(id)
+            .and_then(|rid| self.infos.get(&rid))
+            .map(|info| info.name.clone())
+            .unwrap_or_else(|| "Default".to_owned())
+    }
+
+    pub fn available_themes(&self) -> Vec<ThemeInfo> {
+        self.ordered_ids
+            .iter()
+            .filter_map(|id| self.infos.get(id).cloned())
+            .collect()
+    }
+
+    pub fn next_theme_id(&self, current_id: &str) -> String {
+        if self.ordered_ids.is_empty() {
+            return "oxide-dark".to_owned();
+        }
+        let resolved = self.resolve_id(current_id).unwrap_or_default();
+        let pos = self
+            .ordered_ids
+            .iter()
+            .position(|id| *id == resolved)
+            .unwrap_or(0);
+        self.ordered_ids[(pos + 1) % self.ordered_ids.len()].clone()
+    }
+}

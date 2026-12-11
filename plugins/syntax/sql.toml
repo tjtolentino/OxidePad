@@ -1,0 +1,35 @@
+id = "sql"
+name = "SQL"
+extensions = ["sql"]
+line_comments = ["--"]
+block_comment_start = "/*"
+block_comment_end = "*/"
+
+[[rules]]
+pattern = '\x27(?:\\.|[^\x27\\])*\x27'
+token = "string"
+
+[[rules]]
+pattern = '"(?:\\.|[^"\\])*"'
+token = "attribute"
+
+[[rules]]
+pattern = '(?i)(?:select|from|where|insert|into|values|update|set|delete|create|alter|drop|table|view|index|join|inner|left|right|full|outer|on|group|by|order|asc|desc|having|limit|offset|union|all|distinct|as|and|or|not|in|exists|between|like|case|when|then|else|end|with|primary|key|foreign|references|begin|commit|rollback)\b'
+token = "keyword"
+
+[[rules]]
+pattern = '(?i)(?:null|true|false)\b'
+token = "constant"
+
+[[rules]]
+pattern = '(?i)(?:int|integer|bigint|smallint|text|varchar|char|boolean|bool|date|timestamp|numeric|decimal|float|double|json|jsonb|uuid)\b'
+token = "type_name"
+
+[[rules]]
+pattern = '(?:0x[0-9a-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)\b'
+token = "number"
+
+[[rules]]
+pattern = '(?:<>|!=|<=|>=|::|[=<>+\-*/%])'
+token = "operator"
+

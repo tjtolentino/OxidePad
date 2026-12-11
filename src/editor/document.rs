@@ -588,6 +588,132 @@ impl Document {
         self.set_cursor(new_pos);
     }
 
+    pub fn delete_selected_lines(&mut self) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let sel = self.selected_range();
+        let (start_line, col) = self.byte_to_line_col(sel.start);
+        let (mut end_line, end_col) = self.byte_to_line_col(sel.end);
+        if end_line > start_line && end_col == 0 {
+            end_line -= 1;
+        }
+
+        let line_start = self.rope.line_to_byte(start_line);
+        let end_range = self.line_byte_range(end_line);
+        let remove_range = if end_range.end < self.len_bytes() {
+            line_start..(end_range.end + 1)
+        } else if start_line > 0 {
+            (line_start - 1)..end_range.end
+        } else {
+            0..self.len_bytes()
+        };
+
+        self.replace_byte_range(remove_range, "");
+        let target_line = start_line.min(self.line_count().saturating_sub(1));
+        let new_pos = self.line_col_to_byte(target_line, col);
+        self.set_cursor(new_pos);
+        true
+    }
+
+    pub fn transform_selection_uppercase(&mut self) -> bool {
+        if !self.has_selection() {
+            return false;
+        }
+        let sel = self.selected_range();
+        let upper = self.slice_bytes(sel.clone()).to_uppercase();
+        let start = sel.start;
+        let end = start + upper.len();
+        self.replace_byte_range(sel, &upper);
+        self.set_selection(start, end);
+        true
+    }
+
+    pub fn transform_selection_lowercase(&mut self) -> bool {
+        if !self.has_selection() {
+            return false;
+        }
+        let sel = self.selected_range();
+        let lower = self.slice_bytes(sel.clone()).to_lowercase();
+        let start = sel.start;
+        let end = start + lower.len();
+        self.replace_byte_range(sel, &lower);
+        self.set_selection(start, end);
+        true
+    }
+
+    pub fn sort_selected_lines(&mut self) -> bool {
+        let (start_line, end_line) = if self.has_selection() {
+            let sel = self.selected_range();
+            let (s_line, _) = self.byte_to_line_col(sel.start);
+            let (mut e_line, e_col) = self.byte_to_line_col(sel.end);
+            if e_line > s_line && e_col == 0 {
+                e_line -= 1;
+            }
+            (s_line, e_line)
+        } else {
+            (0, self.line_count().saturating_sub(1))
+        };
+
+        if end_line <= start_line {
+            return false;
+        }
+
+        let mut lines: Vec<String> = (start_line..=end_line)
+            .map(|idx| self.line_text(idx))
+            .collect();
+        lines.sort_by(|a, b| {
+            a.to_lowercase()
+                .cmp(&b.to_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+
+        let replace_start = self.line_byte_range(start_line).start;
+        let replace_end = self.line_byte_range(end_line).end;
+        let joined = lines.join("\n");
+        let had_selection = self.has_selection();
+        self.replace_byte_range(replace_start..replace_end, &joined);
+        if had_selection {
+            self.set_selection(replace_start, replace_start + joined.len());
+        }
+        true
+    }
+
+    pub fn trim_trailing_whitespace(&mut self) -> usize {
+        let (start_line, end_line) = if self.has_selection() {
+            let sel = self.selected_range();
+            let (s_line, _) = self.byte_to_line_col(sel.start);
+            let (mut e_line, e_col) = self.byte_to_line_col(sel.end);
+            if e_line > s_line && e_col == 0 {
+                e_line -= 1;
+            }
+            (s_line, e_line)
+        } else {
+            (0, self.line_count().saturating_sub(1))
+        };
+
+        let mut trimmed_count = 0usize;
+        let mut rebuilt = Vec::with_capacity(end_line - start_line + 1);
+        for idx in start_line..=end_line {
+            let line = self.line_text(idx);
+            let trimmed = line.trim_end_matches([' ', '\t']);
+            if trimmed.len() != line.len() {
+                trimmed_count += 1;
+            }
+            rebuilt.push(trimmed.to_owned());
+        }
+
+        if trimmed_count == 0 {
+            return 0;
+        }
+
+        let replace_start = self.line_byte_range(start_line).start;
+        let replace_end = self.line_byte_range(end_line).end;
+        let joined = rebuilt.join("\n");
+        self.replace_byte_range(replace_start..replace_end, &joined);
+        trimmed_count
+    }
+
     pub fn previous_char_boundary(&self, byte_offset: usize) -> usize {
         let clamped = self.clamp_to_char_boundary(byte_offset);
         let char_idx = self.rope.byte_to_char(clamped);

@@ -12,7 +12,7 @@ pattern = '"(?:\\.|[^"\\])*"'
 token = "string"
 
 [[rules]]
-pattern = "'(?:\\\\.|[^'\\\\])*'"
+pattern = '\x27(?:\\.|[^\x27\\])*\x27'
 token = "string"
 
 [[rules]]

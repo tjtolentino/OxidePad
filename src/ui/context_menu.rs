@@ -1,0 +1,236 @@
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
+    Point, Size, StatefulInteractiveElement, Styled, div, px,
+};
+
+use crate::theme::ThemePalette;
+use crate::ui::workspace::OxideWorkspace;
+
+const MENU_WIDTH: f32 = 228.0;
+const MENU_ESTIMATED_HEIGHT: f32 = 356.0;
+
+pub fn render_editor_context_menu(
+    anchor_pos: Point<Pixels>,
+    viewport_size: Size<Pixels>,
+    has_selection: bool,
+    has_multiple_lines: bool,
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> impl IntoElement {
+    let max_x = (f32::from(viewport_size.width) - MENU_WIDTH - 8.0).max(6.0);
+    let max_y = (f32::from(viewport_size.height) - MENU_ESTIMATED_HEIGHT - 8.0).max(34.0);
+    let left_px = px(f32::from(anchor_pos.x).clamp(6.0, max_x));
+    let top_px = px(f32::from(anchor_pos.y).clamp(34.0, max_y));
+
+    let items: Vec<AnyElement> = vec![
+        ctx_item(
+            "Cut",
+            Some("Ctrl+X"),
+            has_selection,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_cut(window, cx);
+            }),
+        ),
+        ctx_item(
+            "Copy",
+            Some("Ctrl+C"),
+            true,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_copy(window, cx);
+            }),
+        ),
+        ctx_item(
+            "Paste",
+            Some("Ctrl+V"),
+            true,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_paste(window, cx);
+            }),
+        ),
+        ctx_item(
+            "Delete",
+            Some("Del"),
+            true,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_delete(window, cx);
+            }),
+        ),
+        ctx_separator(palette),
+        ctx_item(
+            "Delete Line",
+            Some("Ctrl+Shift+K"),
+            true,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_delete_line(window, cx);
+            }),
+        ),
+        ctx_item(
+            "Duplicate Line",
+            Some("Ctrl+D"),
+            true,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_duplicate_line(window, cx);
+            }),
+        ),
+        ctx_separator(palette),
+        ctx_item(
+            "UPPERCASE",
+            None,
+            has_selection,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_uppercase(window, cx);
+            }),
+        ),
+        ctx_item(
+            "lowercase",
+            None,
+            has_selection,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_lowercase(window, cx);
+            }),
+        ),
+        ctx_item(
+            "Sort Lines",
+            None,
+            has_multiple_lines,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_sort_lines(window, cx);
+            }),
+        ),
+        ctx_item(
+            "Trim Trailing Whitespace",
+            None,
+            true,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_trim_whitespace(window, cx);
+            }),
+        ),
+        ctx_separator(palette),
+        ctx_item(
+            "Undo",
+            Some("Ctrl+Z"),
+            true,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_undo(window, cx);
+            }),
+        ),
+        ctx_item(
+            "Redo",
+            Some("Ctrl+Y"),
+            true,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_redo(window, cx);
+            }),
+        ),
+        ctx_item(
+            "Select All",
+            Some("Ctrl+A"),
+            true,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_select_all(window, cx);
+            }),
+        ),
+    ];
+
+    div()
+        .id("editor-right-click-menu")
+        .absolute()
+        .top(top_px)
+        .left(left_px)
+        .w(px(MENU_WIDTH))
+        .max_h(px(380.0))
+        .overflow_scroll()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.elevated_bg)
+        .p(px(5.0))
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .text_size(px(12.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .children(items)
+}
+
+fn ctx_item<F>(
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    enabled: bool,
+    palette: ThemePalette,
+    on_click: F,
+) -> AnyElement
+where
+    F: Fn(&gpui::MouseUpEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+{
+    let text_col = if enabled {
+        palette.text_primary
+    } else {
+        palette.text_muted
+    };
+
+    let row = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(4.0))
+        .text_color(text_col)
+        .child(label)
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(palette.text_muted)
+                .child(shortcut.unwrap_or("")),
+        );
+
+    if enabled {
+        row.hover(move |s| s.bg(palette.tab_hover_bg).cursor_pointer())
+            .on_mouse_up(MouseButton::Left, on_click)
+            .into_any_element()
+    } else {
+        row.into_any_element()
+    }
+}
+
+fn ctx_separator(palette: ThemePalette) -> AnyElement {
+    div()
+        .h(px(1.0))
+        .my(px(4.0))
+        .mx(px(4.0))
+        .bg(palette.border_subtle)
+        .into_any_element()
+}
+

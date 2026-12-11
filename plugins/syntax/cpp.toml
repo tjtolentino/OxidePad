@@ -1,0 +1,39 @@
+id = "cpp"
+name = "C / C++"
+extensions = ["c", "h", "cpp", "hpp", "cc", "cxx", "hxx"]
+line_comments = ["//"]
+block_comment_start = "/*"
+block_comment_end = "*/"
+
+[[rules]]
+pattern = '^\s*#[a-zA-Z_]+.*'
+token = "attribute"
+
+[[rules]]
+pattern = '"(?:\\.|[^"\\])*"'
+token = "string"
+
+[[rules]]
+pattern = '\x27(?:\\.|[^\x27\\])*\x27'
+token = "string"
+
+[[rules]]
+pattern = '(?:alignas|alignof|auto|break|case|catch|class|const|constexpr|consteval|continue|decltype|default|delete|do|else|enum|explicit|export|extern|for|friend|goto|if|inline|mutable|namespace|new|noexcept|operator|override|private|protected|public|register|reinterpret_cast|return|sizeof|static|static_assert|static_cast|struct|switch|template|this|throw|try|typedef|typeid|typename|union|using|virtual|volatile|while)\b'
+token = "keyword"
+
+[[rules]]
+pattern = '(?:true|false|nullptr|NULL)\b'
+token = "constant"
+
+[[rules]]
+pattern = '(?:void|bool|char|short|int|long|float|double|signed|unsigned|size_t|uint8_t|uint16_t|uint32_t|uint64_t|int32_t|int64_t|string|vector|[A-Z][a-zA-Z0-9_]*)\b'
+token = "type_name"
+
+[[rules]]
+pattern = '(?:0x[0-9a-fA-F_]+|0b[01_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)\b'
+token = "number"
+
+[[rules]]
+pattern = '(?:->|::|[+\-*/%=!&|<>~^]+)'
+token = "operator"
+

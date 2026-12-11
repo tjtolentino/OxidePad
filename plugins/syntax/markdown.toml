@@ -1,0 +1,34 @@
+id = "markdown"
+name = "Markdown"
+extensions = ["md", "markdown", "mdx"]
+block_comment_start = "<!--"
+block_comment_end = "-->"
+
+[[rules]]
+pattern = '^#{1,6}\s+.*$'
+token = "heading"
+
+[[rules]]
+pattern = '^```.*$'
+token = "attribute"
+
+[[rules]]
+pattern = '`(?:\\.|[^`\\])*`'
+token = "string"
+
+[[rules]]
+pattern = '\*\*[^*]+\*\*|__[^_]+__'
+token = "keyword"
+
+[[rules]]
+pattern = '\[[^\]]+\]\([^)]+\)'
+token = "function"
+
+[[rules]]
+pattern = '^\s*(?:[-*+]|\d+\.)\s'
+token = "operator"
+
+[[rules]]
+pattern = '^\s*>.*$'
+token = "comment"
+

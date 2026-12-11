@@ -10,9 +10,9 @@ use gpui::{
 };
 
 use crate::actions::{
-    EditorBackspace, EditorBacktab, EditorCopy, EditorCut, EditorDelete, EditorDocEnd,
-    EditorDocStart, EditorDown, EditorDuplicateLine, EditorEnd, EditorEnter, EditorHome,
-    EditorLeft, EditorPageDown, EditorPageUp, EditorPaste, EditorRedo, EditorRight,
+    EditorBackspace, EditorBacktab, EditorCopy, EditorCut, EditorDelete, EditorDeleteLine,
+    EditorDocEnd, EditorDocStart, EditorDown, EditorDuplicateLine, EditorEnd, EditorEnter,
+    EditorHome, EditorLeft, EditorPageDown, EditorPageUp, EditorPaste, EditorRedo, EditorRight,
     EditorSelectAll, EditorSelectDocEnd, EditorSelectDocStart, EditorSelectDown, EditorSelectEnd,
     EditorSelectHome, EditorSelectLeft, EditorSelectRight, EditorSelectUp, EditorSelectWordLeft,
     EditorSelectWordRight, EditorTab, EditorUndo, EditorUp, EditorWordLeft, EditorWordRight,
@@ -20,17 +20,7 @@ use crate::actions::{
 use crate::editor::Document;
 use crate::storage::AppSettings;
 use crate::syntax::{HighlightSpan, SyntaxRegistry, TokenKind};
-use crate::theme::ThemePalette;
-
-pub fn monospace_font_family() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "Consolas"
-    } else if cfg!(target_os = "macos") {
-        "Menlo"
-    } else {
-        "DejaVu Sans Mono"
-    }
-}
+use crate::theme::{ThemePalette, ThemeRegistry};
 
 #[derive(Clone)]
 struct RenderedRowHitbox {
@@ -69,9 +59,11 @@ pub struct EditorView {
     pub closed_documents: Vec<Document>,
     pub next_untitled_counter: usize,
     pub syntax_registry: Arc<SyntaxRegistry>,
+    pub theme_registry: Arc<ThemeRegistry>,
     pub settings: AppSettings,
     pub find_query: String,
     pub find_case_sensitive: bool,
+    pub pending_context_menu_pos: Option<Point<Pixels>>,
     last_bounds: Option<Bounds<Pixels>>,
     last_rows: Vec<RenderedRowHitbox>,
     last_visible_lines: usize,
@@ -84,6 +76,7 @@ impl EditorView {
         active_index: usize,
         next_untitled_counter: usize,
         syntax_registry: Arc<SyntaxRegistry>,
+        theme_registry: Arc<ThemeRegistry>,
         settings: AppSettings,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -102,9 +95,11 @@ impl EditorView {
             closed_documents: Vec::new(),
             next_untitled_counter: counter,
             syntax_registry,
+            theme_registry,
             settings,
             find_query: String::new(),
             find_case_sensitive: false,
+            pending_context_menu_pos: None,
             last_bounds: None,
             last_rows: Vec::new(),
             last_visible_lines: 24,
@@ -113,7 +108,7 @@ impl EditorView {
     }
 
     pub fn palette(&self) -> ThemePalette {
-        ThemePalette::for_mode(self.settings.theme)
+        self.theme_registry.get_or_fallback(&self.settings.theme_id)
     }
 
     pub fn active_doc(&self) -> &Document {
@@ -199,6 +194,24 @@ impl EditorView {
             self.active_doc_mut().set_cursor(offset);
         }
         window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        self.is_mouse_selecting = false;
+        let offset = self.doc_offset_for_mouse(event.position);
+        let sel = self.active_doc().selected_range();
+        if sel.is_empty() || offset < sel.start || offset > sel.end {
+            self.active_doc_mut().set_cursor(offset);
+            window.notify_text_selection_changed(&self.focus_handle);
+        }
+        self.pending_context_menu_pos = Some(event.position);
         cx.notify();
     }
 
@@ -402,6 +415,68 @@ impl EditorView {
         self.notify_selection(window, cx);
     }
 
+    pub fn trigger_select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_select_all(&EditorSelectAll, window, cx);
+    }
+
+    pub fn trigger_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_copy(&EditorCopy, window, cx);
+    }
+
+    pub fn trigger_cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_cut(&EditorCut, window, cx);
+    }
+
+    pub fn trigger_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_paste(&EditorPaste, window, cx);
+    }
+
+    pub fn trigger_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_undo(&EditorUndo, window, cx);
+    }
+
+    pub fn trigger_redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_redo(&EditorRedo, window, cx);
+    }
+
+    pub fn trigger_duplicate_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_duplicate_line(&EditorDuplicateLine, window, cx);
+    }
+
+    pub fn trigger_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_delete(&EditorDelete, window, cx);
+    }
+
+    pub fn trigger_delete_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_delete_line(&EditorDeleteLine, window, cx);
+    }
+
+    pub fn trigger_uppercase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_doc_mut().transform_selection_uppercase() {
+            self.notify_edit(window, cx);
+        }
+    }
+
+    pub fn trigger_lowercase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_doc_mut().transform_selection_lowercase() {
+            self.notify_edit(window, cx);
+        }
+    }
+
+    pub fn trigger_sort_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_doc_mut().sort_selected_lines() {
+            self.notify_edit(window, cx);
+        }
+    }
+
+    pub fn trigger_trim_whitespace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let count = self.active_doc_mut().trim_trailing_whitespace();
+        if count > 0 {
+            self.notify_edit(window, cx);
+        }
+        count
+    }
+
     fn on_select_all(&mut self, _: &EditorSelectAll, window: &mut Window, cx: &mut Context<Self>) {
         self.active_doc_mut().select_all();
         window.notify_text_selection_changed(&self.focus_handle);
@@ -459,6 +534,17 @@ impl EditorView {
     ) {
         self.active_doc_mut().duplicate_current_line();
         self.notify_edit(window, cx);
+    }
+
+    fn on_delete_line(
+        &mut self,
+        _: &EditorDeleteLine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_doc_mut().delete_selected_lines() {
+            self.notify_edit(window, cx);
+        }
     }
 }
 
@@ -1055,7 +1141,7 @@ impl Render for EditorView {
             .size_full()
             .overflow_hidden()
             .bg(palette.editor_bg)
-            .font_family(monospace_font_family())
+            .font_family(SharedString::from(self.settings.font_family.clone()))
             .text_size(font_size)
             .line_height(line_height)
             .text_color(palette.syntax.plain)
@@ -1093,7 +1179,9 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_duplicate_line))
+            .on_action(cx.listener(Self::on_delete_line))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))

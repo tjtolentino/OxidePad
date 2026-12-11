@@ -1,0 +1,39 @@
+id = "css"
+name = "CSS"
+extensions = ["css", "scss"]
+line_comments = ["//"]
+block_comment_start = "/*"
+block_comment_end = "*/"
+
+[[rules]]
+pattern = '@[a-zA-Z-]+'
+token = "keyword"
+
+[[rules]]
+pattern = '"(?:\\.|[^"\\])*"'
+token = "string"
+
+[[rules]]
+pattern = '\x27(?:\\.|[^\x27\\])*\x27'
+token = "string"
+
+[[rules]]
+pattern = '#[0-9a-fA-F]{3,8}\b'
+token = "constant"
+
+[[rules]]
+pattern = '--[a-zA-Z0-9_-]+'
+token = "attribute"
+
+[[rules]]
+pattern = '[a-zA-Z-]+\s*:'
+token = "attribute"
+
+[[rules]]
+pattern = '\.[a-zA-Z_-][a-zA-Z0-9_-]*'
+token = "type_name"
+
+[[rules]]
+pattern = '-?\d+(?:\.\d+)?(?:px|rem|em|vh|vw|%|s|ms|deg)?'
+token = "number"
+

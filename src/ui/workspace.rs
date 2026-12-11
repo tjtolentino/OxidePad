@@ -5,28 +5,33 @@ use std::time::Duration;
 
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, prelude::FluentBuilder, px,
+    MouseButton, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::actions::{
-    CloseActiveTab, DismissOverlay, FindNextAction, FindPreviousAction, NewTab, NextTab, OpenFile,
-    PreviousTab, ReloadSyntaxPlugins, ReopenClosedTab, SaveFile, SaveFileAs, ShowFind,
-    ShowGoToLine, ShowReplace, ToggleAutosave, ToggleLineNumbers, ToggleTabOrientation,
-    ToggleTheme, ToggleWordWrap, ZoomIn, ZoomOut, ZoomReset,
+    ClearRecentFiles, CloseActiveTab, CycleTabPosition, CycleTheme, DismissOverlay, FindNextAction,
+    FindPreviousAction, NewTab, NextTab, OpenFile, PreviousTab, ReloadPlugins, ReopenClosedTab,
+    SaveFile, SaveFileAs, SetTabsLeft, SetTabsRight, SetTabsTop, ShowAbout, ShowFind, ShowGoToLine,
+    ShowReplace, ToggleAutosave, ToggleLineNumbers, ToggleWordWrap, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::editor::Document;
 use crate::storage::{
-    AppSettings, SessionStore, TabOrientation, write_file_atomic,
+    AppSettings, SessionStore, TabPosition, record_recent_file, write_file_atomic,
 };
 use crate::syntax::{SyntaxInfo, SyntaxRegistry};
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, ThemeRegistry};
+use crate::ui::about_modal::render_about_modal;
+use crate::ui::context_menu::render_editor_context_menu;
 use crate::ui::editor_view::EditorView;
 use crate::ui::find_bar::{OverlayBarProps, OverlayMode, render_overlay_bar};
+use crate::ui::menu_bar::{
+    ActiveMenu, ActiveSubmenu, MenuDropdownProps, SubmenuFlyoutProps, render_active_submenu,
+    render_menu_bar, render_menu_dropdown,
+};
 use crate::ui::mini_input::MiniTextInput;
 use crate::ui::status_bar::{StatusSnapshot, render_status_bar};
 use crate::ui::tab_bar::{TabSummary, render_horizontal_tabs, render_vertical_tabs};
-use crate::ui::toolbar::render_toolbar;
 
 pub struct OxideWorkspace {
     focus_handle: FocusHandle,
@@ -35,9 +40,17 @@ pub struct OxideWorkspace {
     replace_input: Entity<MiniTextInput>,
     goto_input: Entity<MiniTextInput>,
     overlay_mode: Option<OverlayMode>,
+    open_menu: Option<ActiveMenu>,
+    open_submenu: Option<ActiveSubmenu>,
+    context_menu_pos: Option<Point<Pixels>>,
     show_syntax_picker: bool,
+    show_about: bool,
+    recent_files: Vec<PathBuf>,
+    preferred_fonts: Vec<String>,
+    other_fonts: Vec<String>,
     session_store: SessionStore,
-    bundled_plugins_dir: PathBuf,
+    bundled_syntax_dir: PathBuf,
+    bundled_themes_dir: PathBuf,
     status_notice: String,
 }
 
@@ -45,14 +58,19 @@ impl OxideWorkspace {
     pub fn new(cli_files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session_store = SessionStore::with_default_dir();
         let _ = session_store.ensure_dirs();
-        let bundled_plugins_dir = locate_bundled_plugins_dir();
+        let bundled_syntax_dir = locate_bundled_plugin_subdir("syntax");
+        let bundled_themes_dir = locate_bundled_plugin_subdir("themes");
 
         let syntax_registry = Arc::new(build_syntax_registry(
-            &bundled_plugins_dir,
-            &session_store.user_plugins_syntaxes_dir(),
+            &bundled_syntax_dir,
+            &session_store.user_plugins_syntax_dir(),
+        ));
+        let theme_registry = Arc::new(build_theme_registry(
+            &bundled_themes_dir,
+            &session_store.user_plugins_themes_dir(),
         ));
 
-        let (settings, mut docs, mut active_idx, mut next_untitled) =
+        let (mut settings, mut docs, mut active_idx, mut next_untitled, mut recent_files) =
             if let Some((manifest, restored_tabs)) = session_store.load_session(&syntax_registry) {
                 let docs: Vec<Document> = restored_tabs.into_iter().map(|t| t.document).collect();
                 (
@@ -60,10 +78,23 @@ impl OxideWorkspace {
                     docs,
                     manifest.active_tab_index,
                     manifest.next_untitled_index.max(1),
+                    manifest.recent_files,
                 )
             } else {
-                (AppSettings::default(), Vec::new(), 0, 1)
+                (AppSettings::default(), Vec::new(), 0, 1, Vec::new())
             };
+
+        if recent_files.is_empty() {
+            for doc in &docs {
+                if let Some(path) = doc.file_path.clone() {
+                    record_recent_file(&mut recent_files, path);
+                }
+            }
+        }
+
+        if let Some(resolved_theme) = theme_registry.resolve_id(&settings.theme_id) {
+            settings.theme_id = resolved_theme;
+        }
 
         for path in cli_files {
             if let Some(existing) = docs
@@ -71,6 +102,7 @@ impl OxideWorkspace {
                 .position(|d| d.file_path.as_deref() == Some(path.as_path()))
             {
                 active_idx = existing;
+                record_recent_file(&mut recent_files, path);
                 continue;
             }
             if let Ok(raw) = fs::read_to_string(&path) {
@@ -82,6 +114,7 @@ impl OxideWorkspace {
                     .unwrap_or("Untitled")
                     .to_owned();
                 let syntax = syntax_registry.detect_syntax_id(Some(&path));
+                record_recent_file(&mut recent_files, path.clone());
                 let mut doc = Document::from_raw_text(id, title, Some(path), &raw, syntax);
                 doc.mark_saved();
                 docs.push(doc);
@@ -89,7 +122,8 @@ impl OxideWorkspace {
             }
         }
 
-        let palette = ThemePalette::for_mode(settings.theme);
+        let palette = theme_registry.get_or_fallback(&settings.theme_id);
+        let (preferred_fonts, other_fonts) = discover_editor_fonts(cx);
 
         let editor = cx.new(|cx| {
             EditorView::new(
@@ -97,11 +131,22 @@ impl OxideWorkspace {
                 active_idx,
                 next_untitled,
                 syntax_registry.clone(),
+                theme_registry.clone(),
                 settings,
                 cx,
             )
         });
-        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        cx.observe(&editor, |ws, editor, cx| {
+            let requested_pos = editor.update(cx, |ed, _| ed.pending_context_menu_pos.take());
+            if let Some(pos) = requested_pos {
+                ws.open_menu = None;
+                ws.open_submenu = None;
+                ws.show_syntax_picker = false;
+                ws.context_menu_pos = Some(pos);
+            }
+            cx.notify();
+        })
+        .detach();
 
         let find_input = cx.new(|cx| MiniTextInput::new("Find text...", palette, cx));
         let replace_input = cx.new(|cx| MiniTextInput::new("Replace with...", palette, cx));
@@ -157,9 +202,17 @@ impl OxideWorkspace {
             replace_input,
             goto_input,
             overlay_mode: None,
+            open_menu: None,
+            open_submenu: None,
+            context_menu_pos: None,
             show_syntax_picker: false,
+            show_about: false,
+            recent_files,
+            preferred_fonts,
+            other_fonts,
             session_store,
-            bundled_plugins_dir,
+            bundled_syntax_dir,
+            bundled_themes_dir,
             status_notice: "Ready".to_owned(),
         };
 
@@ -190,6 +243,7 @@ impl OxideWorkspace {
 
     pub fn run_autosave_pass(&mut self, force_notice: bool, cx: &mut Context<Self>) {
         let store = self.session_store.clone();
+        let recent = self.recent_files.clone();
         let mut saved_count = 0usize;
         self.editor.update(cx, |ed, cx| {
             if let Ok(count) = store.perform_autosave(
@@ -197,6 +251,7 @@ impl OxideWorkspace {
                 &mut ed.documents,
                 ed.active_index,
                 ed.next_untitled_counter,
+                &recent,
             ) {
                 saved_count = count;
                 if count > 0 {
@@ -212,6 +267,51 @@ impl OxideWorkspace {
         }
     }
 
+    pub fn toggle_menu(&mut self, target: ActiveMenu, cx: &mut Context<Self>) {
+        if self.open_menu == Some(target) {
+            self.open_menu = None;
+        } else {
+            self.open_menu = Some(target);
+            self.show_syntax_picker = false;
+            self.context_menu_pos = None;
+        }
+        self.open_submenu = None;
+        cx.notify();
+    }
+
+    pub fn set_open_menu(&mut self, menu: Option<ActiveMenu>, cx: &mut Context<Self>) {
+        if self.open_menu != menu {
+            self.open_menu = menu;
+            self.open_submenu = None;
+            if menu.is_some() {
+                self.show_syntax_picker = false;
+                self.context_menu_pos = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_open_submenu(&mut self, submenu: Option<ActiveSubmenu>, cx: &mut Context<Self>) {
+        if self.open_submenu != submenu {
+            self.open_submenu = submenu;
+            cx.notify();
+        }
+    }
+
+    pub fn close_menus(&mut self, cx: &mut Context<Self>) {
+        if self.open_menu.is_some()
+            || self.open_submenu.is_some()
+            || self.show_syntax_picker
+            || self.context_menu_pos.is_some()
+        {
+            self.open_menu = None;
+            self.open_submenu = None;
+            self.show_syntax_picker = false;
+            self.context_menu_pos = None;
+            cx.notify();
+        }
+    }
+
     pub fn create_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |ed, cx| {
             let idx = ed.next_untitled_counter;
@@ -221,7 +321,7 @@ impl OxideWorkspace {
             ed.active_index = ed.documents.len() - 1;
             cx.notify();
         });
-        self.show_syntax_picker = false;
+        self.close_menus(cx);
         self.focus_editor(window, cx);
         self.run_autosave_pass(false, cx);
     }
@@ -233,7 +333,7 @@ impl OxideWorkspace {
                 cx.notify();
             }
         });
-        self.show_syntax_picker = false;
+        self.close_menus(cx);
         self.focus_editor(window, cx);
     }
 
@@ -358,8 +458,13 @@ impl OxideWorkspace {
             let id = format!("tab-{}", ed.next_untitled_counter);
             ed.next_untitled_counter += 1;
             let syntax = ed.syntax_registry.detect_syntax_id(Some(&path));
-            let mut doc =
-                Document::from_raw_text(id, display_name.clone(), Some(path), &raw, syntax);
+            let mut doc = Document::from_raw_text(
+                id,
+                display_name.clone(),
+                Some(path.clone()),
+                &raw,
+                syntax,
+            );
             doc.mark_saved();
 
             if replace_blank_untitled {
@@ -372,9 +477,30 @@ impl OxideWorkspace {
             cx.notify();
         });
 
+        record_recent_file(&mut self.recent_files, path);
         self.status_notice = format!("Opened {}", display_name);
         self.focus_editor(window, cx);
         self.run_autosave_pass(false, cx);
+    }
+
+    pub fn clear_recent_files(&mut self, cx: &mut Context<Self>) {
+        self.recent_files.clear();
+        self.status_notice = "Cleared recent file history".to_owned();
+        self.run_autosave_pass(true, cx);
+    }
+
+    pub fn open_about(&mut self, cx: &mut Context<Self>) {
+        self.close_menus(cx);
+        self.show_about = true;
+        cx.notify();
+    }
+
+    pub fn close_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_about {
+            self.show_about = false;
+            self.focus_editor(window, cx);
+            cx.notify();
+        }
     }
 
     pub fn save_active_tab(
@@ -435,6 +561,7 @@ impl OxideWorkspace {
 
         match save_result {
             Ok((doc_id, name)) => {
+                record_recent_file(&mut self.recent_files, path);
                 let _ = self.session_store.remove_recovery_buffer(&doc_id);
                 self.status_notice = format!("Saved {}", name);
                 self.run_autosave_pass(true, cx);
@@ -446,29 +573,63 @@ impl OxideWorkspace {
         }
     }
 
-    pub fn toggle_tab_orientation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_tab_position(
+        &mut self,
+        position: TabPosition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.editor.update(cx, |ed, cx| {
-            ed.settings.tab_orientation = ed.settings.tab_orientation.toggled();
+            ed.settings.tab_position = position;
             cx.notify();
         });
+        self.status_notice = format!("Tabs moved to {}", position.label());
         self.focus_editor(window, cx);
-        self.run_autosave_pass(false, cx);
+        self.run_autosave_pass(true, cx);
     }
 
-    pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let new_palette = self.editor.update(cx, |ed, cx| {
-            ed.settings.theme = ed.settings.theme.toggled();
+    pub fn cycle_tab_position(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.editor.read(cx).settings.tab_position.cycled();
+        self.set_tab_position(next, window, cx);
+    }
+
+    pub fn select_theme(
+        &mut self,
+        theme_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (new_palette, theme_name) = self.editor.update(cx, |ed, cx| {
+            let resolved = ed
+                .theme_registry
+                .resolve_id(&theme_id)
+                .unwrap_or(theme_id.clone());
+            let name = ed.theme_registry.display_name(&resolved);
+            ed.settings.theme_id = resolved;
             cx.notify();
-            ed.palette()
+            (ed.palette(), name)
         });
-        self.find_input
-            .update(cx, |i, cx| i.set_palette(new_palette, cx));
-        self.replace_input
-            .update(cx, |i, cx| i.set_palette(new_palette, cx));
-        self.goto_input
-            .update(cx, |i, cx| i.set_palette(new_palette, cx));
+        self.sync_input_palettes(new_palette, cx);
+        self.status_notice = format!("Theme: {}", theme_name);
         self.focus_editor(window, cx);
-        self.run_autosave_pass(false, cx);
+        self.run_autosave_pass(true, cx);
+    }
+
+    pub fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_id = {
+            let ed = self.editor.read(cx);
+            ed.theme_registry.next_theme_id(&ed.settings.theme_id)
+        };
+        self.select_theme(next_id, window, cx);
+    }
+
+    fn sync_input_palettes(&mut self, palette: ThemePalette, cx: &mut Context<Self>) {
+        self.find_input
+            .update(cx, |i, cx| i.set_palette(palette, cx));
+        self.replace_input
+            .update(cx, |i, cx| i.set_palette(palette, cx));
+        self.goto_input
+            .update(cx, |i, cx| i.set_palette(palette, cx));
     }
 
     pub fn toggle_word_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -519,6 +680,32 @@ impl OxideWorkspace {
         self.run_autosave_pass(false, cx);
     }
 
+    pub fn set_font_size(&mut self, size_pt: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let clamped = size_pt.clamp(10.0, 32.0);
+        self.editor.update(cx, |ed, cx| {
+            ed.settings.font_size = clamped;
+            cx.notify();
+        });
+        self.status_notice = format!("Font size: {} pt", clamped.round() as u32);
+        self.focus_editor(window, cx);
+        self.run_autosave_pass(true, cx);
+    }
+
+    pub fn set_font_family(
+        &mut self,
+        family: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |ed, cx| {
+            ed.settings.font_family = family.clone();
+            cx.notify();
+        });
+        self.status_notice = format!("Font: {}", family);
+        self.focus_editor(window, cx);
+        self.run_autosave_pass(true, cx);
+    }
+
     pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
         self.editor.update(cx, |ed, cx| {
             ed.settings.font_size = 14.0;
@@ -529,6 +716,11 @@ impl OxideWorkspace {
 
     pub fn toggle_syntax_picker(&mut self, cx: &mut Context<Self>) {
         self.show_syntax_picker = !self.show_syntax_picker;
+        if self.show_syntax_picker {
+            self.open_menu = None;
+            self.open_submenu = None;
+            self.context_menu_pos = None;
+        }
         cx.notify();
     }
 
@@ -542,30 +734,116 @@ impl OxideWorkspace {
         self.run_autosave_pass(false, cx);
     }
 
-    pub fn reload_syntax_plugins(&mut self, cx: &mut Context<Self>) {
-        let reg = Arc::new(build_syntax_registry(
-            &self.bundled_plugins_dir,
-            &self.session_store.user_plugins_syntaxes_dir(),
+    pub fn reload_all_plugins(&mut self, cx: &mut Context<Self>) {
+        let syn_reg = Arc::new(build_syntax_registry(
+            &self.bundled_syntax_dir,
+            &self.session_store.user_plugins_syntax_dir(),
         ));
-        let count = reg
+        let theme_reg = Arc::new(build_theme_registry(
+            &self.bundled_themes_dir,
+            &self.session_store.user_plugins_themes_dir(),
+        ));
+        let syn_count = syn_reg
             .available_syntaxes()
             .iter()
             .filter(|s| s.is_plugin)
             .count();
-        self.editor.update(cx, |ed, cx| {
-            ed.syntax_registry = reg;
+        let theme_count = theme_reg.available_themes().len();
+
+        let new_palette = self.editor.update(cx, |ed, cx| {
+            ed.syntax_registry = syn_reg;
+            ed.theme_registry = theme_reg;
+            if let Some(resolved) = ed.theme_registry.resolve_id(&ed.settings.theme_id) {
+                ed.settings.theme_id = resolved;
+            }
             cx.notify();
+            ed.palette()
         });
-        self.status_notice = format!("Loaded {} syntax plugins", count);
+        self.sync_input_palettes(new_palette, cx);
+        self.status_notice = format!("Loaded {} syntaxes, {} themes", syn_count, theme_count);
         cx.notify();
     }
 
-    pub fn toggle_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay_mode == Some(OverlayMode::Find) {
-            self.dismiss_overlay(window, cx);
-        } else {
-            self.open_overlay(OverlayMode::Find, window, cx);
-        }
+    // Direct Edit menu delegation methods
+    pub fn editor_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |ed, cx| ed.trigger_undo(window, cx));
+        self.focus_editor(window, cx);
+    }
+
+    pub fn editor_redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |ed, cx| ed.trigger_redo(window, cx));
+        self.focus_editor(window, cx);
+    }
+
+    pub fn editor_cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |ed, cx| ed.trigger_cut(window, cx));
+        self.focus_editor(window, cx);
+    }
+
+    pub fn editor_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |ed, cx| ed.trigger_copy(window, cx));
+        self.focus_editor(window, cx);
+    }
+
+    pub fn editor_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |ed, cx| ed.trigger_paste(window, cx));
+        self.focus_editor(window, cx);
+    }
+
+    pub fn editor_select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |ed, cx| ed.trigger_select_all(window, cx));
+        self.focus_editor(window, cx);
+    }
+
+    pub fn editor_duplicate_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |ed, cx| ed.trigger_duplicate_line(window, cx));
+        self.focus_editor(window, cx);
+    }
+
+    pub fn editor_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |ed, cx| ed.trigger_delete(window, cx));
+        self.focus_editor(window, cx);
+    }
+
+    pub fn editor_delete_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |ed, cx| ed.trigger_delete_line(window, cx));
+        self.focus_editor(window, cx);
+    }
+
+    pub fn editor_uppercase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |ed, cx| ed.trigger_uppercase(window, cx));
+        self.focus_editor(window, cx);
+    }
+
+    pub fn editor_lowercase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |ed, cx| ed.trigger_lowercase(window, cx));
+        self.focus_editor(window, cx);
+    }
+
+    pub fn editor_sort_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |ed, cx| ed.trigger_sort_lines(window, cx));
+        self.focus_editor(window, cx);
+    }
+
+    pub fn editor_trim_whitespace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self
+            .editor
+            .update(cx, |ed, cx| ed.trigger_trim_whitespace(window, cx));
+        self.status_notice = format!("Trimmed trailing whitespace on {} lines", count);
+        self.focus_editor(window, cx);
+        cx.notify();
     }
 
     pub fn open_overlay(
@@ -575,7 +853,7 @@ impl OxideWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.overlay_mode = Some(mode);
-        self.show_syntax_picker = false;
+        self.close_menus(cx);
 
         match mode {
             OverlayMode::Find | OverlayMode::Replace => {
@@ -607,8 +885,20 @@ impl OxideWorkspace {
     }
 
     pub fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_about {
+            self.close_about(window, cx);
+            return;
+        }
+        if self.open_menu.is_some()
+            || self.open_submenu.is_some()
+            || self.show_syntax_picker
+            || self.context_menu_pos.is_some()
+        {
+            self.close_menus(cx);
+            self.focus_editor(window, cx);
+            return;
+        }
         self.overlay_mode = None;
-        self.show_syntax_picker = false;
         self.editor.update(cx, |ed, cx| {
             ed.find_query.clear();
             cx.notify();
@@ -685,7 +975,9 @@ impl OxideWorkspace {
                 ed.ensure_cursor_visible();
                 cx.notify();
             });
-            self.dismiss_overlay(window, cx);
+            self.overlay_mode = None;
+            self.focus_editor(window, cx);
+            cx.notify();
         }
     }
 
@@ -707,7 +999,7 @@ impl OxideWorkspace {
             .bottom(px(30.0))
             .right(px(12.0))
             .w(px(220.0))
-            .max_h(px(320.0))
+            .max_h(px(340.0))
             .overflow_scroll()
             .rounded(px(6.0))
             .border_1()
@@ -734,10 +1026,10 @@ impl OxideWorkspace {
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|ws, _, _window, cx| {
-                            ws.reload_syntax_plugins(cx);
+                            ws.reload_all_plugins(cx);
                         }),
                     )
-                    .child("Reload Syntax Plugins"),
+                    .child("Reload Plugins"),
             )
             .children(syntaxes.iter().map(|syn| {
                 let id_clone = syn.id.clone();
@@ -746,11 +1038,6 @@ impl OxideWorkspace {
                     palette.accent_soft
                 } else {
                     gpui::transparent_black().into()
-                };
-                let label = if syn.is_plugin {
-                    format!("{}  (plugin)", syn.name)
-                } else {
-                    syn.name.clone()
                 };
 
                 div()
@@ -771,7 +1058,7 @@ impl OxideWorkspace {
                             ws.select_syntax(id_clone.clone(), window, cx);
                         }),
                     )
-                    .child(SharedString::from(label))
+                    .child(SharedString::from(syn.name.clone()))
             }))
     }
 }
@@ -783,17 +1070,21 @@ impl Focusable for OxideWorkspace {
 }
 
 impl Render for OxideWorkspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport_size = window.viewport_size();
         let (
             settings,
             palette,
             tabs,
-            is_active_dirty,
             status_snap,
             match_count,
             case_sensitive,
             syntaxes,
+            themes,
+            resolved_theme_id,
             active_syntax_id,
+            has_selection,
+            has_multiple_lines,
         ) = {
             let ed = self.editor.read(cx);
             let palette = ed.palette();
@@ -839,21 +1130,31 @@ impl Render for OxideWorkspace {
                 status_notice: self.status_notice.clone(),
             };
 
+            let resolved_theme = ed
+                .theme_registry
+                .resolve_id(&ed.settings.theme_id)
+                .unwrap_or_else(|| ed.settings.theme_id.clone());
+
             (
                 ed.settings.clone(),
                 palette,
                 tabs,
-                active.is_dirty(),
                 snap,
                 match_count,
                 ed.find_case_sensitive,
                 ed.syntax_registry.available_syntaxes(),
+                ed.theme_registry.available_themes(),
+                resolved_theme,
                 active.syntax_id.clone(),
+                active.has_selection(),
+                active.line_count() > 1,
             )
         };
 
-        let find_open = self.overlay_mode.is_some();
-        let is_horizontal_tabs = settings.tab_orientation == TabOrientation::Horizontal;
+        let tab_pos = settings.tab_position;
+        let has_floating_popover = self.open_menu.is_some()
+            || self.show_syntax_picker
+            || self.context_menu_pos.is_some();
 
         div()
             .key_context("OxideWorkspace")
@@ -889,11 +1190,20 @@ impl Render for OxideWorkspace {
             .on_action(cx.listener(|ws, _: &PreviousTab, window, cx| {
                 ws.cycle_tab(false, window, cx);
             }))
-            .on_action(cx.listener(|ws, _: &ToggleTabOrientation, window, cx| {
-                ws.toggle_tab_orientation(window, cx);
+            .on_action(cx.listener(|ws, _: &CycleTabPosition, window, cx| {
+                ws.cycle_tab_position(window, cx);
             }))
-            .on_action(cx.listener(|ws, _: &ToggleTheme, window, cx| {
-                ws.toggle_theme(window, cx);
+            .on_action(cx.listener(|ws, _: &SetTabsTop, window, cx| {
+                ws.set_tab_position(TabPosition::Top, window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &SetTabsLeft, window, cx| {
+                ws.set_tab_position(TabPosition::Left, window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &SetTabsRight, window, cx| {
+                ws.set_tab_position(TabPosition::Right, window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &CycleTheme, window, cx| {
+                ws.cycle_theme(window, cx);
             }))
             .on_action(cx.listener(|ws, _: &ToggleWordWrap, window, cx| {
                 ws.toggle_word_wrap(window, cx);
@@ -904,8 +1214,8 @@ impl Render for OxideWorkspace {
             .on_action(cx.listener(|ws, _: &ToggleAutosave, _window, cx| {
                 ws.toggle_autosave(cx);
             }))
-            .on_action(cx.listener(|ws, _: &ReloadSyntaxPlugins, _window, cx| {
-                ws.reload_syntax_plugins(cx);
+            .on_action(cx.listener(|ws, _: &ReloadPlugins, _window, cx| {
+                ws.reload_all_plugins(cx);
             }))
             .on_action(cx.listener(|ws, _: &ZoomIn, _window, cx| {
                 ws.adjust_zoom(1.0, cx);
@@ -925,6 +1235,12 @@ impl Render for OxideWorkspace {
             .on_action(cx.listener(|ws, _: &ShowGoToLine, window, cx| {
                 ws.open_overlay(OverlayMode::GoToLine, window, cx);
             }))
+            .on_action(cx.listener(|ws, _: &ShowAbout, _window, cx| {
+                ws.open_about(cx);
+            }))
+            .on_action(cx.listener(|ws, _: &ClearRecentFiles, _window, cx| {
+                ws.clear_recent_files(cx);
+            }))
             .on_action(cx.listener(|ws, _: &DismissOverlay, window, cx| {
                 ws.dismiss_overlay(window, cx);
             }))
@@ -934,14 +1250,8 @@ impl Render for OxideWorkspace {
             .on_action(cx.listener(|ws, _: &FindPreviousAction, window, cx| {
                 ws.find_previous(window, cx);
             }))
-            .child(render_toolbar(
-                &settings,
-                palette,
-                is_active_dirty,
-                find_open,
-                cx,
-            ))
-            .when(is_horizontal_tabs, |root| {
+            .child(render_menu_bar(self.open_menu, palette, cx))
+            .when(tab_pos == TabPosition::Top, |root| {
                 root.child(render_horizontal_tabs(&tabs, palette, cx))
             })
             .child(
@@ -950,8 +1260,8 @@ impl Render for OxideWorkspace {
                     .flex_row()
                     .flex_1()
                     .overflow_hidden()
-                    .when(!is_horizontal_tabs, |body| {
-                        body.child(render_vertical_tabs(&tabs, palette, cx))
+                    .when(tab_pos == TabPosition::Left, |body| {
+                        body.child(render_vertical_tabs(&tabs, TabPosition::Left, palette, cx))
                     })
                     .child(
                         div()
@@ -975,9 +1285,72 @@ impl Render for OxideWorkspace {
                                 ))
                             })
                             .child(self.editor.clone()),
-                    ),
+                    )
+                    .when(tab_pos == TabPosition::Right, |body| {
+                        body.child(render_vertical_tabs(&tabs, TabPosition::Right, palette, cx))
+                    }),
             )
             .child(render_status_bar(&status_snap, palette, cx))
+            .when(has_floating_popover, |root| {
+                root.child(
+                    div()
+                        .id("floating-popover-backdrop")
+                        .absolute()
+                        .top(px(32.0))
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .bottom(px(0.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ws, _, window, cx| {
+                                cx.stop_propagation();
+                                ws.close_menus(cx);
+                                ws.focus_editor(window, cx);
+                            }),
+                        ),
+                )
+            })
+            .when_some(self.open_menu, |root, menu| {
+                root.child(render_menu_dropdown(
+                    MenuDropdownProps {
+                        menu,
+                        settings: &settings,
+                        open_submenu: self.open_submenu,
+                        palette,
+                    },
+                    cx,
+                ))
+            })
+            .when_some(
+                self.open_menu.zip(self.open_submenu).and_then(|(m, sub)| {
+                    sub.belongs_to(m).then_some(sub)
+                }),
+                |root, submenu| {
+                    root.child(render_active_submenu(
+                        SubmenuFlyoutProps {
+                            submenu,
+                            settings: &settings,
+                            themes: &themes,
+                            resolved_theme_id: &resolved_theme_id,
+                            recent_files: &self.recent_files,
+                            preferred_fonts: &self.preferred_fonts,
+                            other_fonts: &self.other_fonts,
+                            palette,
+                        },
+                        cx,
+                    ))
+                },
+            )
+            .when_some(self.context_menu_pos, |root, pos| {
+                root.child(render_editor_context_menu(
+                    pos,
+                    viewport_size,
+                    has_selection,
+                    has_multiple_lines,
+                    palette,
+                    cx,
+                ))
+            })
             .when(self.show_syntax_picker, |root| {
                 root.child(self.render_syntax_popover(
                     &syntaxes,
@@ -986,11 +1359,14 @@ impl Render for OxideWorkspace {
                     cx,
                 ))
             })
+            .when(self.show_about, |root| {
+                root.child(render_about_modal(palette, cx))
+            })
     }
 }
 
 fn build_syntax_registry(bundled_dir: &Path, user_dir: &Path) -> SyntaxRegistry {
-    let mut reg = SyntaxRegistry::with_builtins();
+    let mut reg = SyntaxRegistry::new_plain_only();
     reg.load_plugins_dir(bundled_dir);
     if user_dir != bundled_dir {
         reg.load_plugins_dir(user_dir);
@@ -998,19 +1374,74 @@ fn build_syntax_registry(bundled_dir: &Path, user_dir: &Path) -> SyntaxRegistry 
     reg
 }
 
-fn locate_bundled_plugins_dir() -> PathBuf {
-    let cwd_plugins = PathBuf::from("plugins").join("syntaxes");
-    if cwd_plugins.is_dir() {
-        return cwd_plugins;
+fn build_theme_registry(bundled_dir: &Path, user_dir: &Path) -> ThemeRegistry {
+    let mut reg = ThemeRegistry::empty();
+    reg.load_themes_dir(bundled_dir);
+    if user_dir != bundled_dir {
+        reg.load_themes_dir(user_dir);
     }
+    reg
+}
+
+const CURATED_EDITOR_FONTS: &[&str] = &[
+    "Cascadia Mono",
+    "Cascadia Code",
+    "Consolas",
+    "JetBrains Mono",
+    "Fira Code",
+    "Source Code Pro",
+    "IBM Plex Mono",
+    "Hack",
+    "Inconsolata",
+    "Ubuntu Mono",
+    "DejaVu Sans Mono",
+    "Menlo",
+    "Monaco",
+    "Courier New",
+    "Lucida Console",
+    "Segoe UI",
+    "Calibri",
+    "Arial",
+];
+
+fn discover_editor_fonts(cx: &App) -> (Vec<String>, Vec<String>) {
+    let installed: Vec<String> = cx
+        .text_system()
+        .all_font_names()
+        .into_iter()
+        .filter(|name| !name.trim().is_empty() && !name.starts_with('@'))
+        .collect();
+
+    let mut preferred = Vec::new();
+    for &curated in CURATED_EDITOR_FONTS {
+        if let Some(found) = installed
+            .iter()
+            .find(|f| f.eq_ignore_ascii_case(curated))
+        {
+            preferred.push(found.clone());
+        }
+    }
+
+    let other: Vec<String> = installed
+        .into_iter()
+        .filter(|f| !preferred.iter().any(|p| p.eq_ignore_ascii_case(f)))
+        .collect();
+
+    if preferred.is_empty() && other.is_empty() {
+        preferred.push(crate::storage::default_editor_font_family());
+    }
+
+    (preferred, other)
+}
+
+fn locate_bundled_plugin_subdir(sub: &str) -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let adjacent = dir.join("plugins").join("syntaxes");
+        let adjacent = dir.join("plugins").join(sub);
         if adjacent.is_dir() {
             return adjacent;
         }
     }
-    cwd_plugins
+    PathBuf::from("plugins").join(sub)
 }
-

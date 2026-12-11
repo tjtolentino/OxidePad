@@ -85,3 +85,34 @@ fn smart_home_and_go_to_line() {
     assert_eq!(doc.cursor_line_col_1based(), (2, 1));
 }
 
+#[test]
+fn delete_line_case_transform_sort_and_trim_whitespace() {
+    let mut doc = Document::from_raw_text(
+        "tab-6",
+        "notes.txt",
+        None,
+        "cherry  \napple\t\nbanana\nremove_me",
+        "plain",
+    );
+
+    // Delete last line cleanly without leaving a trailing newline.
+    doc.go_to_line(4);
+    assert!(doc.delete_selected_lines());
+    assert_eq!(doc.text(), "cherry  \napple\t\nbanana");
+
+    // Trim trailing whitespace across lines.
+    assert_eq!(doc.trim_trailing_whitespace(), 2);
+    assert_eq!(doc.text(), "cherry\napple\nbanana");
+
+    // Sort lines alphabetically.
+    assert!(doc.sort_selected_lines());
+    assert_eq!(doc.text(), "apple\nbanana\ncherry");
+
+    // Uppercase and lowercase transforms on selection.
+    doc.set_selection(0, 5);
+    assert!(doc.transform_selection_uppercase());
+    assert_eq!(doc.selected_text(), "APPLE");
+    assert!(doc.transform_selection_lowercase());
+    assert_eq!(doc.selected_text(), "apple");
+}
+

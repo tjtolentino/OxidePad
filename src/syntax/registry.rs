@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::editor::Document;
 use crate::syntax::{
-    HighlightSpan, SyntaxModule, load_plugins_from_dir, register_builtin_syntaxes,
+    HighlightSpan, RegexSyntaxModule, SyntaxModule, load_plugins_from_dir,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +23,7 @@ pub struct SyntaxRegistry {
 
 impl Default for SyntaxRegistry {
     fn default() -> Self {
-        Self::with_builtins()
+        Self::new_plain_only()
     }
 }
 
@@ -37,9 +37,11 @@ impl SyntaxRegistry {
         }
     }
 
-    pub fn with_builtins() -> Self {
+    /// Creates a registry containing only unhighlighted Plain Text.
+    /// All language syntaxes are loaded externally from `plugins/syntax/*.toml`.
+    pub fn new_plain_only() -> Self {
         let mut reg = Self::empty();
-        register_builtin_syntaxes(&mut reg);
+        reg.register_module(Box::new(RegexSyntaxModule::plain_text()));
         reg
     }
 

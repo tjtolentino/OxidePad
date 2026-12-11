@@ -1,0 +1,1036 @@
+use std::path::{Path, PathBuf};
+
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px, svg,
+};
+
+use crate::storage::{AppSettings, TabPosition};
+use crate::theme::{ThemeInfo, ThemePalette};
+use crate::ui::find_bar::OverlayMode;
+use crate::ui::workspace::OxideWorkspace;
+
+const NOTEPAD_GLYPH_SVG: &[u8] = include_bytes!("../../assets/oxidepad_glyph.svg");
+const PRESET_FONT_SIZES: &[u32] = &[10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveMenu {
+    File,
+    Edit,
+    View,
+    Help,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveSubmenu {
+    RecentFiles,
+    TabPosition,
+    Themes,
+    FontFamily,
+    FontSize,
+}
+
+impl ActiveSubmenu {
+    pub fn belongs_to(self, menu: ActiveMenu) -> bool {
+        matches!(
+            (menu, self),
+            (ActiveMenu::File, Self::RecentFiles)
+                | (
+                    ActiveMenu::View,
+                    Self::TabPosition | Self::Themes | Self::FontFamily | Self::FontSize
+                )
+        )
+    }
+}
+
+pub fn render_menu_bar(
+    open_menu: Option<ActiveMenu>,
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .h(px(32.0))
+        .px(px(8.0))
+        .gap(px(2.0))
+        .bg(palette.toolbar_bg)
+        .border_b_1()
+        .border_color(palette.border_subtle)
+        .text_size(px(12.0))
+        .text_color(palette.text_secondary)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .px(px(6.0))
+                .mr(px(2.0))
+                .child(
+                    svg()
+                        .data(NOTEPAD_GLYPH_SVG)
+                        .size(px(15.0))
+                        .text_color(palette.accent),
+                ),
+        )
+        .child(menu_trigger("File", ActiveMenu::File, open_menu, palette, cx))
+        .child(menu_trigger("Edit", ActiveMenu::Edit, open_menu, palette, cx))
+        .child(menu_trigger("View", ActiveMenu::View, open_menu, palette, cx))
+        .child(menu_trigger("Help", ActiveMenu::Help, open_menu, palette, cx))
+}
+
+fn menu_trigger(
+    label: &'static str,
+    target: ActiveMenu,
+    open_menu: Option<ActiveMenu>,
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> impl IntoElement {
+    let is_open = open_menu == Some(target);
+    let any_open = open_menu.is_some();
+    let bg = if is_open {
+        palette.accent_soft
+    } else {
+        gpui::transparent_black().into()
+    };
+    let fg = if is_open {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
+
+    div()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(4.0))
+        .bg(bg)
+        .text_color(fg)
+        .hover(move |s| {
+            s.bg(if is_open {
+                palette.accent_soft
+            } else {
+                palette.tab_hover_bg
+            })
+            .text_color(palette.text_primary)
+            .cursor_pointer()
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |ws, _, _window, cx| {
+                cx.stop_propagation();
+                ws.toggle_menu(target, cx);
+            }),
+        )
+        .on_mouse_move(cx.listener(move |ws, _, _window, cx| {
+            if any_open && !is_open {
+                ws.set_open_menu(Some(target), cx);
+            }
+        }))
+        .child(label)
+}
+
+pub struct MenuDropdownProps<'a> {
+    pub menu: ActiveMenu,
+    pub settings: &'a AppSettings,
+    pub open_submenu: Option<ActiveSubmenu>,
+    pub palette: ThemePalette,
+}
+
+pub fn render_menu_dropdown(
+    props: MenuDropdownProps<'_>,
+    cx: &mut Context<OxideWorkspace>,
+) -> impl IntoElement {
+    let MenuDropdownProps {
+        menu,
+        settings,
+        open_submenu,
+        palette,
+    } = props;
+
+    let (left_offset, width) = match menu {
+        ActiveMenu::File => (px(34.0), px(244.0)),
+        ActiveMenu::Edit => (px(78.0), px(252.0)),
+        ActiveMenu::View => (px(124.0), px(228.0)),
+        ActiveMenu::Help => (px(172.0), px(210.0)),
+    };
+
+    let items: Vec<AnyElement> = match menu {
+        ActiveMenu::File => build_file_menu_items(settings, open_submenu, palette, cx),
+        ActiveMenu::Edit => build_edit_menu_items(palette, cx),
+        ActiveMenu::View => build_view_menu_items(settings, open_submenu, palette, cx),
+        ActiveMenu::Help => build_help_menu_items(palette, cx),
+    };
+
+    div()
+        .id("active-menu-dropdown")
+        .absolute()
+        .top(px(31.0))
+        .left(left_offset)
+        .w(width)
+        .max_h(px(460.0))
+        .overflow_scroll()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.elevated_bg)
+        .p(px(5.0))
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .text_size(px(12.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .children(items)
+}
+
+fn build_file_menu_items(
+    settings: &AppSettings,
+    open_submenu: Option<ActiveSubmenu>,
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> Vec<AnyElement> {
+    vec![
+        parent_menu_item(
+            "New Tab",
+            Some("Ctrl+N"),
+            None,
+            palette,
+            cx,
+            |ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.create_new_tab(window, cx);
+            },
+        ),
+        parent_menu_item(
+            "Open...",
+            Some("Ctrl+O"),
+            None,
+            palette,
+            cx,
+            |ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.open_file_dialog(window, cx);
+            },
+        ),
+        submenu_trigger(
+            "recent-files-submenu-trigger",
+            "Recent Files",
+            ActiveSubmenu::RecentFiles,
+            open_submenu,
+            palette,
+            cx,
+        ),
+        menu_separator(palette),
+        parent_menu_item(
+            "Save",
+            Some("Ctrl+S"),
+            None,
+            palette,
+            cx,
+            |ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.save_active_tab(false, window, cx);
+            },
+        ),
+        parent_menu_item(
+            "Save As...",
+            Some("Ctrl+Shift+S"),
+            None,
+            palette,
+            cx,
+            |ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.save_active_tab(true, window, cx);
+            },
+        ),
+        parent_menu_item(
+            "Autosave",
+            None,
+            Some(settings.autosave_enabled),
+            palette,
+            cx,
+            |ws, _, _window, cx| {
+                ws.close_menus(cx);
+                ws.toggle_autosave(cx);
+            },
+        ),
+        menu_separator(palette),
+        parent_menu_item(
+            "Close Tab",
+            Some("Ctrl+W"),
+            None,
+            palette,
+            cx,
+            |ws, _, window, cx| {
+                ws.close_menus(cx);
+                let idx = ws.editor.read(cx).active_index;
+                ws.close_tab_at(idx, window, cx);
+            },
+        ),
+        parent_menu_item(
+            "Reopen Closed Tab",
+            Some("Ctrl+Shift+W"),
+            None,
+            palette,
+            cx,
+            |ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.reopen_closed_tab(window, cx);
+            },
+        ),
+        menu_separator(palette),
+        parent_menu_item(
+            "Exit",
+            Some("Ctrl+Q"),
+            None,
+            palette,
+            cx,
+            |ws, _, _window, cx| {
+                ws.run_autosave_pass(false, cx);
+                cx.quit();
+            },
+        ),
+    ]
+}
+
+fn build_edit_menu_items(
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> Vec<AnyElement> {
+    vec![
+        menu_item(
+            "Undo",
+            Some("Ctrl+Z"),
+            None,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_undo(window, cx);
+            }),
+        ),
+        menu_item(
+            "Redo",
+            Some("Ctrl+Y"),
+            None,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_redo(window, cx);
+            }),
+        ),
+        menu_separator(palette),
+        menu_item(
+            "Cut",
+            Some("Ctrl+X"),
+            None,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_cut(window, cx);
+            }),
+        ),
+        menu_item(
+            "Copy",
+            Some("Ctrl+C"),
+            None,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_copy(window, cx);
+            }),
+        ),
+        menu_item(
+            "Paste",
+            Some("Ctrl+V"),
+            None,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_paste(window, cx);
+            }),
+        ),
+        menu_item(
+            "Select All",
+            Some("Ctrl+A"),
+            None,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_select_all(window, cx);
+            }),
+        ),
+        menu_item(
+            "Duplicate Line",
+            Some("Ctrl+D"),
+            None,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_duplicate_line(window, cx);
+            }),
+        ),
+        menu_item(
+            "Delete Line",
+            Some("Ctrl+Shift+K"),
+            None,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.editor_delete_line(window, cx);
+            }),
+        ),
+        menu_separator(palette),
+        menu_item(
+            "Find...",
+            Some("Ctrl+F"),
+            None,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.open_overlay(OverlayMode::Find, window, cx);
+            }),
+        ),
+        menu_item(
+            "Replace...",
+            Some("Ctrl+H"),
+            None,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.open_overlay(OverlayMode::Replace, window, cx);
+            }),
+        ),
+        menu_item(
+            "Go to Line...",
+            Some("Ctrl+G"),
+            None,
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.open_overlay(OverlayMode::GoToLine, window, cx);
+            }),
+        ),
+    ]
+}
+
+fn build_view_menu_items(
+    settings: &AppSettings,
+    open_submenu: Option<ActiveSubmenu>,
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> Vec<AnyElement> {
+    vec![
+        parent_menu_item(
+            "Word Wrap",
+            Some("Alt+Z"),
+            Some(settings.word_wrap),
+            palette,
+            cx,
+            |ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.toggle_word_wrap(window, cx);
+            },
+        ),
+        parent_menu_item(
+            "Line Numbers",
+            None,
+            Some(settings.show_line_numbers),
+            palette,
+            cx,
+            |ws, _, _window, cx| {
+                ws.close_menus(cx);
+                ws.toggle_line_numbers(cx);
+            },
+        ),
+        menu_separator(palette),
+        submenu_trigger(
+            "tab-position-submenu-trigger",
+            "Tab Position",
+            ActiveSubmenu::TabPosition,
+            open_submenu,
+            palette,
+            cx,
+        ),
+        submenu_trigger(
+            "themes-submenu-trigger",
+            "Themes",
+            ActiveSubmenu::Themes,
+            open_submenu,
+            palette,
+            cx,
+        ),
+        submenu_trigger(
+            "font-family-submenu-trigger",
+            "Font Family",
+            ActiveSubmenu::FontFamily,
+            open_submenu,
+            palette,
+            cx,
+        ),
+        submenu_trigger(
+            "font-size-submenu-trigger",
+            "Font Size",
+            ActiveSubmenu::FontSize,
+            open_submenu,
+            palette,
+            cx,
+        ),
+        menu_separator(palette),
+        parent_menu_item(
+            "Reload Plugins",
+            None,
+            None,
+            palette,
+            cx,
+            |ws, _, _window, cx| {
+                ws.close_menus(cx);
+                ws.reload_all_plugins(cx);
+            },
+        ),
+    ]
+}
+
+fn build_help_menu_items(
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> Vec<AnyElement> {
+    vec![menu_item(
+        "About OxidePad",
+        Some("F1"),
+        None,
+        palette,
+        cx.listener(|ws, _, _window, cx| {
+            ws.open_about(cx);
+        }),
+    )]
+}
+
+pub struct SubmenuFlyoutProps<'a> {
+    pub submenu: ActiveSubmenu,
+    pub settings: &'a AppSettings,
+    pub themes: &'a [ThemeInfo],
+    pub resolved_theme_id: &'a str,
+    pub recent_files: &'a [PathBuf],
+    pub preferred_fonts: &'a [String],
+    pub other_fonts: &'a [String],
+    pub palette: ThemePalette,
+}
+
+/// Renders the cascading flyout panel for `File` and `View` submenus.
+pub fn render_active_submenu(
+    props: SubmenuFlyoutProps<'_>,
+    cx: &mut Context<OxideWorkspace>,
+) -> impl IntoElement {
+    let SubmenuFlyoutProps {
+        submenu,
+        settings,
+        themes,
+        resolved_theme_id,
+        recent_files,
+        preferred_fonts,
+        other_fonts,
+        palette,
+    } = props;
+
+    let (top_px, left_px, width_px, items) = match submenu {
+        ActiveSubmenu::RecentFiles => (
+            px(88.0),
+            px(276.0),
+            px(292.0),
+            build_recent_files_submenu_items(recent_files, palette, cx),
+        ),
+        ActiveSubmenu::TabPosition => (
+            px(96.0),
+            px(350.0),
+            px(214.0),
+            build_tab_position_submenu_items(settings, palette, cx),
+        ),
+        ActiveSubmenu::Themes => (
+            px(124.0),
+            px(350.0),
+            px(224.0),
+            build_themes_submenu_items(themes, resolved_theme_id, palette, cx),
+        ),
+        ActiveSubmenu::FontFamily => (
+            px(152.0),
+            px(350.0),
+            px(244.0),
+            build_font_family_submenu_items(settings, preferred_fonts, other_fonts, palette, cx),
+        ),
+        ActiveSubmenu::FontSize => (
+            px(180.0),
+            px(350.0),
+            px(214.0),
+            build_font_size_submenu_items(settings, palette, cx),
+        ),
+    };
+
+    div()
+        .id("active-flyout-submenu")
+        .absolute()
+        .top(top_px)
+        .left(left_px)
+        .w(width_px)
+        .max_h(px(360.0))
+        .overflow_scroll()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.elevated_bg)
+        .p(px(5.0))
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .text_size(px(12.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .children(items)
+}
+
+fn build_recent_files_submenu_items(
+    recent_files: &[PathBuf],
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> Vec<AnyElement> {
+    let mut items: Vec<AnyElement> = Vec::new();
+
+    if recent_files.is_empty() {
+        items.push(
+            div()
+                .px(px(12.0))
+                .py(px(6.0))
+                .text_size(px(11.5))
+                .text_color(palette.text_muted)
+                .child("No recent files")
+                .into_any_element(),
+        );
+        return items;
+    }
+
+    for (idx, path) in recent_files.iter().enumerate() {
+        let path_for_open = path.clone();
+        let (name, parent_hint) = format_recent_file_label(path);
+        items.push(
+            div()
+                .id(SharedString::from(format!("recent-item-{}", idx)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(4.0))
+                .overflow_hidden()
+                .text_color(palette.text_primary)
+                .hover(move |s| s.bg(palette.tab_hover_bg).cursor_pointer())
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |ws, _, window, cx| {
+                        ws.close_menus(cx);
+                        ws.open_path(path_for_open.clone(), window, cx);
+                    }),
+                )
+                .child(SharedString::from(name))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(palette.text_muted)
+                        .child(SharedString::from(parent_hint)),
+                )
+                .into_any_element(),
+        );
+    }
+
+    items.push(menu_separator(palette));
+    items.push(menu_item(
+        "Clear Recent Files",
+        None,
+        None,
+        palette,
+        cx.listener(|ws, _, _window, cx| {
+            ws.close_menus(cx);
+            ws.clear_recent_files(cx);
+        }),
+    ));
+    items
+}
+
+fn build_tab_position_submenu_items(
+    settings: &AppSettings,
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> Vec<AnyElement> {
+    vec![
+        menu_item(
+            "Top",
+            Some("Ctrl+Shift+T"),
+            Some(settings.tab_position == TabPosition::Top),
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.set_tab_position(TabPosition::Top, window, cx);
+            }),
+        ),
+        menu_item(
+            "Left",
+            None,
+            Some(settings.tab_position == TabPosition::Left),
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.set_tab_position(TabPosition::Left, window, cx);
+            }),
+        ),
+        menu_item(
+            "Right",
+            None,
+            Some(settings.tab_position == TabPosition::Right),
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.set_tab_position(TabPosition::Right, window, cx);
+            }),
+        ),
+    ]
+}
+
+fn build_themes_submenu_items(
+    themes: &[ThemeInfo],
+    resolved_theme_id: &str,
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> Vec<AnyElement> {
+    if themes.is_empty() {
+        return vec![
+            div()
+                .px(px(12.0))
+                .py(px(6.0))
+                .text_size(px(11.5))
+                .text_color(palette.text_muted)
+                .child("No theme plugins found")
+                .into_any_element(),
+        ];
+    }
+
+    themes
+        .iter()
+        .map(|theme| {
+            let theme_id = theme.id.clone();
+            let is_active = theme.id.eq_ignore_ascii_case(resolved_theme_id);
+            let shortcut = if is_active { Some("Ctrl+Shift+L") } else { None };
+            menu_item(
+                theme.name.clone(),
+                shortcut,
+                Some(is_active),
+                palette,
+                cx.listener(move |ws, _, window, cx| {
+                    ws.close_menus(cx);
+                    ws.select_theme(theme_id.clone(), window, cx);
+                }),
+            )
+        })
+        .collect()
+}
+
+fn build_font_family_submenu_items(
+    settings: &AppSettings,
+    preferred_fonts: &[String],
+    other_fonts: &[String],
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> Vec<AnyElement> {
+    let mut items = Vec::with_capacity(preferred_fonts.len() + other_fonts.len() + 2);
+
+    for font_name in preferred_fonts {
+        let chosen = font_name.clone();
+        let is_selected = font_name.eq_ignore_ascii_case(&settings.font_family);
+        items.push(menu_item(
+            font_name.clone(),
+            None,
+            Some(is_selected),
+            palette,
+            cx.listener(move |ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.set_font_family(chosen.clone(), window, cx);
+            }),
+        ));
+    }
+
+    if !preferred_fonts.is_empty() && !other_fonts.is_empty() {
+        items.push(menu_separator(palette));
+    }
+
+    for font_name in other_fonts {
+        let chosen = font_name.clone();
+        let is_selected = font_name.eq_ignore_ascii_case(&settings.font_family);
+        items.push(menu_item(
+            font_name.clone(),
+            None,
+            Some(is_selected),
+            palette,
+            cx.listener(move |ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.set_font_family(chosen.clone(), window, cx);
+            }),
+        ));
+    }
+
+    items
+}
+
+fn build_font_size_submenu_items(
+    settings: &AppSettings,
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> Vec<AnyElement> {
+    let active_size = settings.clamped_font_size().round() as u32;
+    let mut items = vec![
+        menu_item(
+            "Zoom In",
+            Some("Ctrl+="),
+            None,
+            palette,
+            cx.listener(|ws, _, _window, cx| {
+                ws.close_menus(cx);
+                ws.adjust_zoom(1.0, cx);
+            }),
+        ),
+        menu_item(
+            "Zoom Out",
+            Some("Ctrl+-"),
+            None,
+            palette,
+            cx.listener(|ws, _, _window, cx| {
+                ws.close_menus(cx);
+                ws.adjust_zoom(-1.0, cx);
+            }),
+        ),
+        menu_item(
+            "Reset (14 pt)",
+            Some("Ctrl+0"),
+            None,
+            palette,
+            cx.listener(|ws, _, _window, cx| {
+                ws.close_menus(cx);
+                ws.reset_zoom(cx);
+            }),
+        ),
+        menu_separator(palette),
+    ];
+
+    for &pt in PRESET_FONT_SIZES {
+        let is_active = pt == active_size;
+        let label = format!("{} pt", pt);
+        items.push(menu_item(
+            label,
+            None,
+            Some(is_active),
+            palette,
+            cx.listener(move |ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.set_font_size(pt as f32, window, cx);
+            }),
+        ));
+    }
+
+    items
+}
+
+fn format_recent_file_label(path: &Path) -> (String, String) {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_else(|| path.to_str().unwrap_or("file"))
+        .to_owned();
+
+    let parent_str = path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let max_parent_chars = 22usize;
+    let char_count = parent_str.chars().count();
+    let compact_parent = if char_count <= max_parent_chars {
+        parent_str
+    } else {
+        let tail: String = parent_str
+            .chars()
+            .skip(char_count - (max_parent_chars - 1))
+            .collect();
+        format!("…{}", tail)
+    };
+
+    (file_name, compact_parent)
+}
+
+fn submenu_trigger(
+    id: &'static str,
+    label: &'static str,
+    target: ActiveSubmenu,
+    open_submenu: Option<ActiveSubmenu>,
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> AnyElement {
+    let is_open = open_submenu == Some(target);
+    let bg = if is_open {
+        palette.tab_hover_bg
+    } else {
+        gpui::transparent_black().into()
+    };
+
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_between()
+        .px(px(8.0))
+        .py(px(5.0))
+        .rounded(px(4.0))
+        .bg(bg)
+        .text_color(palette.text_primary)
+        .hover(move |s| s.bg(palette.tab_hover_bg).cursor_pointer())
+        .on_mouse_move(cx.listener(move |ws, _, _window, cx| {
+            ws.set_open_submenu(Some(target), cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |ws, _, _window, cx| {
+                cx.stop_propagation();
+                let next = if is_open { None } else { Some(target) };
+                ws.set_open_submenu(next, cx);
+            }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().w(px(14.0)))
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(palette.text_muted)
+                .child("▸"),
+        )
+        .into_any_element()
+}
+
+fn parent_menu_item<F>(
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    checked: Option<bool>,
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+    on_click: F,
+) -> AnyElement
+where
+    F: Fn(&mut OxideWorkspace, &gpui::MouseUpEvent, &mut gpui::Window, &mut Context<OxideWorkspace>)
+        + 'static,
+{
+    let is_checked = checked.unwrap_or(false);
+    let check_glyph = if is_checked { "✓" } else { "" };
+
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .px(px(8.0))
+        .py(px(5.0))
+        .rounded(px(4.0))
+        .text_color(if is_checked {
+            palette.accent
+        } else {
+            palette.text_primary
+        })
+        .hover(move |s| s.bg(palette.tab_hover_bg).cursor_pointer())
+        .on_mouse_move(cx.listener(|ws, _, _window, cx| {
+            ws.set_open_submenu(None, cx);
+        }))
+        .on_mouse_up(MouseButton::Left, cx.listener(on_click))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .text_size(px(11.5))
+                        .text_color(palette.accent)
+                        .child(check_glyph),
+                )
+                .child(label.into()),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(palette.text_muted)
+                .child(shortcut.unwrap_or("")),
+        )
+        .into_any_element()
+}
+
+fn menu_item<F>(
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    checked: Option<bool>,
+    palette: ThemePalette,
+    on_click: F,
+) -> AnyElement
+where
+    F: Fn(&gpui::MouseUpEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+{
+    let is_checked = checked.unwrap_or(false);
+    let check_glyph = if is_checked { "✓" } else { "" };
+
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .px(px(8.0))
+        .py(px(5.0))
+        .rounded(px(4.0))
+        .text_color(if is_checked {
+            palette.accent
+        } else {
+            palette.text_primary
+        })
+        .hover(move |s| s.bg(palette.tab_hover_bg).cursor_pointer())
+        .on_mouse_up(MouseButton::Left, on_click)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .text_size(px(11.5))
+                        .text_color(palette.accent)
+                        .child(check_glyph),
+                )
+                .child(label.into()),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(palette.text_muted)
+                .child(shortcut.unwrap_or("")),
+        )
+        .into_any_element()
+}
+
+fn menu_separator(palette: ThemePalette) -> AnyElement {
+    div()
+        .h(px(1.0))
+        .my(px(4.0))
+        .mx(px(4.0))
+        .bg(palette.border_subtle)
+        .into_any_element()
+}

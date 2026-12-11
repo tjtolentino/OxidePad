@@ -6,36 +6,58 @@ use serde::{Deserialize, Serialize};
 
 use crate::editor::{Document, LineEnding};
 use crate::syntax::SyntaxRegistry;
-use crate::theme::ThemeMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum TabOrientation {
+pub enum TabPosition {
     #[default]
-    Horizontal,
-    Vertical,
+    #[serde(alias = "horizontal")]
+    Top,
+    #[serde(alias = "vertical")]
+    Left,
+    Right,
 }
 
-impl TabOrientation {
-    pub fn toggled(self) -> Self {
+impl TabPosition {
+    pub fn cycled(self) -> Self {
         match self {
-            Self::Horizontal => Self::Vertical,
-            Self::Vertical => Self::Horizontal,
+            Self::Top => Self::Left,
+            Self::Left => Self::Right,
+            Self::Right => Self::Top,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Horizontal => "Horizontal Tabs",
-            Self::Vertical => "Vertical Tabs",
+            Self::Top => "Top",
+            Self::Left => "Left",
+            Self::Right => "Right",
         }
+    }
+}
+
+fn default_theme_id() -> String {
+    "oxide-dark".to_owned()
+}
+
+pub fn default_editor_font_family() -> String {
+    if cfg!(target_os = "windows") {
+        "Consolas".to_owned()
+    } else if cfg!(target_os = "macos") {
+        "Menlo".to_owned()
+    } else {
+        "DejaVu Sans Mono".to_owned()
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
-    pub theme: ThemeMode,
-    pub tab_orientation: TabOrientation,
+    #[serde(default = "default_theme_id", alias = "theme")]
+    pub theme_id: String,
+    #[serde(default, alias = "tab_orientation")]
+    pub tab_position: TabPosition,
+    #[serde(default = "default_editor_font_family")]
+    pub font_family: String,
     pub word_wrap: bool,
     pub show_line_numbers: bool,
     pub font_size: f32,
@@ -47,8 +69,9 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme: ThemeMode::Dark,
-            tab_orientation: TabOrientation::Horizontal,
+            theme_id: default_theme_id(),
+            tab_position: TabPosition::Top,
+            font_family: default_editor_font_family(),
             word_wrap: false,
             show_line_numbers: true,
             font_size: 14.0,
@@ -76,12 +99,38 @@ pub struct TabSessionEntry {
     pub has_unsaved_buffer: bool,
 }
 
+pub const MAX_RECENT_FILES: usize = 15;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionManifest {
     pub settings: AppSettings,
     pub active_tab_index: usize,
     pub next_untitled_index: usize,
     pub tabs: Vec<TabSessionEntry>,
+    #[serde(default)]
+    pub recent_files: Vec<PathBuf>,
+}
+
+/// Inserts `path` at the front (most-recent-first) of `recent_files`, deduplicating
+/// existing entries and capping the list at `MAX_RECENT_FILES`.
+pub fn record_recent_file(recent_files: &mut Vec<PathBuf>, path: PathBuf) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    recent_files.retain(|existing| !paths_match(existing, &path));
+    recent_files.insert(0, path);
+    if recent_files.len() > MAX_RECENT_FILES {
+        recent_files.truncate(MAX_RECENT_FILES);
+    }
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
 }
 
 pub struct RestoredTab {
@@ -117,8 +166,12 @@ impl SessionStore {
         self.root_dir.join("autosave")
     }
 
-    pub fn user_plugins_syntaxes_dir(&self) -> PathBuf {
-        self.root_dir.join("plugins").join("syntaxes")
+    pub fn user_plugins_syntax_dir(&self) -> PathBuf {
+        self.root_dir.join("plugins").join("syntax")
+    }
+
+    pub fn user_plugins_themes_dir(&self) -> PathBuf {
+        self.root_dir.join("plugins").join("themes")
     }
 
     pub fn manifest_path(&self) -> PathBuf {
@@ -132,7 +185,8 @@ impl SessionStore {
 
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
         fs::create_dir_all(self.autosave_dir())?;
-        fs::create_dir_all(self.user_plugins_syntaxes_dir())?;
+        fs::create_dir_all(self.user_plugins_syntax_dir())?;
+        fs::create_dir_all(self.user_plugins_themes_dir())?;
         Ok(())
     }
 
@@ -145,6 +199,7 @@ impl SessionStore {
         documents: &mut [Document],
         active_tab_index: usize,
         next_untitled_index: usize,
+        recent_files: &[PathBuf],
     ) -> anyhow::Result<usize> {
         self.ensure_dirs()?;
         let mut saved_count = 0usize;
@@ -199,6 +254,7 @@ impl SessionStore {
             active_tab_index: active_tab_index.min(entries.len().saturating_sub(1)),
             next_untitled_index,
             tabs: entries,
+            recent_files: recent_files.to_vec(),
         };
         let json = serde_json::to_vec_pretty(&manifest)?;
         write_file_atomic(&self.manifest_path(), &json)?;

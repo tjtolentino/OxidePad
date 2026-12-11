@@ -6,15 +6,15 @@ block_comment_start = "/*"
 block_comment_end = "*/"
 
 [[rules]]
-pattern = '"`(?:[^`])*`"'
-token = "string"
-
-[[rules]]
 pattern = '"(?:\\.|[^"\\])*"'
 token = "string"
 
 [[rules]]
 pattern = '`[^`]*`'
+token = "string"
+
+[[rules]]
+pattern = '\x27(?:\\.|[^\x27\\])\x27'
 token = "string"
 
 [[rules]]

@@ -1,12 +1,14 @@
 use std::fs;
+use std::path::{Path, PathBuf};
 
 use oxidepad::editor::Document;
-use oxidepad::storage::{AppSettings, SessionStore, TabOrientation};
+use oxidepad::storage::{
+    AppSettings, MAX_RECENT_FILES, SessionStore, TabPosition, record_recent_file,
+};
 use oxidepad::syntax::SyntaxRegistry;
-use oxidepad::theme::ThemeMode;
 
 #[test]
-fn autosave_persists_scratch_tabs_and_direct_file_edits() {
+fn autosave_persists_scratch_tabs_tab_position_theme_and_recent_files() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = SessionStore::new(dir.path().join("app_data"));
     let backed_file = dir.path().join("backed.rs");
@@ -27,24 +29,42 @@ fn autosave_persists_scratch_tabs_and_direct_file_edits() {
     file_doc.insert_text("fn updated() {}\n");
     assert!(file_doc.is_dirty());
 
+    assert_eq!(TabPosition::Top.cycled(), TabPosition::Left);
+    assert_eq!(TabPosition::Left.cycled(), TabPosition::Right);
+    assert_eq!(TabPosition::Right.cycled(), TabPosition::Top);
+
     let settings = AppSettings {
-        theme: ThemeMode::Light,
-        tab_orientation: TabOrientation::Vertical,
+        theme_id: "nord".to_owned(),
+        tab_position: TabPosition::Right,
+        font_family: "Cascadia Mono".to_owned(),
+        font_size: 16.0,
         autosave_enabled: true,
         ..AppSettings::default()
     };
 
+    let mut recent = Vec::new();
+    record_recent_file(&mut recent, PathBuf::from("first.txt"));
+    record_recent_file(&mut recent, backed_file.clone());
+
     let mut docs = vec![scratch, file_doc];
-    let saved = store.perform_autosave(&settings, &mut docs, 1, 3).unwrap();
+    let saved = store
+        .perform_autosave(&settings, &mut docs, 1, 3, &recent)
+        .unwrap();
     assert!(saved >= 2);
     assert!(!docs[1].is_dirty(), "file-backed tab autosaved to disk");
     assert!(fs::read_to_string(&backed_file).unwrap().contains("fn updated()"));
 
-    let reg = SyntaxRegistry::with_builtins();
+    let mut reg = SyntaxRegistry::new_plain_only();
+    reg.load_plugins_dir(Path::new("plugins/syntax"));
+
     let (manifest, restored) = store.load_session(&reg).expect("session loads");
-    assert_eq!(manifest.settings.theme, ThemeMode::Light);
-    assert_eq!(manifest.settings.tab_orientation, TabOrientation::Vertical);
+    assert_eq!(manifest.settings.theme_id, "nord");
+    assert_eq!(manifest.settings.tab_position, TabPosition::Right);
+    assert_eq!(manifest.settings.font_family, "Cascadia Mono");
+    assert_eq!(manifest.settings.font_size, 16.0);
     assert_eq!(manifest.active_tab_index, 1);
+    assert_eq!(manifest.recent_files.len(), 2);
+    assert_eq!(manifest.recent_files[0], backed_file);
     assert_eq!(restored.len(), 2);
     assert_eq!(
         restored[0].document.text(),
@@ -54,12 +74,37 @@ fn autosave_persists_scratch_tabs_and_direct_file_edits() {
 }
 
 #[test]
+fn recent_files_deduplicates_mru_order_and_caps_at_max_limit() {
+    let mut recent = Vec::new();
+    for i in 0..(MAX_RECENT_FILES + 5) {
+        record_recent_file(&mut recent, PathBuf::from(format!("file_{}.rs", i)));
+    }
+    assert_eq!(recent.len(), MAX_RECENT_FILES);
+    assert_eq!(
+        recent[0],
+        PathBuf::from(format!("file_{}.rs", MAX_RECENT_FILES + 4))
+    );
+
+    // Re-opening an older file promotes it to index 0 without duplicating.
+    record_recent_file(&mut recent, PathBuf::from("file_10.rs"));
+    assert_eq!(recent.len(), MAX_RECENT_FILES);
+    assert_eq!(recent[0], PathBuf::from("file_10.rs"));
+    assert_eq!(
+        recent
+            .iter()
+            .filter(|p| p.as_path() == Path::new("file_10.rs"))
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn autosave_rejects_path_traversal_buffer_ids() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = SessionStore::new(dir.path().join("app_data"));
     let bad_doc = Document::new_untitled("../escape", 1);
     let mut docs = vec![bad_doc];
-    let result = store.perform_autosave(&AppSettings::default(), &mut docs, 0, 2);
+    let result = store.perform_autosave(&AppSettings::default(), &mut docs, 0, 2, &[]);
     assert!(result.is_err());
 }
 
@@ -67,12 +112,11 @@ fn autosave_rejects_path_traversal_buffer_ids() {
 fn notepad_icon_assets_have_valid_headers_and_resolutions() {
     let ico_bytes = fs::read("assets/oxidepad.ico").expect("assets/oxidepad.ico exists");
     assert!(ico_bytes.len() > 6 + 16 * 4);
-    // Standard ICO header: reserved = 0, type = 1 (ICON), count = 4 (16, 32, 48, 256)
     assert_eq!(&ico_bytes[0..6], &[0, 0, 1, 0, 4, 0]);
     assert_eq!(ico_bytes[6], 16);
     assert_eq!(ico_bytes[6 + 16], 32);
     assert_eq!(ico_bytes[6 + 32], 48);
-    assert_eq!(ico_bytes[6 + 48], 0); // 0 encodes 256px in ICO directory entries
+    assert_eq!(ico_bytes[6 + 48], 0);
 
     let glyph_svg =
         fs::read_to_string("assets/oxidepad_glyph.svg").expect("assets/oxidepad_glyph.svg exists");

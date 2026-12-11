@@ -1,4 +1,3 @@
-mod builtins;
 mod plugin_loader;
 mod registry;
 
@@ -7,7 +6,6 @@ use std::ops::Range;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
-pub use builtins::register_builtin_syntaxes;
 pub use plugin_loader::{PluginSyntaxManifest, SyntaxRuleSpec, load_plugins_from_dir};
 pub use registry::{SyntaxInfo, SyntaxRegistry};
 

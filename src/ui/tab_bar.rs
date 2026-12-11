@@ -3,6 +3,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
+use crate::storage::TabPosition;
 use crate::theme::ThemePalette;
 use crate::ui::workspace::OxideWorkspace;
 
@@ -170,12 +171,14 @@ fn render_horizontal_tab_item(
 
 pub fn render_vertical_tabs(
     tabs: &[TabSummary],
+    side: TabPosition,
     palette: ThemePalette,
     cx: &mut Context<OxideWorkspace>,
 ) -> impl IntoElement {
+    let is_right = side == TabPosition::Right;
     let items: Vec<AnyElement> = tabs
         .iter()
-        .map(|tab| render_vertical_tab_item(tab, palette, cx).into_any_element())
+        .map(|tab| render_vertical_tab_item(tab, is_right, palette, cx).into_any_element())
         .collect();
 
     div()
@@ -184,7 +187,8 @@ pub fn render_vertical_tabs(
         .w(px(208.0))
         .h_full()
         .bg(palette.tab_bar_bg)
-        .border_r_1()
+        .when(!is_right, |el| el.border_r_1())
+        .when(is_right, |el| el.border_l_1())
         .border_color(palette.border)
         .child(
             div()
@@ -234,6 +238,7 @@ pub fn render_vertical_tabs(
 
 fn render_vertical_tab_item(
     tab: &TabSummary,
+    is_right: bool,
     palette: ThemePalette,
     cx: &mut Context<OxideWorkspace>,
 ) -> impl IntoElement {
@@ -249,7 +254,7 @@ fn render_vertical_tab_item(
     } else {
         palette.text_secondary
     };
-    let left_accent = if is_active {
+    let side_accent = if is_active {
         palette.accent
     } else {
         gpui::transparent_black().into()
@@ -265,8 +270,9 @@ fn render_vertical_tab_item(
         .px(px(10.0))
         .rounded(px(5.0))
         .bg(bg)
-        .border_l_2()
-        .border_color(left_accent)
+        .when(!is_right, |el| el.border_l_2())
+        .when(is_right, |el| el.border_r_2())
+        .border_color(side_accent)
         .text_size(px(12.0))
         .text_color(text_color)
         .hover(move |s| {

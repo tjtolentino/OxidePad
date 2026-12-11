@@ -1,0 +1,29 @@
+id = "toml"
+name = "TOML / INI"
+extensions = ["toml", "ini", "cfg", "conf"]
+line_comments = ["#", ";"]
+
+[[rules]]
+pattern = '^\s*\[\[?[^\]]+\]\]?'
+token = "heading"
+
+[[rules]]
+pattern = '^[a-zA-Z0-9_.-]+\s*='
+token = "attribute"
+
+[[rules]]
+pattern = '"(?:\\.|[^"\\])*"'
+token = "string"
+
+[[rules]]
+pattern = '\x27[^\x27]*\x27'
+token = "string"
+
+[[rules]]
+pattern = '(?:true|false)\b'
+token = "constant"
+
+[[rules]]
+pattern = '(?:0x[0-9a-fA-F_]+|0b[01_]+|0o[0-7_]+|-?\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)\b'
+token = "number"
+
