@@ -1034,3 +1034,42 @@ fn find_matches_in_str(haystack: &str, needle: &str, case_sensitive: bool) -> Ve
     results
 }
 
+/// Splits an LF-normalized line into wrapped visual byte ranges of at most `max_cols`
+/// characters, breaking after whitespace when possible while preserving UTF-8 boundaries.
+pub fn split_line_for_wrap(line: &str, max_cols: usize) -> Vec<Range<usize>> {
+    if line.is_empty() {
+        return std::iter::once(0..0).collect();
+    }
+    let limit = max_cols.max(1);
+    let mut ranges = Vec::new();
+    let mut seg_start = 0usize;
+    let mut col_count = 0usize;
+    let mut last_ws_end: Option<usize> = None;
+
+    for (byte_idx, ch) in line.char_indices() {
+        let next_idx = byte_idx + ch.len_utf8();
+        if ch.is_whitespace() {
+            last_ws_end = Some(next_idx);
+        }
+        col_count += 1;
+
+        if col_count >= limit {
+            let split_at = last_ws_end
+                .filter(|&ws| ws > seg_start && ws <= next_idx)
+                .unwrap_or(next_idx);
+            ranges.push(seg_start..split_at);
+            seg_start = split_at;
+            col_count = line[seg_start..next_idx].chars().count();
+            last_ws_end = None;
+        }
+    }
+
+    if seg_start < line.len() {
+        ranges.push(seg_start..line.len());
+    }
+    if ranges.is_empty() {
+        ranges.push(0..line.len());
+    }
+    ranges
+}
+

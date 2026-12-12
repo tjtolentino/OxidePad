@@ -17,7 +17,7 @@ use crate::actions::{
     EditorSelectHome, EditorSelectLeft, EditorSelectRight, EditorSelectUp, EditorSelectWordLeft,
     EditorSelectWordRight, EditorTab, EditorUndo, EditorUp, EditorWordLeft, EditorWordRight,
 };
-use crate::editor::Document;
+use crate::editor::{Document, split_line_for_wrap};
 use crate::storage::AppSettings;
 use crate::syntax::{HighlightSpan, SyntaxRegistry, TokenKind};
 use crate::theme::{ThemePalette, ThemeRegistry};
@@ -1267,8 +1267,8 @@ fn build_runs_for_segment(
         }
         let rel_start = span.range.start.max(local_range.start) - local_range.start;
         let rel_end = span.range.end.min(local_range.end) - local_range.start;
-        let disp_start = doc_rel_to_disp[rel_start];
-        let disp_end = doc_rel_to_disp[rel_end];
+        let disp_start = doc_rel_to_disp[rel_start].max(covered_disp);
+        let disp_end = doc_rel_to_disp[rel_end].max(disp_start);
 
         if disp_start > covered_disp {
             push_run_with_ime(
@@ -1279,6 +1279,7 @@ fn build_runs_for_segment(
                 font,
                 palette,
             );
+            covered_disp = disp_start;
         }
         if disp_end > disp_start {
             push_run_with_ime(
@@ -1351,40 +1352,5 @@ fn push_run_with_ime(
     }
 
     runs.push(make_run(disp_range.len(), false));
-}
-
-fn split_line_for_wrap(line: &str, max_cols: usize) -> Vec<Range<usize>> {
-    if line.is_empty() {
-        return std::iter::once(0..0).collect();
-    }
-    let mut ranges = Vec::new();
-    let mut seg_start = 0usize;
-    let mut col_count = 0usize;
-    let mut last_ws_end: Option<usize> = None;
-
-    for (byte_idx, ch) in line.char_indices() {
-        if ch.is_whitespace() {
-            last_ws_end = Some(byte_idx + ch.len_utf8());
-        }
-        if col_count >= max_cols {
-            let split_at = last_ws_end
-                .filter(|ws| *ws > seg_start)
-                .unwrap_or(byte_idx)
-                .max(seg_start + 1);
-            ranges.push(seg_start..split_at);
-            seg_start = split_at;
-            col_count = line[seg_start..byte_idx].chars().count();
-            last_ws_end = None;
-        }
-        col_count += 1;
-    }
-
-    if seg_start < line.len() {
-        ranges.push(seg_start..line.len());
-    }
-    if ranges.is_empty() {
-        ranges.push(0..line.len());
-    }
-    ranges
 }
 

@@ -1,4 +1,6 @@
-use oxidepad::editor::{Document, LineEnding};
+use std::fs;
+
+use oxidepad::editor::{Document, LineEnding, split_line_for_wrap};
 
 #[test]
 fn editing_undo_redo_and_dirty_state_roundtrip() {
@@ -114,5 +116,44 @@ fn delete_line_case_transform_sort_and_trim_whitespace() {
     assert_eq!(doc.selected_text(), "APPLE");
     assert!(doc.transform_selection_lowercase());
     assert_eq!(doc.selected_text(), "apple");
+}
+
+#[test]
+fn word_wrap_handles_spaces_at_wrap_boundary_unicode_and_readme() {
+    assert_eq!(split_line_for_wrap("", 80), vec![0..0]);
+
+    let tricky_samples = [
+        "123456789 next_word", // space directly on col 10 (previously panicked)
+        "          leading and   multiple   spaces          ",
+        "\t\tindented\twith\ttabs\tand long_unbroken_identifier_0123456789abcdef",
+        "—…🙂漢A🙂漢—… multi-byte UTF-8 mixed with words and spaces 🙂漢!",
+    ];
+
+    let readme = fs::read_to_string("README.md").expect("README.md exists");
+    let mut all_lines: Vec<&str> = tricky_samples.to_vec();
+    all_lines.extend(readme.lines());
+
+    for max_cols in 1..=100 {
+        for line in &all_lines {
+            let ranges = split_line_for_wrap(line, max_cols);
+            if line.is_empty() {
+                assert_eq!(ranges, vec![0..0]);
+                continue;
+            }
+            assert_eq!(ranges.first().unwrap().start, 0);
+            assert_eq!(ranges.last().unwrap().end, line.len());
+
+            let mut expected_start = 0usize;
+            for r in &ranges {
+                assert_eq!(r.start, expected_start);
+                assert!(r.start < r.end);
+                assert!(line.is_char_boundary(r.start));
+                assert!(line.is_char_boundary(r.end));
+                let seg = &line[r.clone()];
+                assert!(seg.chars().count() <= max_cols);
+                expected_start = r.end;
+            }
+        }
+    }
 }
 
