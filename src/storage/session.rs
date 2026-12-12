@@ -124,6 +124,28 @@ pub fn record_recent_file(recent_files: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+/// Resets untitled numbering back to 1 when the app opens with no tabs or only a single
+/// empty untitled tab open. Non-empty untitled scratch tabs keep their existing numbering.
+pub fn normalize_startup_untitled(
+    documents: &mut [Document],
+    next_untitled_index: &mut usize,
+) -> bool {
+    if documents.is_empty() {
+        let changed = *next_untitled_index != 1;
+        *next_untitled_index = 1;
+        return changed;
+    }
+    if documents.len() == 1 && documents[0].file_path.is_none() && documents[0].is_empty() {
+        let doc = &mut documents[0];
+        let changed = doc.id != "tab-1" || doc.title != "Untitled 1" || *next_untitled_index != 2;
+        doc.id = "tab-1".to_owned();
+        doc.title = "Untitled 1".to_owned();
+        *next_untitled_index = 2;
+        return changed;
+    }
+    false
+}
+
 fn paths_match(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
         a.to_string_lossy()

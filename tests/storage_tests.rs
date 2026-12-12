@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use oxidepad::editor::Document;
 use oxidepad::storage::{
-    AppSettings, MAX_RECENT_FILES, SessionStore, TabPosition, record_recent_file,
+    AppSettings, MAX_RECENT_FILES, SessionStore, TabPosition, normalize_startup_untitled,
+    record_recent_file,
 };
 use oxidepad::syntax::SyntaxRegistry;
 
@@ -121,4 +122,33 @@ fn notepad_icon_assets_have_valid_headers_and_resolutions() {
     let glyph_svg =
         fs::read_to_string("assets/oxidepad_glyph.svg").expect("assets/oxidepad_glyph.svg exists");
     assert!(glyph_svg.contains("<svg") && glyph_svg.contains("<path"));
+}
+
+#[test]
+fn single_empty_untitled_tab_resets_count_to_one_on_startup() {
+    // 1. Single empty untitled tab resets back to "Untitled 1" and next counter = 2.
+    let mut empty_docs = vec![Document::new_untitled("tab-5", 5)];
+    let mut next_idx = 6usize;
+    assert!(normalize_startup_untitled(&mut empty_docs, &mut next_idx));
+    assert_eq!(empty_docs[0].id, "tab-1");
+    assert_eq!(empty_docs[0].title, "Untitled 1");
+    assert_eq!(next_idx, 2);
+
+    // 2. Single non-empty untitled scratch tab preserves its numbering.
+    let mut draft = Document::new_untitled("tab-5", 5);
+    draft.insert_text("unsaved scratch notes");
+    let mut non_empty_docs = vec![draft];
+    let mut next_idx_draft = 6usize;
+    assert!(!normalize_startup_untitled(
+        &mut non_empty_docs,
+        &mut next_idx_draft
+    ));
+    assert_eq!(non_empty_docs[0].title, "Untitled 5");
+    assert_eq!(next_idx_draft, 6);
+
+    // 3. Empty restored tab list resets counter back to 1.
+    let mut no_docs: Vec<Document> = Vec::new();
+    let mut next_idx_none = 8usize;
+    assert!(normalize_startup_untitled(&mut no_docs, &mut next_idx_none));
+    assert_eq!(next_idx_none, 1);
 }

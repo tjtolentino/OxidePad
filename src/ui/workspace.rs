@@ -17,7 +17,8 @@ use crate::actions::{
 };
 use crate::editor::Document;
 use crate::storage::{
-    AppSettings, SessionStore, TabPosition, record_recent_file, write_file_atomic,
+    AppSettings, SessionStore, TabPosition, normalize_startup_untitled, record_recent_file,
+    write_file_atomic,
 };
 use crate::syntax::{SyntaxInfo, SyntaxRegistry};
 use crate::theme::{ThemePalette, ThemeRegistry};
@@ -122,6 +123,8 @@ impl OxideWorkspace {
             }
         }
 
+        let did_reset_untitled = normalize_startup_untitled(&mut docs, &mut next_untitled);
+
         let palette = theme_registry.get_or_fallback(&settings.theme_id);
         let (preferred_fonts, other_fonts) = discover_editor_fonts(cx);
 
@@ -195,7 +198,7 @@ impl OxideWorkspace {
         let editor_fh = editor.focus_handle(cx);
         window.focus(&editor_fh, cx);
 
-        let workspace = Self {
+        let mut workspace = Self {
             focus_handle,
             editor,
             find_input,
@@ -216,6 +219,9 @@ impl OxideWorkspace {
             status_notice: "Ready".to_owned(),
         };
 
+        if did_reset_untitled {
+            workspace.run_autosave_pass(false, cx);
+        }
         workspace.start_autosave_loop(cx);
         workspace
     }
