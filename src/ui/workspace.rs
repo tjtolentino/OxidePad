@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, prelude::FluentBuilder, px,
+    App, AppContext, Context, Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::actions::{
@@ -421,6 +421,32 @@ impl OxideWorkspace {
             });
         })
         .detach();
+    }
+
+    pub fn handle_dropped_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_menus(cx);
+        self.show_about = false;
+
+        let mut opened_any = false;
+        let mut skipped_dirs = 0usize;
+        for path in paths {
+            if path.is_dir() {
+                skipped_dirs += 1;
+                continue;
+            }
+            self.open_path(path.clone(), window, cx);
+            opened_any = true;
+        }
+
+        if !opened_any && skipped_dirs > 0 {
+            self.status_notice = "Cannot open folder — drop one or more text files".to_owned();
+            cx.notify();
+        }
     }
 
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1249,6 +1275,12 @@ impl Render for OxideWorkspace {
             }))
             .on_action(cx.listener(|ws, _: &FindPreviousAction, window, cx| {
                 ws.find_previous(window, cx);
+            }))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.border_2().border_color(palette.accent)
+            })
+            .on_drop(cx.listener(|ws, external: &ExternalPaths, window, cx| {
+                ws.handle_dropped_paths(external.paths(), window, cx);
             }))
             .child(render_menu_bar(self.open_menu, palette, cx))
             .when(tab_pos == TabPosition::Top, |root| {
