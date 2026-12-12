@@ -10,6 +10,20 @@ OxidePad is a fast, minimal, GPU-accelerated tabbed notepad replacement built in
 - **Plugin-Driven Color Themes**: Dark and light schemes load from `plugins\themes\*.toml` (includes Oxide Dark, Oxide Light, Nord, and Paper Light).
 - **Autosave & Session Restore**: Periodically saves open documents, untitled scratch tabs, and workspace preferences (font family, font size, layout, and theme) across restarts.
 
+## Screenshots
+
+### Oxide Dark
+
+![OxidePad in Oxide Dark theme with Shell syntax highlighting](assets/screenshots/screenshot-dark-oxidepad.jpg)
+
+### Oxide Light
+
+![OxidePad in Oxide Light theme with plain text editing](assets/screenshots/screenshot-light-oxidepad.jpg)
+
+### Paper Light
+
+![OxidePad in Paper Light theme with Shell syntax highlighting](assets/screenshots/screenshot-paper-oxidepad.jpg)
+
 ## Rust Setup
 
 OxidePad targets **Rust Edition 2024** (`gpui 0.3.0`) and tracks the latest stable Rust compiler.
