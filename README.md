@@ -1,6 +1,10 @@
 # OxidePad
 
+I liked notepad's simplicity but it's missing some features. Notepad++ is feature packed but looks dated. Love Notepad2 but they've been adamant in adding tabs. So here is OxidePad.
+
 OxidePad is a fast, minimal, GPU-accelerated tabbed notepad replacement built in **Rust** with **GPUI 0.3.0**.
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/F8U82CAG6F)
 
 ## Features
 
@@ -196,3 +200,5 @@ attribute = "#e0af68"
 heading = "#7aa2f7"
 constant = "#f7768e"
 ```
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/F8U82CAG6F)
