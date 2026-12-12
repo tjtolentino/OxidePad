@@ -40,6 +40,7 @@ pub fn render_horizontal_tabs(
         .children(items)
         .child(
             div()
+                .id("htab-new-btn")
                 .flex()
                 .items_center()
                 .justify_center()
@@ -49,10 +50,10 @@ pub fn render_horizontal_tabs(
                 .rounded(px(4.0))
                 .text_size(px(14.0))
                 .text_color(palette.text_muted)
+                .cursor_pointer()
                 .hover(move |s| {
                     s.bg(palette.tab_hover_bg)
                         .text_color(palette.text_primary)
-                        .cursor_pointer()
                 })
                 .on_mouse_up(
                     MouseButton::Left,
@@ -102,13 +103,13 @@ fn render_horizontal_tab_item(
         .border_color(top_accent)
         .text_size(px(12.0))
         .text_color(text_color)
+        .cursor_pointer()
         .hover(move |s| {
             s.bg(if is_active {
                 palette.tab_active_bg
             } else {
                 palette.tab_hover_bg
             })
-            .cursor_pointer()
         })
         .on_mouse_down(
             MouseButton::Left,
@@ -141,6 +142,7 @@ fn render_horizontal_tab_item(
         )
         .child(
             div()
+                .id(SharedString::from(format!("htab-close-{}", idx)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -150,10 +152,10 @@ fn render_horizontal_tab_item(
                 .rounded(px(3.0))
                 .text_size(px(12.0))
                 .text_color(palette.text_muted)
+                .cursor_pointer()
                 .hover(move |s| {
                     s.bg(palette.border)
                         .text_color(palette.text_primary)
-                        .cursor_pointer()
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
@@ -204,15 +206,16 @@ pub fn render_vertical_tabs(
                 .child("OPEN TABS")
                 .child(
                     div()
+                        .id("vtab-new-btn")
                         .px(px(6.0))
                         .py(px(1.0))
                         .rounded(px(4.0))
                         .text_size(px(13.0))
                         .text_color(palette.text_secondary)
+                        .cursor_pointer()
                         .hover(move |s| {
                             s.bg(palette.tab_hover_bg)
                                 .text_color(palette.text_primary)
-                                .cursor_pointer()
                         })
                         .on_mouse_up(
                             MouseButton::Left,
@@ -275,13 +278,13 @@ fn render_vertical_tab_item(
         .border_color(side_accent)
         .text_size(px(12.0))
         .text_color(text_color)
+        .cursor_pointer()
         .hover(move |s| {
             s.bg(if is_active {
                 palette.tab_active_bg
             } else {
                 palette.tab_hover_bg
             })
-            .cursor_pointer()
         })
         .on_mouse_down(
             MouseButton::Left,
@@ -314,6 +317,7 @@ fn render_vertical_tab_item(
         )
         .child(
             div()
+                .id(SharedString::from(format!("vtab-close-{}", idx)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -322,10 +326,10 @@ fn render_vertical_tab_item(
                 .rounded(px(3.0))
                 .text_size(px(12.0))
                 .text_color(palette.text_muted)
+                .cursor_pointer()
                 .hover(move |s| {
                     s.bg(palette.border)
                         .text_color(palette.text_primary)
-                        .cursor_pointer()
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();

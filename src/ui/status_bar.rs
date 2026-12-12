@@ -76,6 +76,7 @@ pub fn render_status_bar(
                 .items_center()
                 .gap(px(8.0))
                 .child(status_pill(
+                    "status-autosave",
                     SharedString::from(autosave_label),
                     palette,
                     cx.listener(|ws, _, _window, cx| {
@@ -83,6 +84,7 @@ pub fn render_status_bar(
                     }),
                 ))
                 .child(status_pill(
+                    "status-zoom",
                     SharedString::from(zoom_label),
                     palette,
                     cx.listener(|ws, _, _window, cx| {
@@ -90,6 +92,7 @@ pub fn render_status_bar(
                     }),
                 ))
                 .child(status_pill(
+                    "status-line-ending",
                     SharedString::from(snap.line_ending.label()),
                     palette,
                     cx.listener(|ws, _, _window, cx| {
@@ -103,6 +106,7 @@ pub fn render_status_bar(
                         .child("UTF-8"),
                 )
                 .child(status_pill(
+                    "status-syntax",
                     SharedString::from(snap.syntax_name.clone()),
                     palette,
                     cx.listener(|ws, _, _window, cx| {
@@ -113,6 +117,7 @@ pub fn render_status_bar(
 }
 
 fn status_pill<F>(
+    id: &'static str,
     label: SharedString,
     palette: ThemePalette,
     on_click: F,
@@ -121,13 +126,14 @@ where
     F: Fn(&gpui::MouseUpEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 {
     div()
+        .id(id)
         .px(px(6.0))
         .py(px(2.0))
         .rounded(px(3.0))
+        .cursor_pointer()
         .hover(move |s| {
             s.bg(palette.tab_hover_bg)
                 .text_color(palette.text_primary)
-                .cursor_pointer()
         })
         .on_mouse_up(MouseButton::Left, on_click)
         .child(label)

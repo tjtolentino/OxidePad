@@ -1027,6 +1027,7 @@ impl OxideWorkspace {
     ) -> impl IntoElement {
         div()
             .id("syntax-picker-popover")
+            .occlude()
             .absolute()
             .bottom(px(30.0))
             .right(px(12.0))
@@ -1047,6 +1048,7 @@ impl OxideWorkspace {
             })
             .child(
                 div()
+                    .id("syntax-reload-plugins")
                     .px(px(8.0))
                     .py(px(5.0))
                     .rounded(px(4.0))
@@ -1054,7 +1056,8 @@ impl OxideWorkspace {
                     .text_color(palette.accent)
                     .border_b_1()
                     .border_color(palette.border_subtle)
-                    .hover(move |s| s.bg(palette.tab_hover_bg).cursor_pointer())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(palette.tab_hover_bg))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|ws, _, _window, cx| {
@@ -1083,7 +1086,8 @@ impl OxideWorkspace {
                     } else {
                         palette.text_primary
                     })
-                    .hover(move |s| s.bg(palette.tab_hover_bg).cursor_pointer())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(palette.tab_hover_bg))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |ws, _, window, cx| {
@@ -1333,6 +1337,7 @@ impl Render for OxideWorkspace {
                 root.child(
                     div()
                         .id("floating-popover-backdrop")
+                        .occlude()
                         .absolute()
                         .top(px(32.0))
                         .left(px(0.0))

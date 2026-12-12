@@ -21,6 +21,7 @@ pub fn render_about_modal(
 
     div()
         .id("about-modal-backdrop")
+        .occlude()
         .absolute()
         .inset_0()
         .flex()
@@ -111,7 +112,8 @@ pub fn render_about_modal(
                         .rounded(px(5.0))
                         .text_size(px(12.0))
                         .text_color(palette.accent)
-                        .hover(move |s| s.bg(palette.tab_hover_bg).cursor_pointer())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(palette.tab_hover_bg))
                         .on_mouse_up(MouseButton::Left, |_, _window, cx| {
                             cx.open_url(GITHUB_REPO_URL);
                         })
@@ -119,6 +121,7 @@ pub fn render_about_modal(
                 )
                 .child(
                     div()
+                        .id("about-close-button")
                         .mt(px(6.0))
                         .px(px(22.0))
                         .py(px(6.0))
@@ -128,7 +131,8 @@ pub fn render_about_modal(
                         .bg(palette.tab_active_bg)
                         .text_size(px(12.0))
                         .text_color(palette.text_primary)
-                        .hover(move |s| s.bg(palette.tab_hover_bg).cursor_pointer())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(palette.tab_hover_bg))
                         .on_mouse_up(
                             MouseButton::Left,
                             cx.listener(|ws, _, window, cx| {

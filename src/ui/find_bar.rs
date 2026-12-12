@@ -159,6 +159,7 @@ where
     };
 
     div()
+        .id(SharedString::from(format!("find-bar-btn-{}", label)))
         .px(px(8.0))
         .py(px(3.0))
         .rounded(px(4.0))
@@ -166,10 +167,10 @@ where
         .border_color(palette.border)
         .bg(bg)
         .text_color(fg)
+        .cursor_pointer()
         .hover(move |s| {
             s.bg(palette.tab_hover_bg)
                 .text_color(palette.text_primary)
-                .cursor_pointer()
         })
         .on_mouse_up(MouseButton::Left, on_click)
         .child(label)

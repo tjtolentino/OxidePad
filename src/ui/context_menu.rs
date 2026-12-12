@@ -1,13 +1,13 @@
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    Point, Size, StatefulInteractiveElement, Styled, div, px,
+    Point, SharedString, Size, Styled, div, px,
 };
 
 use crate::theme::ThemePalette;
 use crate::ui::workspace::OxideWorkspace;
 
 const MENU_WIDTH: f32 = 228.0;
-const MENU_ESTIMATED_HEIGHT: f32 = 356.0;
+const MENU_ESTIMATED_HEIGHT: f32 = 430.0;
 
 pub fn render_editor_context_menu(
     anchor_pos: Point<Pixels>,
@@ -160,12 +160,11 @@ pub fn render_editor_context_menu(
 
     div()
         .id("editor-right-click-menu")
+        .occlude()
         .absolute()
         .top(top_px)
         .left(left_px)
         .w(px(MENU_WIDTH))
-        .max_h(px(380.0))
-        .overflow_scroll()
         .rounded(px(6.0))
         .border_1()
         .border_color(palette.border)
@@ -201,6 +200,7 @@ where
     };
 
     let row = div()
+        .id(SharedString::from(format!("ctx-item-{}", label)))
         .flex()
         .items_center()
         .justify_between()
@@ -217,7 +217,8 @@ where
         );
 
     if enabled {
-        row.hover(move |s| s.bg(palette.tab_hover_bg).cursor_pointer())
+        row.cursor_pointer()
+            .hover(move |s| s.bg(palette.tab_hover_bg))
             .on_mouse_up(MouseButton::Left, on_click)
             .into_any_element()
     } else {

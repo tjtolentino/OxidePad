@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px, svg,
+    AnyElement, Context, ElementId, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px, svg,
 };
 
 use crate::storage::{AppSettings, TabPosition};
@@ -102,11 +102,13 @@ fn menu_trigger(
     };
 
     div()
+        .id(SharedString::from(format!("menu-trigger-{}", label)))
         .px(px(10.0))
         .py(px(4.0))
         .rounded(px(4.0))
         .bg(bg)
         .text_color(fg)
+        .cursor_pointer()
         .hover(move |s| {
             s.bg(if is_open {
                 palette.accent_soft
@@ -114,7 +116,6 @@ fn menu_trigger(
                 palette.tab_hover_bg
             })
             .text_color(palette.text_primary)
-            .cursor_pointer()
         })
         .on_mouse_down(
             MouseButton::Left,
@@ -165,12 +166,11 @@ pub fn render_menu_dropdown(
 
     div()
         .id("active-menu-dropdown")
+        .occlude()
         .absolute()
         .top(px(31.0))
         .left(left_offset)
         .w(width)
-        .max_h(px(460.0))
-        .overflow_scroll()
         .rounded(px(6.0))
         .border_1()
         .border_color(palette.border)
@@ -570,6 +570,7 @@ pub fn render_active_submenu(
 
     div()
         .id("active-flyout-submenu")
+        .occlude()
         .absolute()
         .top(top_px)
         .left(left_px)
@@ -626,7 +627,8 @@ fn build_recent_files_submenu_items(
                 .rounded(px(4.0))
                 .overflow_hidden()
                 .text_color(palette.text_primary)
-                .hover(move |s| s.bg(palette.tab_hover_bg).cursor_pointer())
+                .cursor_pointer()
+                .hover(move |s| s.bg(palette.tab_hover_bg))
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |ws, _, window, cx| {
@@ -720,9 +722,11 @@ fn build_themes_submenu_items(
         .iter()
         .map(|theme| {
             let theme_id = theme.id.clone();
+            let item_id = SharedString::from(format!("theme-item-{}", theme.id));
             let is_active = theme.id.eq_ignore_ascii_case(resolved_theme_id);
             let shortcut = if is_active { Some("Ctrl+Shift+L") } else { None };
-            menu_item(
+            menu_item_with_id(
+                item_id,
                 theme.name.clone(),
                 shortcut,
                 Some(is_active),
@@ -745,10 +749,11 @@ fn build_font_family_submenu_items(
 ) -> Vec<AnyElement> {
     let mut items = Vec::with_capacity(preferred_fonts.len() + other_fonts.len() + 2);
 
-    for font_name in preferred_fonts {
+    for (idx, font_name) in preferred_fonts.iter().enumerate() {
         let chosen = font_name.clone();
         let is_selected = font_name.eq_ignore_ascii_case(&settings.font_family);
-        items.push(menu_item(
+        items.push(menu_item_with_id(
+            SharedString::from(format!("font-pref-{}", idx)),
             font_name.clone(),
             None,
             Some(is_selected),
@@ -764,10 +769,11 @@ fn build_font_family_submenu_items(
         items.push(menu_separator(palette));
     }
 
-    for font_name in other_fonts {
+    for (idx, font_name) in other_fonts.iter().enumerate() {
         let chosen = font_name.clone();
         let is_selected = font_name.eq_ignore_ascii_case(&settings.font_family);
-        items.push(menu_item(
+        items.push(menu_item_with_id(
+            SharedString::from(format!("font-other-{}", idx)),
             font_name.clone(),
             None,
             Some(is_selected),
@@ -892,7 +898,8 @@ fn submenu_trigger(
         .rounded(px(4.0))
         .bg(bg)
         .text_color(palette.text_primary)
-        .hover(move |s| s.bg(palette.tab_hover_bg).cursor_pointer())
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.tab_hover_bg))
         .on_mouse_move(cx.listener(move |ws, _, _window, cx| {
             ws.set_open_submenu(Some(target), cx);
         }))
@@ -933,10 +940,12 @@ where
     F: Fn(&mut OxideWorkspace, &gpui::MouseUpEvent, &mut gpui::Window, &mut Context<OxideWorkspace>)
         + 'static,
 {
+    let label: SharedString = label.into();
     let is_checked = checked.unwrap_or(false);
     let check_glyph = if is_checked { "✓" } else { "" };
 
     div()
+        .id(SharedString::from(format!("parent-menu-item-{}", label)))
         .flex()
         .items_center()
         .justify_between()
@@ -948,7 +957,8 @@ where
         } else {
             palette.text_primary
         })
-        .hover(move |s| s.bg(palette.tab_hover_bg).cursor_pointer())
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.tab_hover_bg))
         .on_mouse_move(cx.listener(|ws, _, _window, cx| {
             ws.set_open_submenu(None, cx);
         }))
@@ -965,7 +975,7 @@ where
                         .text_color(palette.accent)
                         .child(check_glyph),
                 )
-                .child(label.into()),
+                .child(label),
         )
         .child(
             div()
@@ -986,10 +996,27 @@ fn menu_item<F>(
 where
     F: Fn(&gpui::MouseUpEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 {
+    let label: SharedString = label.into();
+    let id = SharedString::from(format!("menu-item-{}", label));
+    menu_item_with_id(id, label, shortcut, checked, palette, on_click)
+}
+
+fn menu_item_with_id<F>(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    checked: Option<bool>,
+    palette: ThemePalette,
+    on_click: F,
+) -> AnyElement
+where
+    F: Fn(&gpui::MouseUpEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+{
     let is_checked = checked.unwrap_or(false);
     let check_glyph = if is_checked { "✓" } else { "" };
 
     div()
+        .id(id)
         .flex()
         .items_center()
         .justify_between()
@@ -1001,7 +1028,8 @@ where
         } else {
             palette.text_primary
         })
-        .hover(move |s| s.bg(palette.tab_hover_bg).cursor_pointer())
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.tab_hover_bg))
         .on_mouse_up(MouseButton::Left, on_click)
         .child(
             div()
