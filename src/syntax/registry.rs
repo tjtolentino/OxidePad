@@ -14,6 +14,12 @@ pub struct SyntaxInfo {
     pub is_plugin: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTypeFilter {
+    pub name: String,
+    pub extensions: Vec<String>,
+}
+
 pub struct SyntaxRegistry {
     modules_by_id: HashMap<String, Arc<dyn SyntaxModule>>,
     ordered_ids: Vec<String>,
@@ -110,6 +116,81 @@ impl SyntaxRegistry {
             .collect()
     }
 
+    pub fn primary_extension(&self, syntax_id: &str) -> Option<String> {
+        let module = self.get(syntax_id).or_else(|| self.get("plain"))?;
+        module.extensions().first().cloned()
+    }
+
+    /// Builds a safe default filename from an untitled tab name and selected syntax.
+    /// Keeps the name as-is when it already carries a matching extension (or exact filename
+    /// such as `Dockerfile`); otherwise appends `.{primary_extension}`.
+    pub fn suggested_save_filename(&self, tab_title: &str, syntax_id: &str) -> String {
+        let sanitized = sanitize_filename_stem(tab_title);
+        let Some(module) = self.get(syntax_id).or_else(|| self.get("plain")) else {
+            return sanitized;
+        };
+        let extensions = module.extensions();
+        let Some(primary_ext) = extensions.first() else {
+            return sanitized;
+        };
+
+        let existing_ext = Path::new(&sanitized)
+            .extension()
+            .and_then(|e| e.to_str());
+        let has_matching_ext = existing_ext
+            .is_some_and(|ext| extensions.iter().any(|allowed| allowed.eq_ignore_ascii_case(ext)));
+        let matches_exact_name = extensions
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&sanitized));
+
+        if has_matching_ext || matches_exact_name {
+            sanitized
+        } else {
+            format!("{}.{}", sanitized, primary_ext)
+        }
+    }
+
+    /// Builds Save / Save As dialog file-type filters with `preferred_syntax_id` listed first
+    /// (making it the default selection in native dialogs), followed by every other loaded
+    /// syntax language and a trailing `"All Files"` entry.
+    pub fn save_dialog_filters(&self, preferred_syntax_id: &str) -> Vec<FileTypeFilter> {
+        let mut filters = Vec::with_capacity(self.ordered_ids.len() + 1);
+        let preferred_id = self
+            .get(preferred_syntax_id)
+            .or_else(|| self.get("plain"))
+            .map(|m| m.id().to_ascii_lowercase());
+
+        if let Some(ref pref_id) = preferred_id
+            && let Some(module) = self.modules_by_id.get(pref_id)
+            && !module.extensions().is_empty()
+        {
+            filters.push(FileTypeFilter {
+                name: module.name().to_owned(),
+                extensions: module.extensions().to_vec(),
+            });
+        }
+
+        for id in &self.ordered_ids {
+            if preferred_id.as_deref() == Some(id.as_str()) {
+                continue;
+            }
+            if let Some(module) = self.modules_by_id.get(id)
+                && !module.extensions().is_empty()
+            {
+                filters.push(FileTypeFilter {
+                    name: module.name().to_owned(),
+                    extensions: module.extensions().to_vec(),
+                });
+            }
+        }
+
+        filters.push(FileTypeFilter {
+            name: "All Files".to_owned(),
+            extensions: vec!["*".to_owned()],
+        });
+        filters
+    }
+
     pub fn next_syntax_id(&self, current_id: &str) -> String {
         if self.ordered_ids.is_empty() {
             return "plain".to_owned();
@@ -154,6 +235,29 @@ impl SyntaxRegistry {
             result.push(spans);
         }
         result
+    }
+}
+
+/// Strips path separators and characters disallowed in Windows/POSIX filenames while
+/// keeping user-chosen tab titles readable.
+fn sanitize_filename_stem(raw: &str) -> String {
+    let replaced: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = replaced.trim().trim_end_matches(['.', ' ']).trim();
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '_' || c == '.') {
+        "Untitled".to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 

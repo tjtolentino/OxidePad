@@ -59,6 +59,13 @@ pub fn normalize_line_endings(raw_text: &str) -> String {
     raw_text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// Returns `true` when `title` matches the auto-generated `"Untitled <N>"` naming scheme.
+pub fn is_default_untitled_title(title: &str) -> bool {
+    title
+        .strip_prefix("Untitled ")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
     pub id: String,
@@ -134,6 +141,27 @@ impl Document {
             return name.to_owned();
         }
         self.title.clone()
+    }
+
+    pub fn is_untitled(&self) -> bool {
+        self.file_path.is_none()
+    }
+
+    /// Renames an untitled tab. Refuses file-backed documents and empty/whitespace-only names.
+    pub fn rename_untitled(&mut self, new_title: &str) -> bool {
+        if self.file_path.is_some() {
+            return false;
+        }
+        let cleaned: String = new_title
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.title = trimmed.chars().take(120).collect();
+        true
     }
 
     pub fn set_file_path(&mut self, path: PathBuf, detected_syntax: Option<String>) {

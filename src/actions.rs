@@ -7,6 +7,7 @@ actions!(
         OpenFile,
         SaveFile,
         SaveFileAs,
+        RenameTab,
         CloseActiveTab,
         ReopenClosedTab,
         NextTab,

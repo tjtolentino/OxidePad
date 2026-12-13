@@ -29,6 +29,7 @@ pub struct MiniTextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    compact: bool,
     on_change: Option<ChangeCallback>,
     on_submit: Option<SubmitCallback>,
 }
@@ -37,6 +38,23 @@ impl MiniTextInput {
     pub fn new(
         placeholder: impl Into<SharedString>,
         palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_compact(placeholder, palette, false, cx)
+    }
+
+    pub fn new_compact(
+        placeholder: impl Into<SharedString>,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_compact(placeholder, palette, true, cx)
+    }
+
+    fn with_compact(
+        placeholder: impl Into<SharedString>,
+        palette: ThemePalette,
+        compact: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -50,6 +68,7 @@ impl MiniTextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            compact,
             on_change: None,
             on_submit: None,
         }
@@ -99,7 +118,9 @@ impl MiniTextInput {
     fn emit_change(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(cb) = self.on_change.clone() {
             let snapshot = self.content.clone();
-            cx.defer_in(window, move |_, window, cx| {
+            // Defer on the window (not `cx.defer_in`) so `MiniTextInput` is not re-leased
+            // while the callback runs, allowing callers to read this input safely.
+            window.defer(cx, move |window, cx| {
                 cb(&snapshot, window, cx);
             });
         }
@@ -108,7 +129,7 @@ impl MiniTextInput {
     fn submit(&mut self, _: &MiniSubmit, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(cb) = self.on_submit.clone() {
             let snapshot = self.content.clone();
-            cx.defer_in(window, move |_, window, cx| {
+            window.defer(cx, move |window, cx| {
                 cb(&snapshot, window, cx);
             });
         }
@@ -298,6 +319,9 @@ impl MiniTextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.compact {
+            cx.stop_propagation();
+        }
         self.is_selecting = true;
         self.focus_handle.focus(window, cx);
         let idx = self.index_for_mouse(event.position);
@@ -667,21 +691,28 @@ impl Render for MiniTextInput {
             palette.border
         };
 
+        let (height, min_w, pad_x, font_size, line_h) = if self.compact {
+            (px(22.0), px(64.0), px(4.0), px(12.0), px(16.0))
+        } else {
+            (px(26.0), px(160.0), px(8.0), px(12.5), px(18.0))
+        };
+
         div()
             .flex()
             .items_center()
             .key_context("MiniTextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
-            .h(px(26.0))
-            .min_w(px(160.0))
-            .px(px(8.0))
+            .h(height)
+            .min_w(min_w)
+            .when(self.compact, |el| el.w_full())
+            .px(pad_x)
             .rounded(px(4.0))
             .border_1()
             .border_color(border_color)
             .bg(palette.editor_bg)
-            .text_size(px(12.5))
-            .line_height(px(18.0))
+            .text_size(font_size)
+            .line_height(line_h)
             .text_color(palette.text_primary)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))

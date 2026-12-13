@@ -136,6 +136,7 @@ pub struct MenuDropdownProps<'a> {
     pub menu: ActiveMenu,
     pub settings: &'a AppSettings,
     pub open_submenu: Option<ActiveSubmenu>,
+    pub active_tab_is_untitled: bool,
     pub palette: ThemePalette,
 }
 
@@ -147,6 +148,7 @@ pub fn render_menu_dropdown(
         menu,
         settings,
         open_submenu,
+        active_tab_is_untitled,
         palette,
     } = props;
 
@@ -158,7 +160,9 @@ pub fn render_menu_dropdown(
     };
 
     let items: Vec<AnyElement> = match menu {
-        ActiveMenu::File => build_file_menu_items(settings, open_submenu, palette, cx),
+        ActiveMenu::File => {
+            build_file_menu_items(settings, open_submenu, active_tab_is_untitled, palette, cx)
+        }
         ActiveMenu::Edit => build_edit_menu_items(palette, cx),
         ActiveMenu::View => build_view_menu_items(settings, open_submenu, palette, cx),
         ActiveMenu::Help => build_help_menu_items(palette, cx),
@@ -189,6 +193,7 @@ pub fn render_menu_dropdown(
 fn build_file_menu_items(
     settings: &AppSettings,
     open_submenu: Option<ActiveSubmenu>,
+    active_tab_is_untitled: bool,
     palette: ThemePalette,
     cx: &mut Context<OxideWorkspace>,
 ) -> Vec<AnyElement> {
@@ -258,6 +263,22 @@ fn build_file_menu_items(
             },
         ),
         menu_separator(palette),
+        if active_tab_is_untitled {
+            parent_menu_item(
+                "Rename Tab",
+                Some("F2"),
+                None,
+                palette,
+                cx,
+                |ws, _, window, cx| {
+                    ws.close_menus(cx);
+                    let idx = ws.editor.read(cx).active_index;
+                    ws.begin_rename_tab(idx, window, cx);
+                },
+            )
+        } else {
+            disabled_parent_menu_item("Rename Tab", Some("F2"), palette, cx)
+        },
         parent_menu_item(
             "Close Tab",
             Some("Ctrl+W"),
@@ -975,6 +996,41 @@ where
                         .text_color(palette.accent)
                         .child(check_glyph),
                 )
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(palette.text_muted)
+                .child(shortcut.unwrap_or("")),
+        )
+        .into_any_element()
+}
+
+fn disabled_parent_menu_item(
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("parent-menu-item-{}", label)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .px(px(8.0))
+        .py(px(5.0))
+        .rounded(px(4.0))
+        .text_color(palette.text_muted)
+        .on_mouse_move(cx.listener(|ws, _, _window, cx| {
+            ws.set_open_submenu(None, cx);
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().w(px(14.0)))
                 .child(label),
         )
         .child(

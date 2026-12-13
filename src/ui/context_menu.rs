@@ -183,6 +183,70 @@ pub fn render_editor_context_menu(
         .children(items)
 }
 
+pub fn render_tab_context_menu(
+    tab_index: usize,
+    is_untitled: bool,
+    anchor_pos: Point<Pixels>,
+    viewport_size: Size<Pixels>,
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> impl IntoElement {
+    const TAB_MENU_WIDTH: f32 = 188.0;
+    const TAB_MENU_ESTIMATED_HEIGHT: f32 = 76.0;
+
+    let max_x = (f32::from(viewport_size.width) - TAB_MENU_WIDTH - 8.0).max(6.0);
+    let max_y = (f32::from(viewport_size.height) - TAB_MENU_ESTIMATED_HEIGHT - 8.0).max(34.0);
+    let left_px = px(f32::from(anchor_pos.x).clamp(6.0, max_x));
+    let top_px = px(f32::from(anchor_pos.y).clamp(34.0, max_y));
+
+    let items: Vec<AnyElement> = vec![
+        ctx_item(
+            "Rename Tab",
+            Some("F2"),
+            is_untitled,
+            palette,
+            cx.listener(move |ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.begin_rename_tab(tab_index, window, cx);
+            }),
+        ),
+        ctx_item(
+            "Close Tab",
+            None,
+            true,
+            palette,
+            cx.listener(move |ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.close_tab_at(tab_index, window, cx);
+            }),
+        ),
+    ];
+
+    div()
+        .id("tab-right-click-menu")
+        .occlude()
+        .absolute()
+        .top(top_px)
+        .left(left_px)
+        .w(px(TAB_MENU_WIDTH))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.elevated_bg)
+        .p(px(5.0))
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .text_size(px(12.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .children(items)
+}
+
 fn ctx_item<F>(
     label: &'static str,
     shortcut: Option<&'static str>,

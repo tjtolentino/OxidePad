@@ -7,7 +7,7 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 pub use plugin_loader::{PluginSyntaxManifest, SyntaxRuleSpec, load_plugins_from_dir};
-pub use registry::{SyntaxInfo, SyntaxRegistry};
+pub use registry::{FileTypeFilter, SyntaxInfo, SyntaxRegistry};
 
 /// Compiled regex DFA size cap (2 MiB) to keep untrusted user syntax plugins bounded.
 const MAX_COMPILED_REGEX_BYTES: usize = 2 * 1024 * 1024;

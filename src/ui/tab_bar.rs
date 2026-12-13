@@ -1,10 +1,12 @@
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
+    px,
 };
 
 use crate::storage::TabPosition;
 use crate::theme::ThemePalette;
+use crate::ui::mini_input::MiniTextInput;
 use crate::ui::workspace::OxideWorkspace;
 
 #[derive(Debug, Clone)]
@@ -13,16 +15,21 @@ pub struct TabSummary {
     pub title: String,
     pub is_dirty: bool,
     pub is_active: bool,
+    pub is_untitled: bool,
 }
 
 pub fn render_horizontal_tabs(
     tabs: &[TabSummary],
+    renaming_tab: Option<(usize, &Entity<MiniTextInput>)>,
     palette: ThemePalette,
     cx: &mut Context<OxideWorkspace>,
 ) -> impl IntoElement {
     let items: Vec<AnyElement> = tabs
         .iter()
-        .map(|tab| render_horizontal_tab_item(tab, palette, cx).into_any_element())
+        .map(|tab| {
+            let rename_input = renaming_tab.and_then(|(idx, input)| (idx == tab.index).then_some(input));
+            render_horizontal_tab_item(tab, rename_input, palette, cx).into_any_element()
+        })
         .collect();
 
     div()
@@ -37,6 +44,16 @@ pub fn render_horizontal_tabs(
         .border_color(palette.border)
         .px(px(6.0))
         .gap(px(2.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|ws, event: &MouseDownEvent, window, cx| {
+                if event.click_count == 2 {
+                    ws.create_new_tab(window, cx);
+                } else {
+                    ws.commit_rename_tab(window, cx);
+                }
+            }),
+        )
         .children(items)
         .child(
             div()
@@ -55,6 +72,9 @@ pub fn render_horizontal_tabs(
                     s.bg(palette.tab_hover_bg)
                         .text_color(palette.text_primary)
                 })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|ws, _, window, cx| {
@@ -67,11 +87,14 @@ pub fn render_horizontal_tabs(
 
 fn render_horizontal_tab_item(
     tab: &TabSummary,
+    rename_input: Option<&Entity<MiniTextInput>>,
     palette: ThemePalette,
     cx: &mut Context<OxideWorkspace>,
 ) -> impl IntoElement {
     let idx = tab.index;
     let is_active = tab.is_active;
+    let is_untitled = tab.is_untitled;
+    let is_renaming = rename_input.is_some();
     let bg = if is_active {
         palette.tab_active_bg
     } else {
@@ -94,7 +117,7 @@ fn render_horizontal_tab_item(
         .items_center()
         .justify_between()
         .h(px(28.0))
-        .min_w(px(110.0))
+        .min_w(if is_renaming { px(160.0) } else { px(110.0) })
         .max_w(px(210.0))
         .px(px(10.0))
         .rounded(px(5.0))
@@ -113,8 +136,23 @@ fn render_horizontal_tab_item(
         })
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |ws, _, window, cx| {
-                ws.activate_tab(idx, window, cx);
+            cx.listener(move |ws, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                if is_renaming {
+                    return;
+                }
+                if event.click_count == 2 && is_untitled {
+                    ws.begin_rename_tab(idx, window, cx);
+                } else {
+                    ws.activate_tab(idx, window, cx);
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |ws, event: &MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                ws.open_tab_context_menu(idx, event.position, cx);
             }),
         )
         .on_mouse_up(
@@ -126,6 +164,7 @@ fn render_horizontal_tab_item(
         .child(
             div()
                 .flex()
+                .flex_1()
                 .items_center()
                 .gap(px(6.0))
                 .overflow_hidden()
@@ -138,7 +177,12 @@ fn render_horizontal_tab_item(
                             .bg(palette.dirty_dot),
                     )
                 })
-                .child(SharedString::from(tab.title.clone())),
+                .when_some(rename_input, |el, input| {
+                    el.child(div().flex_1().min_w(px(64.0)).child(input.clone()))
+                })
+                .when(!is_renaming, |el| {
+                    el.child(SharedString::from(tab.title.clone()))
+                }),
         )
         .child(
             div()
@@ -173,6 +217,7 @@ fn render_horizontal_tab_item(
 
 pub fn render_vertical_tabs(
     tabs: &[TabSummary],
+    renaming_tab: Option<(usize, &Entity<MiniTextInput>)>,
     side: TabPosition,
     palette: ThemePalette,
     cx: &mut Context<OxideWorkspace>,
@@ -180,7 +225,10 @@ pub fn render_vertical_tabs(
     let is_right = side == TabPosition::Right;
     let items: Vec<AnyElement> = tabs
         .iter()
-        .map(|tab| render_vertical_tab_item(tab, is_right, palette, cx).into_any_element())
+        .map(|tab| {
+            let rename_input = renaming_tab.and_then(|(idx, input)| (idx == tab.index).then_some(input));
+            render_vertical_tab_item(tab, rename_input, is_right, palette, cx).into_any_element()
+        })
         .collect();
 
     div()
@@ -217,6 +265,9 @@ pub fn render_vertical_tabs(
                             s.bg(palette.tab_hover_bg)
                                 .text_color(palette.text_primary)
                         })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .on_mouse_up(
                             MouseButton::Left,
                             cx.listener(|ws, _, window, cx| {
@@ -235,18 +286,31 @@ pub fn render_vertical_tabs(
                 .overflow_scroll()
                 .p(px(6.0))
                 .gap(px(2.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|ws, event: &MouseDownEvent, window, cx| {
+                        if event.click_count == 2 {
+                            ws.create_new_tab(window, cx);
+                        } else {
+                            ws.commit_rename_tab(window, cx);
+                        }
+                    }),
+                )
                 .children(items),
         )
 }
 
 fn render_vertical_tab_item(
     tab: &TabSummary,
+    rename_input: Option<&Entity<MiniTextInput>>,
     is_right: bool,
     palette: ThemePalette,
     cx: &mut Context<OxideWorkspace>,
 ) -> impl IntoElement {
     let idx = tab.index;
     let is_active = tab.is_active;
+    let is_untitled = tab.is_untitled;
+    let is_renaming = rename_input.is_some();
     let bg = if is_active {
         palette.tab_active_bg
     } else {
@@ -288,8 +352,23 @@ fn render_vertical_tab_item(
         })
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |ws, _, window, cx| {
-                ws.activate_tab(idx, window, cx);
+            cx.listener(move |ws, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                if is_renaming {
+                    return;
+                }
+                if event.click_count == 2 && is_untitled {
+                    ws.begin_rename_tab(idx, window, cx);
+                } else {
+                    ws.activate_tab(idx, window, cx);
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |ws, event: &MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                ws.open_tab_context_menu(idx, event.position, cx);
             }),
         )
         .on_mouse_up(
@@ -301,6 +380,7 @@ fn render_vertical_tab_item(
         .child(
             div()
                 .flex()
+                .flex_1()
                 .items_center()
                 .gap(px(7.0))
                 .overflow_hidden()
@@ -313,7 +393,12 @@ fn render_vertical_tab_item(
                             .bg(palette.dirty_dot),
                     )
                 })
-                .child(SharedString::from(tab.title.clone())),
+                .when_some(rename_input, |el, input| {
+                    el.child(div().flex_1().min_w(px(64.0)).child(input.clone()))
+                })
+                .when(!is_renaming, |el| {
+                    el.child(SharedString::from(tab.title.clone()))
+                }),
         )
         .child(
             div()

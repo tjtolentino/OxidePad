@@ -83,3 +83,62 @@ extensions = ["bad"]
     assert_eq!(count, 0);
     assert_eq!(reg.load_warnings.len(), 1);
 }
+
+#[test]
+fn suggested_save_filename_uses_tab_name_and_selected_language_extension() {
+    let mut reg = SyntaxRegistry::new_plain_only();
+    reg.load_plugins_dir(Path::new("plugins/syntax"));
+
+    assert_eq!(reg.suggested_save_filename("notes", "plain"), "notes.txt");
+    assert_eq!(reg.suggested_save_filename("app", "rust"), "app.rs");
+    assert_eq!(reg.suggested_save_filename("scraper", "python"), "scraper.py");
+    assert_eq!(
+        reg.suggested_save_filename("Untitled 1", "markdown"),
+        "Untitled 1.md"
+    );
+
+    // Does not double an extension that already matches the selected language.
+    assert_eq!(
+        reg.suggested_save_filename("scraper.py", "python"),
+        "scraper.py"
+    );
+    assert_eq!(
+        reg.suggested_save_filename("component.tsx", "typescript"),
+        "component.tsx"
+    );
+    assert_eq!(
+        reg.suggested_save_filename("Dockerfile", "dockerfile"),
+        "Dockerfile"
+    );
+
+    // Preserves dots that are not an extension of the selected language and sanitizes illegal chars.
+    assert_eq!(reg.suggested_save_filename("v1.2", "yaml"), "v1.2.yaml");
+    assert_eq!(
+        reg.suggested_save_filename("report:2026/01", "json"),
+        "report_2026_01.json"
+    );
+    assert_eq!(reg.suggested_save_filename("...", "rust"), "Untitled.rs");
+}
+
+#[test]
+fn save_dialog_filters_include_all_plugin_languages_with_active_first() {
+    let mut reg = SyntaxRegistry::new_plain_only();
+    reg.load_plugins_dir(Path::new("plugins/syntax"));
+
+    let filters = reg.save_dialog_filters("python");
+    // 1 plain + 14 bundled plugins + 1 "All Files"
+    assert_eq!(filters.len(), 16);
+    assert_eq!(filters[0].name, "Python");
+    assert_eq!(filters[0].extensions, vec!["py", "pyw", "pyi"]);
+    assert_eq!(filters.last().unwrap().name, "All Files");
+    assert_eq!(filters.last().unwrap().extensions, vec!["*"]);
+
+    // Every available syntax language is represented in the Save / Save As filter list.
+    for syn in reg.available_syntaxes() {
+        assert!(
+            filters.iter().any(|f| f.name == syn.name),
+            "missing save dialog filter for language '{}'",
+            syn.name
+        );
+    }
+}

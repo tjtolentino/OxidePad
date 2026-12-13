@@ -125,7 +125,8 @@ pub fn record_recent_file(recent_files: &mut Vec<PathBuf>, path: PathBuf) {
 }
 
 /// Resets untitled numbering back to 1 when the app opens with no tabs or only a single
-/// empty untitled tab open. Non-empty untitled scratch tabs keep their existing numbering.
+/// empty default-named untitled tab open. Non-empty or custom-renamed untitled scratch tabs
+/// keep their existing title and numbering.
 pub fn normalize_startup_untitled(
     documents: &mut [Document],
     next_untitled_index: &mut usize,
@@ -135,7 +136,11 @@ pub fn normalize_startup_untitled(
         *next_untitled_index = 1;
         return changed;
     }
-    if documents.len() == 1 && documents[0].file_path.is_none() && documents[0].is_empty() {
+    if documents.len() == 1
+        && documents[0].file_path.is_none()
+        && documents[0].is_empty()
+        && crate::editor::is_default_untitled_title(&documents[0].title)
+    {
         let doc = &mut documents[0];
         let changed = doc.id != "tab-1" || doc.title != "Untitled 1" || *next_untitled_index != 2;
         doc.id = "tab-1".to_owned();

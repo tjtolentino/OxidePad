@@ -11,11 +11,12 @@ use gpui::{
 
 use crate::actions::{
     ClearRecentFiles, CloseActiveTab, CycleTabPosition, CycleTheme, DismissOverlay, FindNextAction,
-    FindPreviousAction, NewTab, NextTab, OpenFile, PreviousTab, ReloadPlugins, ReopenClosedTab,
-    SaveFile, SaveFileAs, SetTabsLeft, SetTabsRight, SetTabsTop, ShowAbout, ShowFind, ShowGoToLine,
-    ShowReplace, ToggleAutosave, ToggleLineNumbers, ToggleWordWrap, ZoomIn, ZoomOut, ZoomReset,
+    FindPreviousAction, NewTab, NextTab, OpenFile, PreviousTab, ReloadPlugins, RenameTab,
+    ReopenClosedTab, SaveFile, SaveFileAs, SetTabsLeft, SetTabsRight, SetTabsTop, ShowAbout,
+    ShowFind, ShowGoToLine, ShowReplace, ToggleAutosave, ToggleLineNumbers, ToggleWordWrap,
+    ZoomIn, ZoomOut, ZoomReset,
 };
-use crate::editor::Document;
+use crate::editor::{Document, is_default_untitled_title};
 use crate::storage::{
     AppSettings, SessionStore, TabPosition, normalize_startup_untitled, record_recent_file,
     write_file_atomic,
@@ -23,7 +24,7 @@ use crate::storage::{
 use crate::syntax::{SyntaxInfo, SyntaxRegistry};
 use crate::theme::{ThemePalette, ThemeRegistry};
 use crate::ui::about_modal::render_about_modal;
-use crate::ui::context_menu::render_editor_context_menu;
+use crate::ui::context_menu::{render_editor_context_menu, render_tab_context_menu};
 use crate::ui::editor_view::EditorView;
 use crate::ui::find_bar::{OverlayBarProps, OverlayMode, render_overlay_bar};
 use crate::ui::menu_bar::{
@@ -40,12 +41,16 @@ pub struct OxideWorkspace {
     find_input: Entity<MiniTextInput>,
     replace_input: Entity<MiniTextInput>,
     goto_input: Entity<MiniTextInput>,
+    rename_input: Entity<MiniTextInput>,
+    renaming_tab_index: Option<usize>,
     overlay_mode: Option<OverlayMode>,
     open_menu: Option<ActiveMenu>,
     open_submenu: Option<ActiveSubmenu>,
     context_menu_pos: Option<Point<Pixels>>,
+    tab_context_menu: Option<(usize, Point<Pixels>)>,
     show_syntax_picker: bool,
     show_about: bool,
+    save_dialog_open: bool,
     recent_files: Vec<PathBuf>,
     preferred_fonts: Vec<String>,
     other_fonts: Vec<String>,
@@ -145,6 +150,7 @@ impl OxideWorkspace {
                 ws.open_menu = None;
                 ws.open_submenu = None;
                 ws.show_syntax_picker = false;
+                ws.tab_context_menu = None;
                 ws.context_menu_pos = Some(pos);
             }
             cx.notify();
@@ -154,6 +160,7 @@ impl OxideWorkspace {
         let find_input = cx.new(|cx| MiniTextInput::new("Find text...", palette, cx));
         let replace_input = cx.new(|cx| MiniTextInput::new("Replace with...", palette, cx));
         let goto_input = cx.new(|cx| MiniTextInput::new("Line number...", palette, cx));
+        let rename_input = cx.new(|cx| MiniTextInput::new_compact("Tab name...", palette, cx));
 
         let weak_ws = cx.weak_entity();
         find_input.update(cx, |input, _cx| {
@@ -194,6 +201,23 @@ impl OxideWorkspace {
             });
         });
 
+        rename_input.update(cx, |input, _cx| {
+            let ws_submit = weak_ws.clone();
+            input.set_on_submit(move |_, window, cx| {
+                let _ = ws_submit.update(cx, |ws, cx| {
+                    ws.commit_rename_tab(window, cx);
+                });
+            });
+        });
+
+        let rename_fh = rename_input.focus_handle(cx);
+        cx.on_blur(&rename_fh, window, |ws, window, cx| {
+            if ws.renaming_tab_index.is_some() {
+                ws.commit_rename_tab(window, cx);
+            }
+        })
+        .detach();
+
         let focus_handle = cx.focus_handle();
         let editor_fh = editor.focus_handle(cx);
         window.focus(&editor_fh, cx);
@@ -204,12 +228,16 @@ impl OxideWorkspace {
             find_input,
             replace_input,
             goto_input,
+            rename_input,
+            renaming_tab_index: None,
             overlay_mode: None,
             open_menu: None,
             open_submenu: None,
             context_menu_pos: None,
+            tab_context_menu: None,
             show_syntax_picker: false,
             show_about: false,
+            save_dialog_open: false,
             recent_files,
             preferred_fonts,
             other_fonts,
@@ -222,6 +250,7 @@ impl OxideWorkspace {
         if did_reset_untitled {
             workspace.run_autosave_pass(false, cx);
         }
+        prewarm_save_dialog();
         workspace.start_autosave_loop(cx);
         workspace
     }
@@ -280,6 +309,7 @@ impl OxideWorkspace {
             self.open_menu = Some(target);
             self.show_syntax_picker = false;
             self.context_menu_pos = None;
+            self.tab_context_menu = None;
         }
         self.open_submenu = None;
         cx.notify();
@@ -292,6 +322,7 @@ impl OxideWorkspace {
             if menu.is_some() {
                 self.show_syntax_picker = false;
                 self.context_menu_pos = None;
+                self.tab_context_menu = None;
             }
             cx.notify();
         }
@@ -304,21 +335,110 @@ impl OxideWorkspace {
         }
     }
 
+    pub fn open_tab_context_menu(
+        &mut self,
+        index: usize,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.editor.read(cx).documents.len() {
+            return;
+        }
+        self.open_menu = None;
+        self.open_submenu = None;
+        self.show_syntax_picker = false;
+        self.context_menu_pos = None;
+        self.tab_context_menu = Some((index, pos));
+        cx.notify();
+    }
+
     pub fn close_menus(&mut self, cx: &mut Context<Self>) {
         if self.open_menu.is_some()
             || self.open_submenu.is_some()
             || self.show_syntax_picker
             || self.context_menu_pos.is_some()
+            || self.tab_context_menu.is_some()
         {
             self.open_menu = None;
             self.open_submenu = None;
             self.show_syntax_picker = false;
             self.context_menu_pos = None;
+            self.tab_context_menu = None;
+            cx.notify();
+        }
+    }
+
+    pub fn begin_rename_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming_tab_index.is_some() && self.renaming_tab_index != Some(index) {
+            self.commit_rename_tab(window, cx);
+        }
+
+        let untitled_title = {
+            let ed = self.editor.read(cx);
+            ed.documents
+                .get(index)
+                .filter(|doc| doc.is_untitled())
+                .map(|doc| doc.title.clone())
+        };
+        let Some(current_title) = untitled_title else {
+            return;
+        };
+
+        self.editor.update(cx, |ed, cx| {
+            if index < ed.documents.len() {
+                ed.active_index = index;
+                cx.notify();
+            }
+        });
+        self.close_menus(cx);
+        self.renaming_tab_index = Some(index);
+        self.rename_input
+            .update(cx, |input, cx| input.set_text(current_title, window, cx));
+        let fh = self.rename_input.focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    pub fn commit_rename_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.renaming_tab_index.take() else {
+            return;
+        };
+        let proposed = self.rename_input.read(cx).text().to_owned();
+        let renamed_to = self.editor.update(cx, |ed, cx| {
+            let doc = ed.documents.get_mut(index)?;
+            if !doc.rename_untitled(&proposed) {
+                return None;
+            }
+            if doc.syntax_id == "plain" {
+                let detected = ed.syntax_registry.detect_syntax_id(Some(Path::new(&doc.title)));
+                if detected != "plain" {
+                    doc.syntax_id = detected;
+                }
+            }
+            let title = doc.display_title();
+            cx.notify();
+            Some(title)
+        });
+
+        if let Some(title) = renamed_to {
+            self.status_notice = format!("Renamed tab to {}", title);
+            self.run_autosave_pass(false, cx);
+        }
+        if self.rename_input.focus_handle(cx).is_focused(window) {
+            self.focus_editor(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_rename_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming_tab_index.take().is_some() {
+            self.focus_editor(window, cx);
             cx.notify();
         }
     }
 
     pub fn create_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename_tab(window, cx);
         self.editor.update(cx, |ed, cx| {
             let idx = ed.next_untitled_counter;
             ed.next_untitled_counter += 1;
@@ -333,6 +453,7 @@ impl OxideWorkspace {
     }
 
     pub fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename_tab(window, cx);
         self.editor.update(cx, |ed, cx| {
             if index < ed.documents.len() {
                 ed.active_index = index;
@@ -344,6 +465,11 @@ impl OxideWorkspace {
     }
 
     pub fn close_tab_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming_tab_index == Some(index) {
+            self.renaming_tab_index = None;
+        } else {
+            self.commit_rename_tab(window, cx);
+        }
         let mut removed_id: Option<String> = None;
         self.editor.update(cx, |ed, cx| {
             if index >= ed.documents.len() {
@@ -351,7 +477,10 @@ impl OxideWorkspace {
             }
             let removed = ed.documents.remove(index);
             removed_id = Some(removed.id.clone());
-            if !removed.is_empty() || removed.file_path.is_some() {
+            if !removed.is_empty()
+                || removed.file_path.is_some()
+                || !is_default_untitled_title(&removed.title)
+            {
                 ed.closed_documents.push(removed);
                 if ed.closed_documents.len() > 20 {
                     ed.closed_documents.remove(0);
@@ -485,7 +614,8 @@ impl OxideWorkspace {
             let replace_blank_untitled = ed.documents.len() == 1
                 && ed.documents[0].file_path.is_none()
                 && !ed.documents[0].is_dirty()
-                && ed.documents[0].is_empty();
+                && ed.documents[0].is_empty()
+                && is_default_untitled_title(&ed.documents[0].title);
 
             let id = format!("tab-{}", ed.next_untitled_counter);
             ed.next_untitled_counter += 1;
@@ -541,48 +671,92 @@ impl OxideWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (existing_path, suggested_name) = {
+        self.commit_rename_tab(window, cx);
+
+        let (target_doc_id, existing_path, suggested_name, filters) = {
             let ed = self.editor.read(cx);
             let doc = ed.active_doc();
-            (doc.file_path.clone(), doc.display_title())
+            let suggested_name = if doc.is_untitled() {
+                ed.syntax_registry
+                    .suggested_save_filename(&doc.title, &doc.syntax_id)
+            } else {
+                doc.display_title()
+            };
+            let filters = ed.syntax_registry.save_dialog_filters(&doc.syntax_id);
+            (
+                doc.id.clone(),
+                doc.file_path.clone(),
+                suggested_name,
+                filters,
+            )
         };
 
         if !force_save_as && let Some(target_path) = existing_path {
-            self.write_active_doc_to_path(target_path, cx);
+            self.write_doc_by_id_to_path(&target_doc_id, target_path, false, cx);
             self.focus_editor(window, cx);
             return;
         }
 
-        let task = cx.background_executor().spawn(async move {
-            rfd::FileDialog::new()
-                .set_file_name(suggested_name)
-                .save_file()
-        });
+        // Enforce a single active Save / Save As dialog at a time.
+        if self.save_dialog_open {
+            return;
+        }
+        self.save_dialog_open = true;
+
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_parent(window)
+            .set_file_name(&suggested_name);
+        if let Some(parent) = existing_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| p.is_dir())
+        {
+            dialog = dialog.set_directory(parent);
+        }
+        for filter in &filters {
+            let ext_refs: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
+            dialog = dialog.add_filter(&filter.name, &ext_refs);
+        }
 
         cx.spawn_in(window, async move |weak_ws, cx| {
-            let Some(chosen_path) = task.await else {
-                return;
-            };
+            let chosen = dialog.save_file().await;
             let _ = weak_ws.update_in(cx, |ws, window, cx| {
-                ws.write_active_doc_to_path(chosen_path, cx);
+                ws.save_dialog_open = false;
+                if let Some(handle) = chosen {
+                    ws.write_doc_by_id_to_path(
+                        &target_doc_id,
+                        handle.path().to_path_buf(),
+                        true,
+                        cx,
+                    );
+                }
                 ws.focus_editor(window, cx);
             });
         })
         .detach();
     }
 
-    fn write_active_doc_to_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let mut save_result: anyhow::Result<(String, String)> = Ok((String::new(), String::new()));
+    fn write_doc_by_id_to_path(
+        &mut self,
+        target_doc_id: &str,
+        path: PathBuf,
+        update_syntax_from_path: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut save_result: anyhow::Result<Option<(String, String)>> = Ok(None);
         self.editor.update(cx, |ed, cx| {
             let detected = ed.syntax_registry.detect_syntax_id(Some(&path));
-            let doc = ed.active_doc_mut();
+            let Some(doc) = ed.documents.iter_mut().find(|d| d.id == target_doc_id) else {
+                return;
+            };
             let encoded = doc.encoded_for_disk();
             match write_file_atomic(&path, encoded.as_bytes()) {
                 Ok(()) => {
-                    let should_update_syntax = doc.syntax_id == "plain" && detected != "plain";
+                    let should_update_syntax = detected != "plain"
+                        && (doc.syntax_id == "plain" || update_syntax_from_path);
                     doc.set_file_path(path.clone(), should_update_syntax.then_some(detected));
                     doc.mark_saved();
-                    save_result = Ok((doc.id.clone(), doc.display_title()));
+                    save_result = Ok(Some((doc.id.clone(), doc.display_title())));
                 }
                 Err(err) => {
                     save_result = Err(err);
@@ -592,12 +766,13 @@ impl OxideWorkspace {
         });
 
         match save_result {
-            Ok((doc_id, name)) => {
+            Ok(Some((doc_id, name))) => {
                 record_recent_file(&mut self.recent_files, path);
                 let _ = self.session_store.remove_recovery_buffer(&doc_id);
                 self.status_notice = format!("Saved {}", name);
                 self.run_autosave_pass(true, cx);
             }
+            Ok(None) => {}
             Err(err) => {
                 self.status_notice = format!("Save failed: {}", err);
                 cx.notify();
@@ -661,6 +836,8 @@ impl OxideWorkspace {
         self.replace_input
             .update(cx, |i, cx| i.set_palette(palette, cx));
         self.goto_input
+            .update(cx, |i, cx| i.set_palette(palette, cx));
+        self.rename_input
             .update(cx, |i, cx| i.set_palette(palette, cx));
     }
 
@@ -752,6 +929,7 @@ impl OxideWorkspace {
             self.open_menu = None;
             self.open_submenu = None;
             self.context_menu_pos = None;
+            self.tab_context_menu = None;
         }
         cx.notify();
     }
@@ -917,6 +1095,10 @@ impl OxideWorkspace {
     }
 
     pub fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming_tab_index.is_some() {
+            self.cancel_rename_tab(window, cx);
+            return;
+        }
         if self.show_about {
             self.close_about(window, cx);
             return;
@@ -925,6 +1107,7 @@ impl OxideWorkspace {
             || self.open_submenu.is_some()
             || self.show_syntax_picker
             || self.context_menu_pos.is_some()
+            || self.tab_context_menu.is_some()
         {
             self.close_menus(cx);
             self.focus_editor(window, cx);
@@ -1119,6 +1302,7 @@ impl Render for OxideWorkspace {
             themes,
             resolved_theme_id,
             active_syntax_id,
+            active_tab_is_untitled,
             has_selection,
             has_multiple_lines,
         ) = {
@@ -1133,6 +1317,7 @@ impl Render for OxideWorkspace {
                     title: d.display_title(),
                     is_dirty: d.is_dirty(),
                     is_active: idx == ed.active_index,
+                    is_untitled: d.is_untitled(),
                 })
                 .collect();
 
@@ -1182,15 +1367,23 @@ impl Render for OxideWorkspace {
                 ed.theme_registry.available_themes(),
                 resolved_theme,
                 active.syntax_id.clone(),
+                active.is_untitled(),
                 active.has_selection(),
                 active.line_count() > 1,
             )
         };
 
         let tab_pos = settings.tab_position;
+        let renaming_tab = self
+            .renaming_tab_index
+            .map(|idx| (idx, &self.rename_input));
+        let tab_context_menu_info = self.tab_context_menu.and_then(|(idx, pos)| {
+            tabs.get(idx).map(|tab| (idx, tab.is_untitled, pos))
+        });
         let has_floating_popover = self.open_menu.is_some()
             || self.show_syntax_picker
-            || self.context_menu_pos.is_some();
+            || self.context_menu_pos.is_some()
+            || tab_context_menu_info.is_some();
 
         div()
             .key_context("OxideWorkspace")
@@ -1212,6 +1405,10 @@ impl Render for OxideWorkspace {
             }))
             .on_action(cx.listener(|ws, _: &SaveFileAs, window, cx| {
                 ws.save_active_tab(true, window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &RenameTab, window, cx| {
+                let idx = ws.editor.read(cx).active_index;
+                ws.begin_rename_tab(idx, window, cx);
             }))
             .on_action(cx.listener(|ws, _: &CloseActiveTab, window, cx| {
                 let idx = ws.editor.read(cx).active_index;
@@ -1294,7 +1491,7 @@ impl Render for OxideWorkspace {
             }))
             .child(render_menu_bar(self.open_menu, palette, cx))
             .when(tab_pos == TabPosition::Top, |root| {
-                root.child(render_horizontal_tabs(&tabs, palette, cx))
+                root.child(render_horizontal_tabs(&tabs, renaming_tab, palette, cx))
             })
             .child(
                 div()
@@ -1303,7 +1500,13 @@ impl Render for OxideWorkspace {
                     .flex_1()
                     .overflow_hidden()
                     .when(tab_pos == TabPosition::Left, |body| {
-                        body.child(render_vertical_tabs(&tabs, TabPosition::Left, palette, cx))
+                        body.child(render_vertical_tabs(
+                            &tabs,
+                            renaming_tab,
+                            TabPosition::Left,
+                            palette,
+                            cx,
+                        ))
                     })
                     .child(
                         div()
@@ -1329,7 +1532,13 @@ impl Render for OxideWorkspace {
                             .child(self.editor.clone()),
                     )
                     .when(tab_pos == TabPosition::Right, |body| {
-                        body.child(render_vertical_tabs(&tabs, TabPosition::Right, palette, cx))
+                        body.child(render_vertical_tabs(
+                            &tabs,
+                            renaming_tab,
+                            TabPosition::Right,
+                            palette,
+                            cx,
+                        ))
                     }),
             )
             .child(render_status_bar(&status_snap, palette, cx))
@@ -1359,6 +1568,7 @@ impl Render for OxideWorkspace {
                         menu,
                         settings: &settings,
                         open_submenu: self.open_submenu,
+                        active_tab_is_untitled,
                         palette,
                     },
                     cx,
@@ -1390,6 +1600,16 @@ impl Render for OxideWorkspace {
                     viewport_size,
                     has_selection,
                     has_multiple_lines,
+                    palette,
+                    cx,
+                ))
+            })
+            .when_some(tab_context_menu_info, |root, (tab_idx, is_untitled, pos)| {
+                root.child(render_tab_context_menu(
+                    tab_idx,
+                    is_untitled,
+                    pos,
+                    viewport_size,
                     palette,
                     cx,
                 ))
@@ -1488,3 +1708,109 @@ fn locate_bundled_plugin_subdir(sub: &str) -> PathBuf {
     }
     PathBuf::from("plugins").join(sub)
 }
+
+/// Pre-warms Windows' COM Common Item Dialog (`CLSID_FileSaveDialog`) on a background STA
+/// thread during startup so heavy shell DLLs (`comdlg32`, `ExplorerFrame`, `shell32`,
+/// `propsys`) are already loaded when the user first invokes Save / Save As.
+#[cfg(target_os = "windows")]
+fn prewarm_save_dialog() {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // CLSID_FileSaveDialog = {C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}
+    const CLSID_FILE_SAVE_DIALOG: Guid = Guid {
+        data1: 0xC0B4_E2F3,
+        data2: 0xBA21,
+        data3: 0x4773,
+        data4: [0x8D, 0xBA, 0x33, 0x5E, 0xC9, 0x46, 0xEB, 0x8B],
+    };
+
+    // IID_IFileSaveDialog = {84BCCD23-5FDE-4CDB-AEA4-AF64B83D78AB}
+    const IID_IFILE_SAVE_DIALOG: Guid = Guid {
+        data1: 0x84BC_CD23,
+        data2: 0x5FDE,
+        data3: 0x4CDB,
+        data4: [0xAE, 0xA4, 0xAF, 0x64, 0xB8, 0x3D, 0x78, 0xAB],
+    };
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            outer: *mut c_void,
+            clsctx: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(
+            lib_file_name: *const u16,
+            file: *mut c_void,
+            flags: u32,
+        ) -> *mut c_void;
+    }
+
+    #[repr(C)]
+    struct IUnknownVtbl {
+        _query_interface: *const c_void,
+        _add_ref: *const c_void,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("oxidepad-dialog-warmup".to_owned())
+        .spawn(|| unsafe {
+            // Pre-load ExplorerFrame.dll from System32 only (prevents DLL search-order hijacking)
+            // so the Windows Common Item Dialog UI dependencies are resident before first Save As.
+            let explorer_frame: Vec<u16> = "ExplorerFrame.dll\0".encode_utf16().collect();
+            let _ = LoadLibraryExW(
+                explorer_frame.as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+
+            let hr_init = CoInitializeEx(
+                ptr::null_mut(),
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            );
+            if hr_init < 0 {
+                return;
+            }
+
+            let mut dialog_ptr: *mut c_void = ptr::null_mut();
+            let hr_create = CoCreateInstance(
+                &CLSID_FILE_SAVE_DIALOG,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IFILE_SAVE_DIALOG,
+                &mut dialog_ptr,
+            );
+            if hr_create >= 0 && !dialog_ptr.is_null() {
+                let vtbl = *(dialog_ptr as *const *const IUnknownVtbl);
+                ((*vtbl).release)(dialog_ptr);
+            }
+
+            CoUninitialize();
+        });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn prewarm_save_dialog() {}

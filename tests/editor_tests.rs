@@ -1,6 +1,7 @@
 use std::fs;
+use std::path::PathBuf;
 
-use oxidepad::editor::{Document, LineEnding, split_line_for_wrap};
+use oxidepad::editor::{Document, LineEnding, is_default_untitled_title, split_line_for_wrap};
 
 #[test]
 fn editing_undo_redo_and_dirty_state_roundtrip() {
@@ -155,5 +156,27 @@ fn word_wrap_handles_spaces_at_wrap_boundary_unicode_and_readme() {
             }
         }
     }
+}
+
+#[test]
+fn rename_untitled_tab_validates_and_rejects_file_backed_docs() {
+    let mut doc = Document::new_untitled("tab-1", 1);
+    assert!(doc.is_untitled());
+    assert!(is_default_untitled_title(&doc.title));
+
+    // Rejects blank / control-only names without modifying the current title.
+    assert!(!doc.rename_untitled("   \t\n  "));
+    assert_eq!(doc.display_title(), "Untitled 1");
+
+    // Accepts trimmed custom names and replaces control chars.
+    assert!(doc.rename_untitled("  scratch\nnotes  "));
+    assert_eq!(doc.display_title(), "scratch notes");
+    assert!(!is_default_untitled_title(&doc.title));
+
+    // Refuses renaming once backed by a file on disk.
+    doc.set_file_path(PathBuf::from("saved.rs"), Some("rust".to_owned()));
+    assert!(!doc.is_untitled());
+    assert!(!doc.rename_untitled("different_name"));
+    assert_eq!(doc.display_title(), "saved.rs");
 }
 

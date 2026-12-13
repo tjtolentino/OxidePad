@@ -146,7 +146,19 @@ fn single_empty_untitled_tab_resets_count_to_one_on_startup() {
     assert_eq!(non_empty_docs[0].title, "Untitled 5");
     assert_eq!(next_idx_draft, 6);
 
-    // 3. Empty restored tab list resets counter back to 1.
+    // 3. Single empty untitled tab with a custom user name keeps its name across restarts.
+    let mut renamed = Document::new_untitled("tab-5", 5);
+    assert!(renamed.rename_untitled("meeting_notes"));
+    let mut renamed_docs = vec![renamed];
+    let mut next_idx_renamed = 6usize;
+    assert!(!normalize_startup_untitled(
+        &mut renamed_docs,
+        &mut next_idx_renamed
+    ));
+    assert_eq!(renamed_docs[0].title, "meeting_notes");
+    assert_eq!(next_idx_renamed, 6);
+
+    // 4. Empty restored tab list resets counter back to 1.
     let mut no_docs: Vec<Document> = Vec::new();
     let mut next_idx_none = 8usize;
     assert!(normalize_startup_untitled(&mut no_docs, &mut next_idx_none));
