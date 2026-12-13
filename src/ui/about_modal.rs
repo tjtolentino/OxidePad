@@ -10,8 +10,11 @@ const NOTEPAD_GLYPH_SVG: &[u8] = include_bytes!("../../assets/oxidepad_glyph.svg
 
 pub const APP_NAME: &str = "OxidePad";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const APP_CREDITS: &str = "Created by Ozom + AI";
+pub const APP_CREDITS: &str = "Copyright (c) 2026 TJ Tolentino (Ozom)";
+pub const APP_LICENSE: &str = "Licensed under the MIT License";
 pub const GITHUB_REPO_URL: &str = "https://github.com/tjtolentino/OxidePad";
+pub const BUY_ME_COFFEE_LABEL: &str = "Buy me Coffee";
+pub const BUY_ME_COFFEE_URL: &str = "https://ko-fi.com/sleepyozom";
 
 pub fn render_about_modal(
     palette: ThemePalette,
@@ -100,9 +103,22 @@ pub fn render_about_modal(
                 )
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .text_color(palette.text_primary)
-                        .child(APP_CREDITS),
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(palette.text_primary)
+                                .child(APP_CREDITS),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(palette.text_secondary)
+                                .child(APP_LICENSE),
+                        ),
                 )
                 .child(
                     div()
@@ -121,25 +137,61 @@ pub fn render_about_modal(
                 )
                 .child(
                     div()
-                        .id("about-close-button")
                         .mt(px(6.0))
-                        .px(px(22.0))
-                        .py(px(6.0))
-                        .rounded(px(5.0))
-                        .border_1()
-                        .border_color(palette.border)
-                        .bg(palette.tab_active_bg)
-                        .text_size(px(12.0))
-                        .text_color(palette.text_primary)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(palette.tab_hover_bg))
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|ws, _, window, cx| {
-                                ws.close_about(window, cx);
-                            }),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("about-coffee-button")
+                                .px(px(16.0))
+                                .py(px(6.0))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(palette.accent)
+                                .bg(palette.accent_soft)
+                                .text_size(px(12.0))
+                                .text_color(palette.accent)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(palette.selection_bg))
+                                .on_mouse_up(MouseButton::Left, |_, _window, cx| {
+                                    cx.open_url(BUY_ME_COFFEE_URL);
+                                })
+                                .child(BUY_ME_COFFEE_LABEL),
                         )
-                        .child("Close"),
+                        .child(
+                            div()
+                                .id("about-close-button")
+                                .px(px(22.0))
+                                .py(px(6.0))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.tab_active_bg)
+                                .text_size(px(12.0))
+                                .text_color(palette.text_primary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(palette.tab_hover_bg))
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(|ws, _, window, cx| {
+                                        ws.close_about(window, cx);
+                                    }),
+                                )
+                                .child("Close"),
+                        ),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{APP_LICENSE, BUY_ME_COFFEE_LABEL, BUY_ME_COFFEE_URL};
+
+    #[test]
+    fn about_modal_metadata_is_valid() {
+        assert_eq!(APP_LICENSE, "Licensed under the MIT License");
+        assert_eq!(BUY_ME_COFFEE_LABEL, "Buy me Coffee");
+        assert_eq!(BUY_ME_COFFEE_URL, "https://ko-fi.com/sleepyozom");
+    }
 }

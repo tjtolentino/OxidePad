@@ -1,9 +1,10 @@
 [package]
 name = "oxidepad"
-version = "26.12.12"
+version = "26.12.13"
 edition = "2024"
+authors = ["tjtolentino"]
 description = "Clean, GPU-accelerated tabbed notepad replacement built with Rust and GPUI"
-license = "Apache-2.0"
+license = "MIT"
 
 [dependencies]
 anyhow = "1.0"
