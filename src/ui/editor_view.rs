@@ -2,11 +2,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, div, fill, point, prelude::*, px, relative, size,
+    App, Bounds, ClipboardItem, Context, Corners, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
+    InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PaintQuad, Pixels, Point, ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, div, fill, point, prelude::*, px, relative, size,
 };
 
 use crate::actions::{
@@ -52,6 +52,160 @@ impl RenderedRowHitbox {
     }
 }
 
+const SCROLLBAR_TRACK_WIDTH: f32 = 14.0;
+const SCROLLBAR_TRACK_PADDING_Y: f32 = 4.0;
+const SCROLLBAR_MIN_THUMB_HEIGHT: f32 = 28.0;
+const SCROLLBAR_THUMB_WIDTH_IDLE: f32 = 6.0;
+const SCROLLBAR_THUMB_WIDTH_ACTIVE: f32 = 8.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScrollbarMetrics {
+    track_left: f32,
+    track_top: f32,
+    track_right: f32,
+    track_bottom: f32,
+    travel_top: f32,
+    travel_range: f32,
+    thumb_top: f32,
+    thumb_height: f32,
+    max_scroll: f32,
+}
+
+impl ScrollbarMetrics {
+    fn compute(
+        bounds: Bounds<Pixels>,
+        total_lines: usize,
+        visible_lines: usize,
+        scroll_offset_lines: f32,
+    ) -> Option<Self> {
+        Self::from_rect(
+            f32::from(bounds.left()),
+            f32::from(bounds.top()),
+            f32::from(bounds.right()),
+            f32::from(bounds.bottom()),
+            total_lines,
+            visible_lines,
+            scroll_offset_lines,
+        )
+    }
+
+    fn from_rect(
+        left: f32,
+        top: f32,
+        right: f32,
+        bottom: f32,
+        total_lines: usize,
+        visible_lines: usize,
+        scroll_offset_lines: f32,
+    ) -> Option<Self> {
+        if total_lines <= 1 {
+            return None;
+        }
+        if total_lines <= visible_lines && scroll_offset_lines <= 0.0 {
+            return None;
+        }
+        let width = right - left;
+        let height = bottom - top;
+        if width <= SCROLLBAR_TRACK_WIDTH || height <= 1.0 {
+            return None;
+        }
+
+        let max_scroll = (total_lines - 1) as f32;
+        let pad_y = SCROLLBAR_TRACK_PADDING_Y.min(height * 0.1);
+        let travel_top = top + pad_y;
+        let track_height = (height - 2.0 * pad_y).max(1.0);
+        // Cap thumb ratio below 1.0 so small overflows still have draggable travel room.
+        let ratio = (visible_lines.max(1) as f32 / total_lines as f32).clamp(0.05, 0.85);
+        let thumb_height = (track_height * ratio)
+            .max(SCROLLBAR_MIN_THUMB_HEIGHT)
+            .min(track_height);
+        let travel_range = (track_height - thumb_height).max(0.0);
+        let progress = (scroll_offset_lines / max_scroll).clamp(0.0, 1.0);
+        let thumb_top = travel_top + progress * travel_range;
+        let track_left = (right - SCROLLBAR_TRACK_WIDTH).max(left);
+
+        Some(Self {
+            track_left,
+            track_top: top,
+            track_right: right,
+            track_bottom: bottom,
+            travel_top,
+            travel_range,
+            thumb_top,
+            thumb_height,
+            max_scroll,
+        })
+    }
+
+    fn contains_track(&self, pos: Point<Pixels>) -> bool {
+        self.contains_track_xy(f32::from(pos.x), f32::from(pos.y))
+    }
+
+    fn contains_track_xy(&self, x: f32, y: f32) -> bool {
+        x >= self.track_left
+            && x <= self.track_right
+            && y >= self.track_top
+            && y <= self.track_bottom
+    }
+
+    fn contains_thumb(&self, pos: Point<Pixels>) -> bool {
+        self.contains_thumb_xy(f32::from(pos.x), f32::from(pos.y))
+    }
+
+    fn contains_thumb_xy(&self, x: f32, y: f32) -> bool {
+        self.contains_track_xy(x, y) && y >= self.thumb_top && y <= self.thumb_top + self.thumb_height
+    }
+
+    fn clamp_thumb_top(&self, desired_thumb_top: f32) -> f32 {
+        desired_thumb_top.clamp(self.travel_top, self.travel_top + self.travel_range)
+    }
+
+    fn scroll_offset_for_thumb_top(&self, desired_thumb_top: f32) -> f32 {
+        if self.travel_range <= f32::EPSILON {
+            return 0.0;
+        }
+        let clamped_top = self.clamp_thumb_top(desired_thumb_top);
+        let progress = (clamped_top - self.travel_top) / self.travel_range;
+        (progress * self.max_scroll).clamp(0.0, self.max_scroll)
+    }
+
+    /// Jumps the thumb to center on `click_y` and returns `(scroll_offset_lines, grab_offset_y)`
+    /// so continuing to hold and drag moves the thumb immediately without a dead zone.
+    fn click_on_track(&self, click_y: f32) -> (f32, f32) {
+        let new_thumb_top = self.clamp_thumb_top(click_y - self.thumb_height * 0.5);
+        let new_scroll = self.scroll_offset_for_thumb_top(new_thumb_top);
+        // Keep the exact pointer-to-thumb offset (even for clicks in the track's top/bottom
+        // padding outside the clamped thumb) so dragging back moves immediately with no dead zone.
+        let grab_offset_y = click_y - new_thumb_top;
+        (new_scroll, grab_offset_y)
+    }
+
+    fn track_bounds(&self) -> Bounds<Pixels> {
+        Bounds::from_corners(
+            point(px(self.track_left), px(self.track_top)),
+            point(px(self.track_right), px(self.track_bottom)),
+        )
+    }
+
+    fn thumb_bounds(&self, active: bool) -> Bounds<Pixels> {
+        let width = if active {
+            SCROLLBAR_THUMB_WIDTH_ACTIVE
+        } else {
+            SCROLLBAR_THUMB_WIDTH_IDLE
+        };
+        let right_margin = if active { 3.0 } else { 4.0 };
+        Bounds::new(
+            point(px(self.track_right - right_margin - width), px(self.thumb_top)),
+            size(px(width), px(self.thumb_height)),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScrollbarDrag {
+    grab_offset_y: f32,
+}
+
 pub struct EditorView {
     focus_handle: FocusHandle,
     pub documents: Vec<Document>,
@@ -67,6 +221,9 @@ pub struct EditorView {
     last_bounds: Option<Bounds<Pixels>>,
     last_rows: Vec<RenderedRowHitbox>,
     last_visible_lines: usize,
+    last_scrollbar: Option<ScrollbarMetrics>,
+    scrollbar_drag: Option<ScrollbarDrag>,
+    is_scrollbar_hovered: bool,
     is_mouse_selecting: bool,
 }
 
@@ -103,6 +260,9 @@ impl EditorView {
             last_bounds: None,
             last_rows: Vec::new(),
             last_visible_lines: 24,
+            last_scrollbar: None,
+            scrollbar_drag: None,
+            is_scrollbar_hovered: false,
             is_mouse_selecting: false,
         }
     }
@@ -175,6 +335,26 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(sb) = self.last_scrollbar
+            && sb.contains_track(event.position)
+        {
+            self.is_mouse_selecting = false;
+            let click_y = f32::from(event.position.y);
+            if sb.contains_thumb(event.position) {
+                self.scrollbar_drag = Some(ScrollbarDrag {
+                    grab_offset_y: (click_y - sb.thumb_top).clamp(0.0, sb.thumb_height),
+                });
+            } else {
+                let (new_scroll, grab_offset_y) = sb.click_on_track(click_y);
+                let max_scroll = (self.active_doc().line_count().saturating_sub(1)) as f32;
+                self.active_doc_mut().scroll_offset_lines = new_scroll.clamp(0.0, max_scroll);
+                self.scrollbar_drag = Some(ScrollbarDrag { grab_offset_y });
+            }
+            self.is_scrollbar_hovered = true;
+            cx.notify();
+            return;
+        }
+
         window.focus(&self.focus_handle, cx);
         self.is_mouse_selecting = true;
         let offset = self.doc_offset_for_mouse(event.position);
@@ -203,6 +383,11 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(sb) = self.last_scrollbar
+            && sb.contains_track(event.position)
+        {
+            return;
+        }
         window.focus(&self.focus_handle, cx);
         self.is_mouse_selecting = false;
         let offset = self.doc_offset_for_mouse(event.position);
@@ -215,8 +400,11 @@ impl EditorView {
         cx.notify();
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.is_mouse_selecting = false;
+        if self.scrollbar_drag.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn on_mouse_move(
@@ -225,10 +413,42 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.is_mouse_selecting = false;
+            if self.scrollbar_drag.take().is_some() {
+                cx.notify();
+            }
+        }
+
+        if let Some(drag) = self.scrollbar_drag {
+            if let Some(sb) = self.last_scrollbar {
+                let desired_thumb_top = f32::from(event.position.y) - drag.grab_offset_y;
+                let max_scroll = (self.active_doc().line_count().saturating_sub(1)) as f32;
+                let next_scroll = sb
+                    .scroll_offset_for_thumb_top(desired_thumb_top)
+                    .clamp(0.0, max_scroll);
+                let doc = self.active_doc_mut();
+                if (doc.scroll_offset_lines - next_scroll).abs() > f32::EPSILON {
+                    doc.scroll_offset_lines = next_scroll;
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
         if self.is_mouse_selecting {
             let offset = self.doc_offset_for_mouse(event.position);
             self.active_doc_mut().extend_selection_to(offset);
             window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
+            return;
+        }
+
+        let hovered = self
+            .last_scrollbar
+            .is_some_and(|sb| sb.contains_track(event.position));
+        if hovered != self.is_scrollbar_hovered {
+            self.is_scrollbar_hovered = hovered;
             cx.notify();
         }
     }
@@ -735,7 +955,9 @@ struct PaintedRow {
 struct CanvasPrepaint {
     gutter_bg: Option<PaintQuad>,
     gutter_border: Option<PaintQuad>,
+    scrollbar_track: Option<PaintQuad>,
     scrollbar_thumb: Option<PaintQuad>,
+    scrollbar_metrics: Option<ScrollbarMetrics>,
     rows: Vec<PaintedRow>,
     visible_line_capacity: usize,
 }
@@ -798,6 +1020,9 @@ impl Element for EditorCanvasElement {
             .max(80.0);
 
         let visible_capacity = ((f32::from(bounds.size.height) / f32::from(line_height)).ceil()
+            as usize)
+            .max(1);
+        let visible_full_lines = ((f32::from(bounds.size.height) / f32::from(line_height)).floor()
             as usize)
             .max(1);
         let start_line = (doc.scroll_offset_lines.floor() as usize)
@@ -1032,28 +1257,37 @@ impl Element for EditorCanvasElement {
             (None, None)
         };
 
-        let scrollbar_thumb = if total_lines > visible_capacity {
-            let track_h = f32::from(bounds.size.height).max(40.0);
-            let ratio = (visible_capacity as f32 / total_lines as f32).clamp(0.05, 1.0);
-            let thumb_h = (track_h * ratio).max(24.0);
-            let max_scroll = (total_lines.saturating_sub(1)) as f32;
-            let progress = (doc.scroll_offset_lines / max_scroll.max(1.0)).clamp(0.0, 1.0);
-            let thumb_y = f32::from(bounds.top()) + progress * (track_h - thumb_h);
-            Some(fill(
-                Bounds::new(
-                    point(bounds.right() - px(8.0), px(thumb_y)),
-                    size(px(5.0), px(thumb_h)),
-                ),
-                palette.border,
-            ))
+        let scrollbar_metrics = ScrollbarMetrics::compute(
+            bounds,
+            total_lines,
+            visible_full_lines,
+            doc.scroll_offset_lines,
+        );
+        let is_sb_dragging = view.scrollbar_drag.is_some();
+        let is_sb_active = is_sb_dragging || view.is_scrollbar_hovered;
+        let (scrollbar_track, scrollbar_thumb) = if let Some(sb) = scrollbar_metrics {
+            let track = is_sb_active.then(|| fill(sb.track_bounds(), palette.active_line_bg));
+            let thumb_color = if is_sb_dragging {
+                palette.text_secondary
+            } else if view.is_scrollbar_hovered {
+                palette.text_muted
+            } else {
+                palette.border
+            };
+            let mut thumb = fill(sb.thumb_bounds(is_sb_active), thumb_color);
+            let radius = if is_sb_active { px(4.0) } else { px(3.0) };
+            thumb.corner_radii = Corners::all(radius);
+            (track, Some(thumb))
         } else {
-            None
+            (None, None)
         };
 
         CanvasPrepaint {
             gutter_bg,
             gutter_border,
+            scrollbar_track,
             scrollbar_thumb,
+            scrollbar_metrics,
             rows: painted_rows,
             visible_line_capacity: visible_capacity,
         }
@@ -1113,15 +1347,24 @@ impl Element for EditorCanvasElement {
         if let Some(border) = prepaint.gutter_border.take() {
             window.paint_quad(border);
         }
+        if let Some(track) = prepaint.scrollbar_track.take() {
+            window.paint_quad(track);
+        }
         if let Some(thumb) = prepaint.scrollbar_thumb.take() {
             window.paint_quad(thumb);
         }
 
         let cap = prepaint.visible_line_capacity;
+        let sb_metrics = prepaint.scrollbar_metrics;
         self.editor.update(cx, |editor, _cx| {
             editor.last_bounds = Some(bounds);
             editor.last_rows = hitboxes;
             editor.last_visible_lines = cap;
+            editor.last_scrollbar = sb_metrics;
+            if sb_metrics.is_none() {
+                editor.is_scrollbar_hovered = false;
+                editor.scrollbar_drag = None;
+            }
         });
     }
 }
@@ -1131,12 +1374,17 @@ impl Render for EditorView {
         let palette = self.palette();
         let font_size = px(self.settings.clamped_font_size());
         let line_height = self.line_height_px();
+        let cursor_style = if self.is_scrollbar_hovered || self.scrollbar_drag.is_some() {
+            CursorStyle::Arrow
+        } else {
+            CursorStyle::IBeam
+        };
 
         div()
             .id("oxide-editor-surface")
             .key_context("EditorView")
             .track_focus(&self.focus_handle(cx))
-            .cursor(CursorStyle::IBeam)
+            .cursor(cursor_style)
             .flex_1()
             .size_full()
             .overflow_hidden()
@@ -1185,6 +1433,12 @@ impl Render for EditorView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_hover(cx.listener(|ed, hovered, _window, cx| {
+                if !hovered && ed.is_scrollbar_hovered {
+                    ed.is_scrollbar_hovered = false;
+                    cx.notify();
+                }
+            }))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(EditorCanvasElement {
                 editor: cx.entity(),
@@ -1352,5 +1606,88 @@ fn push_run_with_ime(
     }
 
     runs.push(make_run(disp_range.len(), false));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SCROLLBAR_MIN_THUMB_HEIGHT, SCROLLBAR_TRACK_WIDTH, ScrollbarMetrics};
+
+    #[test]
+    fn scrollbar_hidden_when_content_fits_and_at_top() {
+        assert!(ScrollbarMetrics::from_rect(0.0, 0.0, 800.0, 600.0, 1, 25, 0.0).is_none());
+        assert!(ScrollbarMetrics::from_rect(0.0, 0.0, 800.0, 600.0, 20, 25, 0.0).is_none());
+        assert!(ScrollbarMetrics::from_rect(0.0, 0.0, 800.0, 600.0, 25, 25, 0.0).is_none());
+        // Tiny/degenerate viewport hides the scrollbar safely.
+        assert!(ScrollbarMetrics::from_rect(0.0, 0.0, 10.0, 600.0, 200, 25, 0.0).is_none());
+    }
+
+    #[test]
+    fn scrollbar_visible_when_overflowing_or_scrolled() {
+        let sb = ScrollbarMetrics::from_rect(0.0, 40.0, 800.0, 640.0, 101, 25, 0.0)
+            .expect("scrollbar should appear when total_lines > visible_lines");
+        assert!((sb.track_left - (800.0 - SCROLLBAR_TRACK_WIDTH)).abs() < 1e-4);
+        assert!((sb.max_scroll - 100.0).abs() < 1e-4);
+        assert!(sb.thumb_height >= SCROLLBAR_MIN_THUMB_HEIGHT);
+        assert!(sb.travel_range > 0.0);
+
+        // Even if short document was wheel-scrolled past 0, scrollbar appears so user can drag back.
+        let scrolled_short = ScrollbarMetrics::from_rect(0.0, 0.0, 800.0, 600.0, 10, 25, 3.0)
+            .expect("scrollbar should appear when already scrolled");
+        assert!(scrolled_short.travel_range > 0.0);
+    }
+
+    #[test]
+    fn thumb_drag_maps_positions_and_clamps_cleanly() {
+        let sb = ScrollbarMetrics::from_rect(0.0, 100.0, 800.0, 600.0, 201, 25, 50.0).unwrap();
+
+        // Grabbing the thumb at an interior point and keeping pointer stationary yields no jump.
+        let grab_y = sb.thumb_top + sb.thumb_height * 0.35;
+        assert!(sb.contains_thumb_xy(795.0, grab_y));
+        assert!(!sb.contains_track_xy(700.0, grab_y));
+        let grab_offset = grab_y - sb.thumb_top;
+        let same_scroll = sb.scroll_offset_for_thumb_top(grab_y - grab_offset);
+        assert!((same_scroll - 50.0).abs() < 1e-3);
+
+        // Dragging past top clamps to 0.0, dragging past bottom clamps to max_scroll.
+        assert_eq!(sb.scroll_offset_for_thumb_top(-500.0), 0.0);
+        assert!((sb.scroll_offset_for_thumb_top(2000.0) - 200.0).abs() < 1e-4);
+
+        // Dragging to exact midpoint of travel reaches midpoint of document.
+        let mid_top = sb.travel_top + sb.travel_range * 0.5;
+        assert!((sb.scroll_offset_for_thumb_top(mid_top) - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn track_click_jumps_and_avoids_dead_zone_near_edges() {
+        let sb = ScrollbarMetrics::from_rect(0.0, 0.0, 800.0, 508.0, 101, 20, 0.0).unwrap();
+
+        // Click in the middle of the track jumps to ~50%.
+        let mid_y = sb.travel_top + (sb.travel_range + sb.thumb_height) * 0.5;
+        let (mid_scroll, mid_grab) = sb.click_on_track(mid_y);
+        assert!((mid_scroll - 50.0).abs() < 1e-2);
+        assert!((mid_grab - sb.thumb_height * 0.5).abs() < 1e-3);
+
+        // Click near the bottom jumps to max_scroll, and dragging 1px upward immediately decreases scroll.
+        let near_bottom_y = sb.track_bottom - 2.0;
+        let (bottom_scroll, bottom_grab) = sb.click_on_track(near_bottom_y);
+        assert!((bottom_scroll - 100.0).abs() < 1e-3);
+        let dragged_up = sb.scroll_offset_for_thumb_top((near_bottom_y - 1.0) - bottom_grab);
+        assert!(dragged_up < bottom_scroll);
+
+        // Click near the top jumps to 0.0, and dragging 1px downward immediately increases scroll.
+        let near_top_y = sb.track_top + 2.0;
+        let (top_scroll, top_grab) = sb.click_on_track(near_top_y);
+        assert_eq!(top_scroll, 0.0);
+        let dragged_down = sb.scroll_offset_for_thumb_top((near_top_y + 1.0) - top_grab);
+        assert!(dragged_down > top_scroll);
+    }
+
+    #[test]
+    fn very_short_viewport_never_produces_negative_travel() {
+        let sb = ScrollbarMetrics::from_rect(0.0, 0.0, 400.0, 16.0, 100, 1, 10.0).unwrap();
+        assert!(sb.travel_range >= 0.0);
+        assert!(sb.thumb_height <= 16.0);
+        assert_eq!(sb.scroll_offset_for_thumb_top(8.0), 0.0);
+    }
 }
 

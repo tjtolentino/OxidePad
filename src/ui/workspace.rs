@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use gpui::{
     App, AppContext, Context, Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    IntoElement, MouseButton, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px,
 };
 
 use crate::actions::{
@@ -33,7 +33,10 @@ use crate::ui::menu_bar::{
 };
 use crate::ui::mini_input::MiniTextInput;
 use crate::ui::status_bar::{StatusSnapshot, render_status_bar};
-use crate::ui::tab_bar::{TabSummary, render_horizontal_tabs, render_vertical_tabs};
+use crate::ui::tab_bar::{
+    TabScrollState, TabSummary, compute_horizontal_scroll_step, compute_vertical_scroll_step,
+    next_scroll_offset, render_horizontal_tabs, render_vertical_tabs,
+};
 
 pub struct OxideWorkspace {
     focus_handle: FocusHandle,
@@ -43,6 +46,10 @@ pub struct OxideWorkspace {
     goto_input: Entity<MiniTextInput>,
     rename_input: Entity<MiniTextInput>,
     renaming_tab_index: Option<usize>,
+    horizontal_tab_scroll: ScrollHandle,
+    vertical_tab_scroll: ScrollHandle,
+    horizontal_tab_scroll_state: TabScrollState,
+    vertical_tab_scroll_state: TabScrollState,
     overlay_mode: Option<OverlayMode>,
     open_menu: Option<ActiveMenu>,
     open_submenu: Option<ActiveSubmenu>,
@@ -230,6 +237,10 @@ impl OxideWorkspace {
             goto_input,
             rename_input,
             renaming_tab_index: None,
+            horizontal_tab_scroll: ScrollHandle::new(),
+            vertical_tab_scroll: ScrollHandle::new(),
+            horizontal_tab_scroll_state: TabScrollState::default(),
+            vertical_tab_scroll_state: TabScrollState::default(),
             overlay_mode: None,
             open_menu: None,
             open_submenu: None,
@@ -250,6 +261,7 @@ impl OxideWorkspace {
         if did_reset_untitled {
             workspace.run_autosave_pass(false, cx);
         }
+        workspace.scroll_active_tab_into_view(cx);
         prewarm_save_dialog();
         workspace.start_autosave_loop(cx);
         workspace
@@ -390,6 +402,7 @@ impl OxideWorkspace {
                 cx.notify();
             }
         });
+        self.scroll_active_tab_into_view(cx);
         self.close_menus(cx);
         self.renaming_tab_index = Some(index);
         self.rename_input
@@ -447,6 +460,7 @@ impl OxideWorkspace {
             ed.active_index = ed.documents.len() - 1;
             cx.notify();
         });
+        self.scroll_active_tab_into_view(cx);
         self.close_menus(cx);
         self.focus_editor(window, cx);
         self.run_autosave_pass(false, cx);
@@ -460,6 +474,7 @@ impl OxideWorkspace {
                 cx.notify();
             }
         });
+        self.scroll_active_tab_into_view(cx);
         self.close_menus(cx);
         self.focus_editor(window, cx);
     }
@@ -503,6 +518,7 @@ impl OxideWorkspace {
         if let Some(id) = removed_id {
             let _ = self.session_store.remove_recovery_buffer(&id);
         }
+        self.scroll_active_tab_into_view(cx);
         self.focus_editor(window, cx);
         self.run_autosave_pass(false, cx);
     }
@@ -519,6 +535,7 @@ impl OxideWorkspace {
         });
         if let Some(title) = reopened_title {
             self.status_notice = format!("Reopened {}", title);
+            self.scroll_active_tab_into_view(cx);
             self.focus_editor(window, cx);
             self.run_autosave_pass(false, cx);
         }
@@ -537,7 +554,83 @@ impl OxideWorkspace {
             };
             cx.notify();
         });
+        self.scroll_active_tab_into_view(cx);
         self.focus_editor(window, cx);
+    }
+
+    fn scroll_active_tab_into_view(&self, cx: &App) {
+        let ed = self.editor.read(cx);
+        let active_index = ed.active_index;
+        match ed.settings.tab_position {
+            TabPosition::Top => self.horizontal_tab_scroll.scroll_to_item(active_index),
+            TabPosition::Left | TabPosition::Right => {
+                self.vertical_tab_scroll.scroll_to_item(active_index);
+            }
+        }
+    }
+
+    pub fn scroll_horizontal_tabs(&mut self, direction: i8, cx: &mut Context<Self>) {
+        let current_x = f32::from(self.horizontal_tab_scroll.offset().x);
+        let max_x = f32::from(self.horizontal_tab_scroll.max_offset().x);
+        let viewport_w = f32::from(self.horizontal_tab_scroll.bounds().size.width);
+        let step = compute_horizontal_scroll_step(viewport_w);
+        let next_x = next_scroll_offset(current_x, max_x, direction, step);
+        self.horizontal_tab_scroll
+            .set_offset(point(px(next_x), px(0.0)));
+        self.horizontal_tab_scroll_state = self
+            .horizontal_tab_scroll_state
+            .with_live_edges(next_x, max_x);
+        cx.notify();
+    }
+
+    pub fn scroll_vertical_tabs(&mut self, direction: i8, cx: &mut Context<Self>) {
+        let current_y = f32::from(self.vertical_tab_scroll.offset().y);
+        let max_y = f32::from(self.vertical_tab_scroll.max_offset().y);
+        let viewport_h = f32::from(self.vertical_tab_scroll.bounds().size.height);
+        let step = compute_vertical_scroll_step(viewport_h);
+        let next_y = next_scroll_offset(current_y, max_y, direction, step);
+        self.vertical_tab_scroll
+            .set_offset(point(px(0.0), px(next_y)));
+        self.vertical_tab_scroll_state = self
+            .vertical_tab_scroll_state
+            .with_live_edges(next_y, max_y);
+        cx.notify();
+    }
+
+    pub fn sync_horizontal_tab_scroll_state(
+        &mut self,
+        next: TabScrollState,
+        cx: &mut Context<Self>,
+    ) {
+        if self.horizontal_tab_scroll_state == next {
+            return;
+        }
+        let controls_appeared =
+            !self.horizontal_tab_scroll_state.show_controls && next.show_controls;
+        self.horizontal_tab_scroll_state = next;
+        if controls_appeared {
+            let active_index = self.editor.read(cx).active_index;
+            self.horizontal_tab_scroll.scroll_to_item(active_index);
+        } else if !next.show_controls {
+            self.horizontal_tab_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+        }
+        cx.notify();
+    }
+
+    pub fn sync_vertical_tab_scroll_state(
+        &mut self,
+        next: TabScrollState,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vertical_tab_scroll_state == next {
+            return;
+        }
+        self.vertical_tab_scroll_state = next;
+        if !next.show_controls {
+            self.vertical_tab_scroll.set_offset(point(px(0.0), px(0.0)));
+        }
+        cx.notify();
     }
 
     pub fn open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -641,6 +734,7 @@ impl OxideWorkspace {
 
         record_recent_file(&mut self.recent_files, path);
         self.status_notice = format!("Opened {}", display_name);
+        self.scroll_active_tab_into_view(cx);
         self.focus_editor(window, cx);
         self.run_autosave_pass(false, cx);
     }
@@ -791,6 +885,7 @@ impl OxideWorkspace {
             cx.notify();
         });
         self.status_notice = format!("Tabs moved to {}", position.label());
+        self.scroll_active_tab_into_view(cx);
         self.focus_editor(window, cx);
         self.run_autosave_pass(true, cx);
     }
@@ -1374,6 +1469,14 @@ impl Render for OxideWorkspace {
         };
 
         let tab_pos = settings.tab_position;
+        let horizontal_scroll_state = self.horizontal_tab_scroll_state.with_live_edges(
+            f32::from(self.horizontal_tab_scroll.offset().x),
+            f32::from(self.horizontal_tab_scroll.max_offset().x),
+        );
+        let vertical_scroll_state = self.vertical_tab_scroll_state.with_live_edges(
+            f32::from(self.vertical_tab_scroll.offset().y),
+            f32::from(self.vertical_tab_scroll.max_offset().y),
+        );
         let renaming_tab = self
             .renaming_tab_index
             .map(|idx| (idx, &self.rename_input));
@@ -1491,7 +1594,14 @@ impl Render for OxideWorkspace {
             }))
             .child(render_menu_bar(self.open_menu, palette, cx))
             .when(tab_pos == TabPosition::Top, |root| {
-                root.child(render_horizontal_tabs(&tabs, renaming_tab, palette, cx))
+                root.child(render_horizontal_tabs(
+                    &tabs,
+                    renaming_tab,
+                    &self.horizontal_tab_scroll,
+                    horizontal_scroll_state,
+                    palette,
+                    cx,
+                ))
             })
             .child(
                 div()
@@ -1504,6 +1614,8 @@ impl Render for OxideWorkspace {
                             &tabs,
                             renaming_tab,
                             TabPosition::Left,
+                            &self.vertical_tab_scroll,
+                            vertical_scroll_state,
                             palette,
                             cx,
                         ))
@@ -1536,6 +1648,8 @@ impl Render for OxideWorkspace {
                             &tabs,
                             renaming_tab,
                             TabPosition::Right,
+                            &self.vertical_tab_scroll,
+                            vertical_scroll_state,
                             palette,
                             cx,
                         ))
