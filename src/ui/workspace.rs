@@ -23,6 +23,7 @@ use crate::storage::{
 use crate::syntax::{SyntaxInfo, SyntaxRegistry};
 use crate::theme::{ThemePalette, ThemeRegistry};
 use crate::ui::about_modal::render_about_modal;
+use crate::ui::close_confirm_modal::render_close_confirm_modal;
 use crate::ui::context_menu::{render_editor_context_menu, render_tab_context_menu};
 use crate::ui::editor_view::EditorView;
 use crate::ui::find_bar::{OverlayBarProps, OverlayMode, render_overlay_bar};
@@ -56,6 +57,7 @@ pub struct OxideWorkspace {
     tab_context_menu: Option<(usize, Point<Pixels>)>,
     show_syntax_picker: bool,
     show_about: bool,
+    pending_close_doc_id: Option<String>,
     save_dialog_open: bool,
     recent_files: Vec<PathBuf>,
     preferred_fonts: Vec<String>,
@@ -250,6 +252,7 @@ impl OxideWorkspace {
             tab_context_menu: None,
             show_syntax_picker: false,
             show_about: false,
+            pending_close_doc_id: None,
             save_dialog_open: false,
             recent_files,
             preferred_fonts,
@@ -509,11 +512,66 @@ impl OxideWorkspace {
         } else {
             self.commit_rename_tab(window, cx);
         }
+
+        let target = {
+            let ed = self.editor.read(cx);
+            ed.documents
+                .get(index)
+                .map(|doc| (doc.id.clone(), doc.needs_close_confirmation()))
+        };
+        let Some((doc_id, needs_confirm)) = target else {
+            return;
+        };
+
+        if needs_confirm {
+            self.editor.update(cx, |ed, cx| {
+                if index < ed.documents.len() {
+                    ed.active_index = index;
+                    cx.notify();
+                }
+            });
+            self.scroll_active_tab_into_view(cx);
+            self.close_menus(cx);
+            self.show_about = false;
+            self.pending_close_doc_id = Some(doc_id);
+            cx.notify();
+            return;
+        }
+
+        self.force_close_tab_by_id(&doc_id, window, cx);
+    }
+
+    pub fn cancel_close_confirmation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_close_doc_id.take().is_some() {
+            self.focus_editor(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_discard_pending_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(doc_id) = self.pending_close_doc_id.take() {
+            self.force_close_tab_by_id(&doc_id, window, cx);
+        }
+    }
+
+    pub fn confirm_save_and_close_pending_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc_id) = self.pending_close_doc_id.take() else {
+            return;
+        };
+        self.save_doc_by_id(&doc_id, false, true, window, cx);
+        cx.notify();
+    }
+
+    fn force_close_tab_by_id(&mut self, doc_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mut removed_id: Option<String> = None;
         self.editor.update(cx, |ed, cx| {
-            if index >= ed.documents.len() {
+            let Some(index) = ed.documents.iter().position(|d| d.id == doc_id) else {
                 return;
-            }
+            };
             let mut removed = ed.documents.remove(index);
             removed_id = Some(removed.id.clone());
             if !removed.is_empty()
@@ -542,6 +600,9 @@ impl OxideWorkspace {
         });
 
         if let Some(id) = removed_id {
+            if self.pending_close_doc_id.as_deref() == Some(id.as_str()) {
+                self.pending_close_doc_id = None;
+            }
             let _ = self.session_store.remove_recovery_buffer(&id);
         }
         self.scroll_active_tab_into_view(cx);
@@ -794,28 +855,47 @@ impl OxideWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.commit_rename_tab(window, cx);
+        let target_doc_id = self.editor.read(cx).active_doc().id.clone();
+        self.save_doc_by_id(&target_doc_id, force_save_as, false, window, cx);
+    }
 
-        let (target_doc_id, existing_path, suggested_name, filters) = {
+    fn save_doc_by_id(
+        &mut self,
+        target_doc_id: &str,
+        force_save_as: bool,
+        close_after_save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let doc_meta = {
             let ed = self.editor.read(cx);
-            let doc = ed.active_doc();
-            let suggested_name = if doc.is_untitled() {
-                ed.syntax_registry
-                    .suggested_save_filename(&doc.title, &doc.syntax_id)
-            } else {
-                doc.display_title()
-            };
-            let filters = ed.syntax_registry.save_dialog_filters(&doc.syntax_id);
-            (
-                doc.id.clone(),
-                doc.file_path.clone(),
-                suggested_name,
-                filters,
-            )
+            ed.documents.iter().find(|d| d.id == target_doc_id).map(|doc| {
+                let suggested_name = if doc.is_untitled() {
+                    ed.syntax_registry
+                        .suggested_save_filename(&doc.title, &doc.syntax_id)
+                } else {
+                    doc.display_title()
+                };
+                let filters = ed.syntax_registry.save_dialog_filters(&doc.syntax_id);
+                (
+                    doc.id.clone(),
+                    doc.file_path.clone(),
+                    suggested_name,
+                    filters,
+                )
+            })
+        };
+        let Some((target_doc_id, existing_path, suggested_name, filters)) = doc_meta else {
+            return;
         };
 
         if !force_save_as && let Some(target_path) = existing_path {
-            self.write_doc_by_id_to_path(&target_doc_id, target_path, false, cx);
-            self.focus_editor(window, cx);
+            let saved = self.write_doc_by_id_to_path(&target_doc_id, target_path, false, cx);
+            if saved && close_after_save {
+                self.force_close_tab_by_id(&target_doc_id, window, cx);
+            } else {
+                self.focus_editor(window, cx);
+            }
             return;
         }
 
@@ -845,12 +925,16 @@ impl OxideWorkspace {
             let _ = weak_ws.update_in(cx, |ws, window, cx| {
                 ws.save_dialog_open = false;
                 if let Some(handle) = chosen {
-                    ws.write_doc_by_id_to_path(
+                    let saved = ws.write_doc_by_id_to_path(
                         &target_doc_id,
                         handle.path().to_path_buf(),
                         true,
                         cx,
                     );
+                    if saved && close_after_save {
+                        ws.force_close_tab_by_id(&target_doc_id, window, cx);
+                        return;
+                    }
                 }
                 ws.focus_editor(window, cx);
             });
@@ -864,7 +948,7 @@ impl OxideWorkspace {
         path: PathBuf,
         update_syntax_from_path: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let mut save_result: anyhow::Result<Option<(String, String)>> = Ok(None);
         self.editor.update(cx, |ed, cx| {
             let detected = ed.syntax_registry.detect_syntax_id(Some(&path));
@@ -894,11 +978,13 @@ impl OxideWorkspace {
                 let _ = self.session_store.remove_recovery_buffer(&doc_id);
                 self.status_notice = format!("Saved {}", name);
                 self.run_autosave_pass(true, cx);
+                true
             }
-            Ok(None) => {}
+            Ok(None) => false,
             Err(err) => {
                 self.status_notice = format!("Save failed: {}", err);
                 cx.notify();
+                false
             }
         }
     }
@@ -1220,6 +1306,10 @@ impl OxideWorkspace {
     }
 
     pub fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_close_doc_id.is_some() {
+            self.cancel_close_confirmation(window, cx);
+            return;
+        }
         if self.renaming_tab_index.is_some() {
             self.cancel_rename_tab(window, cx);
             return;
@@ -1501,6 +1591,15 @@ impl Render for OxideWorkspace {
             )
         };
 
+        let pending_close_title = self.pending_close_doc_id.as_deref().and_then(|target_id| {
+            self.editor
+                .read(cx)
+                .documents
+                .iter()
+                .find(|d| d.id == target_id)
+                .map(Document::display_title)
+        });
+
         let tab_pos = settings.tab_position;
         let horizontal_scroll_state = self.horizontal_tab_scroll_state.with_live_edges(
             f32::from(self.horizontal_tab_scroll.offset().x),
@@ -1775,6 +1874,9 @@ impl Render for OxideWorkspace {
             })
             .when(self.show_about, |root| {
                 root.child(render_about_modal(palette, cx))
+            })
+            .when_some(pending_close_title, |root, title| {
+                root.child(render_close_confirm_modal(&title, palette, cx))
             })
     }
 }

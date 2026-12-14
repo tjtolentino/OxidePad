@@ -208,3 +208,41 @@ fn cached_word_count_selected_char_count_and_marked_range_clearing() {
     assert_eq!(doc.word_count(), 4);
 }
 
+#[test]
+fn close_confirmation_triggers_only_for_unsaved_content() {
+    // 1. Fresh empty untitled tab does not prompt.
+    let mut untitled = Document::new_untitled("tab-1", 1);
+    assert!(!untitled.needs_close_confirmation());
+
+    // 2. Untitled tab with content prompts before closing.
+    untitled.insert_text("draft note");
+    assert!(untitled.needs_close_confirmation());
+
+    // 3. Emptying an untitled tab clears the close warning.
+    untitled.select_all();
+    assert!(untitled.backspace());
+    assert!(untitled.is_empty());
+    assert!(!untitled.needs_close_confirmation());
+
+    // 4. Clean file-backed tab does not prompt; editing it triggers prompt; saving clears it.
+    let mut backed = Document::from_raw_text(
+        "tab-2",
+        "notes.txt",
+        Some(PathBuf::from("notes.txt")),
+        "saved text",
+        "plain",
+    );
+    backed.mark_saved();
+    assert!(!backed.needs_close_confirmation());
+
+    backed.insert_text(" + edit");
+    assert!(backed.needs_close_confirmation());
+
+    backed.mark_saved();
+    assert!(!backed.needs_close_confirmation());
+
+    // 5. Recovered dirty tab also prompts.
+    backed.mark_dirty_recovered();
+    assert!(backed.needs_close_confirmation());
+}
+

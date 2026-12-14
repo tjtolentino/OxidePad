@@ -1,4 +1,5 @@
 pub mod about_modal;
+pub mod close_confirm_modal;
 pub mod context_menu;
 pub mod editor_view;
 pub mod find_bar;

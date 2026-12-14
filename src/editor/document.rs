@@ -268,6 +268,17 @@ impl Document {
         self.revision != self.saved_revision
     }
 
+    /// Returns `true` when closing this tab could lose unsaved work:
+    /// - untitled tabs that contain text, or
+    /// - file-backed tabs with unsaved modifications.
+    pub fn needs_close_confirmation(&self) -> bool {
+        if self.is_untitled() {
+            !self.is_empty()
+        } else {
+            self.is_dirty()
+        }
+    }
+
     pub fn needs_autosave(&self) -> bool {
         self.revision != self.autosaved_revision
     }
