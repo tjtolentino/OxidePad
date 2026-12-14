@@ -164,3 +164,103 @@ fn single_empty_untitled_tab_resets_count_to_one_on_startup() {
     assert!(normalize_startup_untitled(&mut no_docs, &mut next_idx_none));
     assert_eq!(next_idx_none, 1);
 }
+
+#[test]
+fn session_load_sanitizes_settings_deduplicates_tab_ids_and_enforces_size_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+    store.ensure_dirs().unwrap();
+
+    // Write a session manifest with extreme settings, duplicate tab IDs, and control chars.
+    let crafted_manifest = r#"{
+        "settings": {
+            "theme_id": "oxide-dark",
+            "tab_position": "top",
+            "font_family": "Consolas",
+            "word_wrap": false,
+            "show_line_numbers": true,
+            "font_size": 9999.0,
+            "tab_spaces": 99999999,
+            "autosave_enabled": true,
+            "autosave_interval_secs": 0
+        },
+        "active_tab_index": 0,
+        "next_untitled_index": 0,
+        "tabs": [
+            {
+                "id": "tab-1",
+                "title": "hello\nworld",
+                "file_path": null,
+                "syntax_id": "plain",
+                "line_ending": "lf",
+                "cursor_offset": 0,
+                "has_unsaved_buffer": false
+            },
+            {
+                "id": "tab-1",
+                "title": "duplicate",
+                "file_path": null,
+                "syntax_id": "plain",
+                "line_ending": "lf",
+                "cursor_offset": 0,
+                "has_unsaved_buffer": false
+            }
+        ],
+        "recent_files": []
+    }"#;
+    fs::write(store.manifest_path(), crafted_manifest).unwrap();
+
+    let reg = SyntaxRegistry::new_plain_only();
+    let (manifest, restored) = store.load_session(&reg).expect("sanitized session loads");
+    assert_eq!(manifest.settings.font_size, 32.0);
+    assert_eq!(manifest.settings.tab_spaces, 16);
+    assert_eq!(manifest.settings.autosave_interval_secs, 1);
+    assert_eq!(manifest.next_untitled_index, 1);
+    assert_eq!(restored.len(), 1, "duplicate tab IDs must be dropped");
+    assert_eq!(restored[0].document.title, "hello world");
+
+    // Verify bounded file reader rejects files above the limit and non-regular paths.
+    let big_file = dir.path().join("too_big.txt");
+    fs::write(&big_file, "0123456789abcdef").unwrap();
+    assert!(oxidepad::storage::read_file_to_string_limited(&big_file, 8).is_err());
+    assert_eq!(
+        oxidepad::storage::read_file_to_string_limited(&big_file, 16).unwrap(),
+        "0123456789abcdef"
+    );
+    assert!(oxidepad::storage::read_file_to_string_limited(dir.path(), 1024).is_err());
+}
+
+#[test]
+fn autosave_skips_direct_overwrite_when_file_changed_externally() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+    let target = dir.path().join("shared.txt");
+    fs::write(&target, "original disk content").unwrap();
+
+    let mut doc = Document::from_raw_text(
+        "tab-1",
+        "shared.txt",
+        Some(target.clone()),
+        "original disk content",
+        "plain",
+    );
+    doc.disk_fingerprint = oxidepad::storage::file_fingerprint(&target);
+    doc.mark_saved();
+    doc.insert_text("local edit ");
+
+    // Simulate another process changing the file on disk (different length).
+    fs::write(&target, "externally updated content from another tool").unwrap();
+
+    let mut docs = vec![doc];
+    store
+        .perform_autosave(&AppSettings::default(), &mut docs, 0, 2, &[])
+        .unwrap();
+
+    // External disk file must NOT be clobbered; local edit stays dirty & saved in recovery buffer.
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "externally updated content from another tool"
+    );
+    assert!(docs[0].is_dirty());
+    assert!(store.autosave_dir().join("tab-1.buffer").exists());
+}

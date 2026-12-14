@@ -1,10 +1,15 @@
+use std::cell::Cell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
 
 use crate::editor::history::{EditHistory, HistoryEntry};
+
+/// Safety cap on total byte output of a single `replace_all` operation (128 MiB).
+const MAX_REPLACE_ALL_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -73,6 +78,7 @@ pub struct Document {
     pub file_path: Option<PathBuf>,
     pub syntax_id: String,
     pub line_ending: LineEnding,
+    pub disk_fingerprint: Option<(u64, Option<SystemTime>)>,
     rope: Rope,
     anchor: usize,
     head: usize,
@@ -82,6 +88,7 @@ pub struct Document {
     revision: u64,
     saved_revision: u64,
     autosaved_revision: u64,
+    cached_word_count: Cell<Option<(u64, usize)>>,
     history: EditHistory,
 }
 
@@ -93,6 +100,7 @@ impl Document {
             file_path: None,
             syntax_id: "plain".to_owned(),
             line_ending: LineEnding::default(),
+            disk_fingerprint: None,
             rope: Rope::new(),
             anchor: 0,
             head: 0,
@@ -102,6 +110,7 @@ impl Document {
             revision: 0,
             saved_revision: 0,
             autosaved_revision: 0,
+            cached_word_count: Cell::new(Some((0, 0))),
             history: EditHistory::default(),
         }
     }
@@ -121,6 +130,7 @@ impl Document {
             file_path,
             syntax_id: syntax_id.into(),
             line_ending,
+            disk_fingerprint: None,
             rope: Rope::from_str(&normalized),
             anchor: 0,
             head: 0,
@@ -130,6 +140,7 @@ impl Document {
             revision: 0,
             saved_revision: 0,
             autosaved_revision: 0,
+            cached_word_count: Cell::new(None),
             history: EditHistory::default(),
         }
     }
@@ -179,10 +190,23 @@ impl Document {
     }
 
     pub fn encoded_for_disk(&self) -> String {
-        let content = self.rope.to_string();
         match self.line_ending {
-            LineEnding::Lf => content,
-            LineEnding::CrLf => content.replace('\n', "\r\n"),
+            LineEnding::Lf => self.rope.to_string(),
+            LineEnding::CrLf => {
+                let mut out = String::with_capacity(
+                    self.rope.len_bytes().saturating_add(self.rope.len_lines()),
+                );
+                for chunk in self.rope.chunks() {
+                    let mut rest = chunk;
+                    while let Some(nl_idx) = rest.find('\n') {
+                        out.push_str(&rest[..nl_idx]);
+                        out.push_str("\r\n");
+                        rest = &rest[nl_idx + 1..];
+                    }
+                    out.push_str(rest);
+                }
+                out
+            }
         }
     }
 
@@ -199,6 +223,11 @@ impl Document {
     }
 
     pub fn word_count(&self) -> usize {
+        if let Some((rev, count)) = self.cached_word_count.get()
+            && rev == self.revision
+        {
+            return count;
+        }
         let mut count = 0usize;
         let mut in_word = false;
         for ch in self.rope.chars() {
@@ -209,7 +238,22 @@ impl Document {
                 count += 1;
             }
         }
+        self.cached_word_count.set(Some((self.revision, count)));
         count
+    }
+
+    pub fn selected_char_count(&self) -> usize {
+        if !self.has_selection() {
+            return 0;
+        }
+        let sel = self.selected_range();
+        let start_char = self.rope.byte_to_char(sel.start);
+        let end_char = self.rope.byte_to_char(sel.end);
+        end_char.saturating_sub(start_char)
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -329,15 +373,17 @@ impl Document {
     }
 
     pub fn clamp_to_char_boundary(&self, byte_offset: usize) -> usize {
-        let mut pos = byte_offset.min(self.rope.len_bytes());
-        while pos > 0 {
-            let char_idx = self.rope.byte_to_char(pos);
-            if self.rope.char_to_byte(char_idx) == pos {
-                break;
-            }
-            pos -= 1;
+        let total = self.rope.len_bytes();
+        let pos = byte_offset.min(total);
+        if pos == 0 || pos == total {
+            return pos;
         }
-        pos
+        let (chunk, chunk_start, _, _) = self.rope.chunk_at_byte(pos);
+        let mut local = pos - chunk_start;
+        while local > 0 && !chunk.is_char_boundary(local) {
+            local -= 1;
+        }
+        chunk_start + local
     }
 
     pub fn utf8_to_utf16_offset(&self, byte_offset: usize) -> usize {
@@ -492,7 +538,7 @@ impl Document {
     }
 
     pub fn indent_selection(&mut self, tab_spaces: usize) {
-        let indent_unit = " ".repeat(tab_spaces.max(1));
+        let indent_unit = " ".repeat(tab_spaces.clamp(1, 16));
         let sel = self.selected_range();
         if sel.is_empty() {
             self.replace_byte_range(sel, &indent_unit);
@@ -521,11 +567,13 @@ impl Document {
 
         self.anchor = sel.start + added_before_start;
         self.head = sel.end + total_added;
+        self.marked_range = None;
+        self.preferred_column = None;
         self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn unindent_selection(&mut self, tab_spaces: usize) {
-        let step = tab_spaces.max(1);
+        let step = tab_spaces.clamp(1, 16);
         let sel = self.selected_range();
         let (start_line, _) = self.byte_to_line_col(sel.start);
         let (mut end_line, end_col) = self.byte_to_line_col(sel.end);
@@ -577,6 +625,8 @@ impl Document {
 
         self.anchor = new_start.min(self.len_bytes());
         self.head = new_end.min(self.len_bytes()).max(self.anchor);
+        self.marked_range = None;
+        self.preferred_column = None;
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -687,14 +737,14 @@ impl Document {
             return false;
         }
 
-        let mut lines: Vec<String> = (start_line..=end_line)
-            .map(|idx| self.line_text(idx))
+        let mut keyed: Vec<(String, String)> = (start_line..=end_line)
+            .map(|idx| {
+                let line = self.line_text(idx);
+                (line.to_lowercase(), line)
+            })
             .collect();
-        lines.sort_by(|a, b| {
-            a.to_lowercase()
-                .cmp(&b.to_lowercase())
-                .then_with(|| a.cmp(b))
-        });
+        keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let lines: Vec<String> = keyed.into_iter().map(|(_, line)| line).collect();
 
         let replace_start = self.line_byte_range(start_line).start;
         let replace_end = self.line_byte_range(end_line).end;
@@ -967,7 +1017,16 @@ impl Document {
         let count = matches.len();
         let source = self.text();
         let normalized_replacement = normalize_line_endings(replacement);
-        let mut rebuilt = String::with_capacity(source.len());
+        let matched_bytes: usize = matches.iter().map(|m| m.end - m.start).sum();
+        let estimated_len = source
+            .len()
+            .saturating_sub(matched_bytes)
+            .saturating_add(count.saturating_mul(normalized_replacement.len()));
+        if estimated_len > MAX_REPLACE_ALL_OUTPUT_BYTES {
+            return 0;
+        }
+
+        let mut rebuilt = String::with_capacity(estimated_len);
         let mut last_end = 0usize;
 
         for m in &matches {
@@ -981,6 +1040,7 @@ impl Document {
         self.rope = Rope::from_str(&rebuilt);
         let clamped_cursor = self.head.min(self.len_bytes());
         self.set_cursor(clamped_cursor);
+        self.marked_range = None;
         self.revision = self.revision.wrapping_add(1);
         count
     }
@@ -1015,6 +1075,17 @@ fn find_matches_in_str(haystack: &str, needle: &str, case_sensitive: bool) -> Ve
     if case_sensitive {
         return haystack
             .match_indices(needle)
+            .map(|(idx, s)| idx..(idx + s.len()))
+            .collect();
+    }
+
+    // Fast path for ASCII text: ASCII case folding preserves 1:1 byte offsets,
+    // avoiding the 8x `lower_to_orig` offset table allocation.
+    if haystack.is_ascii() && needle.is_ascii() {
+        let lowered_haystack = haystack.to_ascii_lowercase();
+        let lowered_needle = needle.to_ascii_lowercase();
+        return lowered_haystack
+            .match_indices(&lowered_needle)
             .map(|(idx, s)| idx..(idx + s.len()))
             .collect();
     }

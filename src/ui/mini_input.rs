@@ -18,6 +18,22 @@ use crate::theme::ThemePalette;
 type ChangeCallback = Arc<dyn Fn(&str, &mut Window, &mut App) + Send + Sync>;
 type SubmitCallback = Arc<dyn Fn(&str, &mut Window, &mut App) + Send + Sync>;
 
+/// Cap single-line overlay inputs (Find / Replace / Go to Line / Rename Tab) to 4 KiB
+/// so accidental multi-megabyte pastes cannot stall layout or search.
+const MAX_MINI_INPUT_BYTES: usize = 4096;
+
+fn sanitize_mini_text(raw: &str, max_bytes: usize) -> String {
+    let cleaned = raw.replace(['\r', '\n'], " ");
+    if cleaned.len() <= max_bytes {
+        return cleaned;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    cleaned[..end].to_owned()
+}
+
 pub struct MiniTextInput {
     focus_handle: FocusHandle,
     content: String,
@@ -98,7 +114,7 @@ impl MiniTextInput {
     }
 
     pub fn set_text(&mut self, text: impl Into<String>, window: &Window, cx: &mut Context<Self>) {
-        self.content = text.into().replace(['\r', '\n'], " ");
+        self.content = sanitize_mini_text(&text.into(), MAX_MINI_INPUT_BYTES);
         let end = self.content.len();
         self.selected_range = 0..end;
         self.selection_reversed = false;
@@ -215,7 +231,9 @@ impl MiniTextInput {
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        let a = self.offset_from_utf16(range_utf16.start);
+        let b = self.offset_from_utf16(range_utf16.end);
+        a.min(b)..a.max(b)
     }
 
     fn left(&mut self, _: &MiniLeft, window: &mut Window, cx: &mut Context<Self>) {
@@ -298,7 +316,7 @@ impl MiniTextInput {
 
     fn paste(&mut self, _: &MiniPaste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let clean = text.replace(['\r', '\n'], " ");
+            let clean = sanitize_mini_text(&text, MAX_MINI_INPUT_BYTES);
             self.replace_text_in_range(None, &clean, window, cx);
         }
     }
@@ -418,7 +436,12 @@ impl EntityInputHandler for MiniTextInput {
             .map(|r| self.range_from_utf16(r))
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
-        let clean = new_text.replace(['\r', '\n'], " ");
+        let kept_bytes = self
+            .content
+            .len()
+            .saturating_sub(range.end.saturating_sub(range.start));
+        let budget = MAX_MINI_INPUT_BYTES.saturating_sub(kept_bytes);
+        let clean = sanitize_mini_text(new_text, budget);
         self.content.replace_range(range.clone(), &clean);
         let new_pos = range.start + clean.len();
         self.selected_range = new_pos..new_pos;
@@ -442,7 +465,12 @@ impl EntityInputHandler for MiniTextInput {
             .map(|r| self.range_from_utf16(r))
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
-        let clean = new_text.replace(['\r', '\n'], " ");
+        let kept_bytes = self
+            .content
+            .len()
+            .saturating_sub(range.end.saturating_sub(range.start));
+        let budget = MAX_MINI_INPUT_BYTES.saturating_sub(kept_bytes);
+        let clean = sanitize_mini_text(new_text, budget);
         self.content.replace_range(range.clone(), &clean);
         if !clean.is_empty() {
             self.marked_range = Some(range.start..(range.start + clean.len()));
@@ -454,8 +482,8 @@ impl EntityInputHandler for MiniTextInput {
         self.selected_range = new_selected_range_utf16
             .map(|sel| {
                 self.range_from_utf16(
-                    &(start_utf16 + sel.start.min(inserted_utf16)
-                        ..start_utf16 + sel.end.min(inserted_utf16)),
+                    &(start_utf16.saturating_add(sel.start.min(inserted_utf16))
+                        ..start_utf16.saturating_add(sel.end.min(inserted_utf16))),
                 )
             })
             .unwrap_or_else(|| (range.start + clean.len())..(range.start + clean.len()));

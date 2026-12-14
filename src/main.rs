@@ -167,6 +167,7 @@ fn main() {
     let cli_files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
     application().run(move |cx: &mut App| {
+        // Fallback when no workspace window handles QuitApp (OxideWorkspace flushes autosave first).
         cx.on_action(|_: &QuitApp, cx| cx.quit());
         register_keybindings(cx);
         register_system_menus(cx);

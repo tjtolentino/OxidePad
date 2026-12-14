@@ -10,6 +10,8 @@ use crate::syntax::TokenKind;
 
 /// Maximum theme manifest file size (128 KiB) to guard against malformed files.
 const MAX_THEME_FILE_BYTES: u64 = 128 * 1024;
+/// Maximum number of theme plugins loaded from a single directory.
+const MAX_THEMES_PER_DIR: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -268,19 +270,7 @@ pub fn parse_hex_color(raw: &str) -> anyhow::Result<Rgba> {
 }
 
 pub fn load_theme_file(path: &Path) -> anyhow::Result<(ThemeInfo, ThemePalette)> {
-    let meta = fs::metadata(path)
-        .with_context(|| format!("cannot stat theme plugin '{}'", path.display()))?;
-    if !meta.is_file() {
-        bail!("theme plugin '{}' is not a regular file", path.display());
-    }
-    if meta.len() > MAX_THEME_FILE_BYTES {
-        bail!(
-            "theme plugin '{}' exceeds {} byte limit",
-            path.display(),
-            MAX_THEME_FILE_BYTES
-        );
-    }
-    let raw = fs::read_to_string(path)
+    let raw = crate::storage::read_file_to_string_limited(path, MAX_THEME_FILE_BYTES)
         .with_context(|| format!("failed reading theme plugin '{}'", path.display()))?;
     let manifest: ThemePluginManifest = toml::from_str(&raw)
         .with_context(|| format!("invalid TOML in theme plugin '{}'", path.display()))?;
@@ -324,7 +314,7 @@ impl ThemeRegistry {
         paths.sort();
 
         let mut count = 0usize;
-        for path in paths {
+        for path in paths.into_iter().take(MAX_THEMES_PER_DIR) {
             match load_theme_file(&path) {
                 Ok((info, palette)) => {
                     self.register(info, palette);

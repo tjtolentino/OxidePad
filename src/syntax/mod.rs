@@ -11,6 +11,8 @@ pub use registry::{FileTypeFilter, SyntaxInfo, SyntaxRegistry};
 
 /// Compiled regex DFA size cap (2 MiB) to keep untrusted user syntax plugins bounded.
 const MAX_COMPILED_REGEX_BYTES: usize = 2 * 1024 * 1024;
+/// Lines longer than 8 KiB skip per-token regex scanning to prevent quadratic UI stalls.
+const MAX_HIGHLIGHT_LINE_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +47,15 @@ pub trait SyntaxModule: Send + Sync {
 
     /// Highlights a single LF-normalized line and returns `(spans, next_in_block_comment)`.
     fn highlight_line(&self, line: &str, in_block_comment: bool) -> (Vec<HighlightSpan>, bool);
+
+    fn has_block_comment(&self) -> bool {
+        true
+    }
+
+    /// Advances multiline block-comment state without allocating token spans when possible.
+    fn advance_block_comment_state(&self, line: &str, in_block_comment: bool) -> bool {
+        self.highlight_line(line, in_block_comment).1
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -116,9 +127,49 @@ impl SyntaxModule for RegexSyntaxModule {
         self.external_plugin
     }
 
+    fn has_block_comment(&self) -> bool {
+        self.block_comment.is_some()
+    }
+
+    fn advance_block_comment_state(&self, line: &str, in_block_comment: bool) -> bool {
+        let Some((ref start_delim, ref end_delim)) = self.block_comment else {
+            return false;
+        };
+        if start_delim.is_empty() || end_delim.is_empty() {
+            return false;
+        }
+        // Fast path: if the relevant delimiter does not appear on this line, state cannot change.
+        if in_block_comment {
+            if !line.contains(end_delim.as_str()) {
+                return true;
+            }
+        } else if !line.contains(start_delim.as_str()) {
+            return false;
+        }
+        self.highlight_line(line, in_block_comment).1
+    }
+
     fn highlight_line(&self, line: &str, mut in_block_comment: bool) -> (Vec<HighlightSpan>, bool) {
         if line.is_empty() {
             return (Vec::new(), in_block_comment);
+        }
+        if line.len() > MAX_HIGHLIGHT_LINE_BYTES {
+            let next_state = fast_scan_block_comment_only(
+                line,
+                in_block_comment,
+                self.block_comment.as_ref(),
+            );
+            return (
+                vec![HighlightSpan {
+                    range: 0..line.len(),
+                    kind: if in_block_comment {
+                        TokenKind::Comment
+                    } else {
+                        TokenKind::Plain
+                    },
+                }],
+                next_state,
+            );
         }
         if self.rules.is_empty() && self.line_comments.is_empty() && self.block_comment.is_none() {
             return (
@@ -215,6 +266,36 @@ impl SyntaxModule for RegexSyntaxModule {
 
         (spans, in_block_comment)
     }
+}
+
+fn fast_scan_block_comment_only(
+    line: &str,
+    mut in_block_comment: bool,
+    block_comment: Option<&(String, String)>,
+) -> bool {
+    let Some((start_delim, end_delim)) = block_comment else {
+        return false;
+    };
+    if start_delim.is_empty() || end_delim.is_empty() {
+        return false;
+    }
+    let mut pos = 0usize;
+    while pos < line.len() {
+        if in_block_comment {
+            let Some(rel) = line[pos..].find(end_delim.as_str()) else {
+                break;
+            };
+            pos += rel + end_delim.len();
+            in_block_comment = false;
+        } else {
+            let Some(rel) = line[pos..].find(start_delim.as_str()) else {
+                break;
+            };
+            pos += rel + start_delim.len();
+            in_block_comment = true;
+        }
+    }
+    in_block_comment
 }
 
 fn push_coalesced(spans: &mut Vec<HighlightSpan>, range: Range<usize>, kind: TokenKind) {

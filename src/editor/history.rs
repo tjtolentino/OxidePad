@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use ropey::Rope;
 
 #[derive(Debug, Clone)]
@@ -10,7 +12,7 @@ pub struct HistoryEntry {
 
 #[derive(Debug, Clone)]
 pub struct EditHistory {
-    undo_stack: Vec<HistoryEntry>,
+    undo_stack: VecDeque<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
     max_entries: usize,
 }
@@ -24,7 +26,7 @@ impl Default for EditHistory {
 impl EditHistory {
     pub fn new(max_entries: usize) -> Self {
         Self {
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             max_entries: max_entries.max(1),
         }
@@ -32,21 +34,21 @@ impl EditHistory {
 
     pub fn record(&mut self, entry: HistoryEntry) {
         if self.undo_stack.len() >= self.max_entries {
-            self.undo_stack.remove(0);
+            self.undo_stack.pop_front();
         }
-        self.undo_stack.push(entry);
+        self.undo_stack.push_back(entry);
         self.redo_stack.clear();
     }
 
     pub fn undo(&mut self, current: HistoryEntry) -> Option<HistoryEntry> {
-        let previous = self.undo_stack.pop()?;
+        let previous = self.undo_stack.pop_back()?;
         self.redo_stack.push(current);
         Some(previous)
     }
 
     pub fn redo(&mut self, current: HistoryEntry) -> Option<HistoryEntry> {
         let next = self.redo_stack.pop()?;
-        self.undo_stack.push(current);
+        self.undo_stack.push_back(current);
         Some(next)
     }
 

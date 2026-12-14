@@ -53,6 +53,13 @@ impl SyntaxRegistry {
 
     pub fn register_module(&mut self, module: Box<dyn SyntaxModule>) {
         let id = module.id().to_ascii_lowercase();
+        if id == "plain" && module.is_external_plugin() {
+            self.load_warnings.push(
+                "ignoring external syntax plugin attempting to override built-in 'plain'"
+                    .to_owned(),
+            );
+            return;
+        }
         for ext in module.extensions() {
             self.extension_map
                 .insert(ext.to_ascii_lowercase(), id.clone());
@@ -219,12 +226,14 @@ impl SyntaxRegistry {
         };
 
         let mut in_block_comment = false;
-        // Advance block-comment state through preceding lines (capped for responsiveness on huge files).
-        let state_scan_start = clamped_start.saturating_sub(2_000);
-        for line_idx in state_scan_start..clamped_start {
-            let line = doc.line_text(line_idx);
-            let (_, next_state) = module.highlight_line(&line, in_block_comment);
-            in_block_comment = next_state;
+        // Advance block-comment state through preceding lines only when the language uses
+        // block comments (capped for responsiveness on huge files).
+        if module.has_block_comment() {
+            let state_scan_start = clamped_start.saturating_sub(2_000);
+            for line_idx in state_scan_start..clamped_start {
+                let line = doc.line_text(line_idx);
+                in_block_comment = module.advance_block_comment_state(&line, in_block_comment);
+            }
         }
 
         let mut result = Vec::with_capacity(clamped_end - clamped_start);
@@ -256,8 +265,39 @@ fn sanitize_filename_stem(raw: &str) -> String {
     let trimmed = replaced.trim().trim_end_matches(['.', ' ']).trim();
     if trimmed.is_empty() || trimmed.chars().all(|c| c == '_' || c == '.') {
         "Untitled".to_owned()
+    } else if is_windows_reserved_device_name(trimmed) {
+        format!("_{}", trimmed)
     } else {
         trimmed.to_owned()
     }
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 

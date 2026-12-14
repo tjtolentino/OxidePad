@@ -10,6 +10,8 @@ use crate::syntax::{CompiledRule, RegexSyntaxModule, TokenKind};
 const MAX_PLUGIN_FILE_BYTES: u64 = 256 * 1024;
 /// Maximum regex rules allowed per external plugin.
 const MAX_RULES_PER_PLUGIN: usize = 64;
+/// Maximum number of syntax plugins loaded from a single directory.
+const MAX_PLUGINS_PER_DIR: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyntaxRuleSpec {
@@ -95,20 +97,7 @@ impl PluginSyntaxManifest {
 }
 
 pub fn load_plugin_file(path: &Path) -> anyhow::Result<RegexSyntaxModule> {
-    let metadata = fs::metadata(path)
-        .with_context(|| format!("cannot stat syntax plugin '{}'", path.display()))?;
-    if !metadata.is_file() {
-        bail!("syntax plugin '{}' is not a regular file", path.display());
-    }
-    if metadata.len() > MAX_PLUGIN_FILE_BYTES {
-        bail!(
-            "syntax plugin '{}' exceeds {} byte limit",
-            path.display(),
-            MAX_PLUGIN_FILE_BYTES
-        );
-    }
-
-    let raw = fs::read_to_string(path)
+    let raw = crate::storage::read_file_to_string_limited(path, MAX_PLUGIN_FILE_BYTES)
         .with_context(|| format!("failed reading syntax plugin '{}'", path.display()))?;
     let manifest: PluginSyntaxManifest = toml::from_str(&raw)
         .with_context(|| format!("invalid TOML in syntax plugin '{}'", path.display()))?;
@@ -136,7 +125,7 @@ pub fn load_plugins_from_dir(dir: &Path) -> (Vec<RegexSyntaxModule>, Vec<String>
         .collect();
     paths.sort();
 
-    for path in paths {
+    for path in paths.into_iter().take(MAX_PLUGINS_PER_DIR) {
         match load_plugin_file(&path) {
             Ok(module) => loaded.push(module),
             Err(err) => warnings.push(format!("{}: {:#}", path.display(), err)),

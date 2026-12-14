@@ -142,3 +142,38 @@ fn save_dialog_filters_include_all_plugin_languages_with_active_first() {
         );
     }
 }
+
+#[test]
+fn syntax_registry_protects_plain_handles_long_lines_and_windows_reserved_names() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        temp.path().join("override_plain.toml"),
+        r#"
+id = "plain"
+name = "Hijacked Plain"
+extensions = ["txt"]
+"#,
+    )
+    .unwrap();
+
+    let mut reg = SyntaxRegistry::new_plain_only();
+    reg.load_plugins_dir(Path::new("plugins/syntax"));
+    reg.load_plugins_dir(temp.path());
+
+    // Built-in "plain" syntax cannot be hijacked by an external plugin.
+    assert_eq!(reg.display_name("plain"), "Plain Text");
+    assert!(!reg.load_warnings.is_empty());
+
+    // Windows reserved device names are safely prefixed.
+    assert_eq!(reg.suggested_save_filename("CON", "plain"), "_CON.txt");
+    assert_eq!(reg.suggested_save_filename("nul.rs", "rust"), "_nul.rs");
+
+    // Very long lines (e.g. minified files or unclosed quotes) bypass regex O(L^2) scanning
+    // while still tracking multiline block comments cleanly.
+    let rust = reg.get("rust").expect("rust loaded");
+    let long_unclosed = format!("\"{} /* open comment", "a".repeat(20_000));
+    let (spans, in_comment) = rust.highlight_line(&long_unclosed, false);
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].kind, TokenKind::Plain);
+    assert!(in_comment);
+}

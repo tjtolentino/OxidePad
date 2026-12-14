@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,15 +10,15 @@ use gpui::{
 
 use crate::actions::{
     ClearRecentFiles, CloseActiveTab, CycleTabPosition, CycleTheme, DismissOverlay, FindNextAction,
-    FindPreviousAction, NewTab, NextTab, OpenFile, PreviousTab, ReloadPlugins, RenameTab,
+    FindPreviousAction, NewTab, NextTab, OpenFile, PreviousTab, QuitApp, ReloadPlugins, RenameTab,
     ReopenClosedTab, SaveFile, SaveFileAs, SetTabsLeft, SetTabsRight, SetTabsTop, ShowAbout,
     ShowFind, ShowGoToLine, ShowReplace, ToggleAutosave, ToggleLineNumbers, ToggleWordWrap,
     ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::editor::{Document, is_default_untitled_title};
 use crate::storage::{
-    AppSettings, SessionStore, TabPosition, normalize_startup_untitled, record_recent_file,
-    write_file_atomic,
+    AppSettings, MAX_DOCUMENT_FILE_BYTES, SessionStore, TabPosition, file_fingerprint,
+    normalize_startup_untitled, read_file_to_string_limited, record_recent_file, write_file_atomic,
 };
 use crate::syntax::{SyntaxInfo, SyntaxRegistry};
 use crate::theme::{ThemePalette, ThemeRegistry};
@@ -62,6 +61,7 @@ pub struct OxideWorkspace {
     preferred_fonts: Vec<String>,
     other_fonts: Vec<String>,
     session_store: SessionStore,
+    last_manifest_json: Option<Vec<u8>>,
     bundled_syntax_dir: PathBuf,
     bundled_themes_dir: PathBuf,
     status_notice: String,
@@ -118,17 +118,19 @@ impl OxideWorkspace {
                 record_recent_file(&mut recent_files, path);
                 continue;
             }
-            if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(raw) = read_file_to_string_limited(&path, MAX_DOCUMENT_FILE_BYTES) {
                 let id = format!("tab-{}", next_untitled);
-                next_untitled += 1;
+                next_untitled = next_untitled.saturating_add(1);
                 let title = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("Untitled")
                     .to_owned();
                 let syntax = syntax_registry.detect_syntax_id(Some(&path));
+                let fp = file_fingerprint(&path);
                 record_recent_file(&mut recent_files, path.clone());
                 let mut doc = Document::from_raw_text(id, title, Some(path), &raw, syntax);
+                doc.disk_fingerprint = fp;
                 doc.mark_saved();
                 docs.push(doc);
                 active_idx = docs.len() - 1;
@@ -253,10 +255,19 @@ impl OxideWorkspace {
             preferred_fonts,
             other_fonts,
             session_store,
+            last_manifest_json: None,
             bundled_syntax_dir,
             bundled_themes_dir,
             status_notice: "Ready".to_owned(),
         };
+
+        let weak_for_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let _ = weak_for_close.update(cx, |ws, cx| {
+                ws.run_autosave_pass(false, cx);
+            });
+            true
+        });
 
         if did_reset_untitled {
             workspace.run_autosave_pass(false, cx);
@@ -270,8 +281,18 @@ impl OxideWorkspace {
     fn start_autosave_loop(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |weak_ws, cx| {
             loop {
+                let interval_secs = cx.update(|cx| {
+                    weak_ws
+                        .read_with(cx, |ws, cx| {
+                            ws.editor.read(cx).settings.clamped_autosave_interval_secs()
+                        })
+                        .ok()
+                });
+                let Some(secs) = interval_secs else {
+                    break;
+                };
                 cx.background_executor()
-                    .timer(Duration::from_secs(3))
+                    .timer(Duration::from_secs(secs))
                     .await;
                 let keep_running = cx.update(|cx| {
                     weak_ws
@@ -291,14 +312,16 @@ impl OxideWorkspace {
     pub fn run_autosave_pass(&mut self, force_notice: bool, cx: &mut Context<Self>) {
         let store = self.session_store.clone();
         let recent = self.recent_files.clone();
+        let mut last_manifest = self.last_manifest_json.take();
         let mut saved_count = 0usize;
         self.editor.update(cx, |ed, cx| {
-            if let Ok(count) = store.perform_autosave(
+            if let Ok(count) = store.perform_autosave_cached(
                 &ed.settings,
                 &mut ed.documents,
                 ed.active_index,
                 ed.next_untitled_counter,
                 &recent,
+                &mut last_manifest,
             ) {
                 saved_count = count;
                 if count > 0 {
@@ -306,6 +329,7 @@ impl OxideWorkspace {
                 }
             }
         });
+        self.last_manifest_json = last_manifest;
         if saved_count > 0 {
             self.status_notice = "Autosaved".to_owned();
             cx.notify();
@@ -490,15 +514,17 @@ impl OxideWorkspace {
             if index >= ed.documents.len() {
                 return;
             }
-            let removed = ed.documents.remove(index);
+            let mut removed = ed.documents.remove(index);
             removed_id = Some(removed.id.clone());
             if !removed.is_empty()
                 || removed.file_path.is_some()
                 || !is_default_untitled_title(&removed.title)
             {
-                ed.closed_documents.push(removed);
+                // Strip undo snapshots before retaining closed tabs in memory.
+                removed.clear_history();
+                ed.closed_documents.push_back(removed);
                 if ed.closed_documents.len() > 20 {
-                    ed.closed_documents.remove(0);
+                    ed.closed_documents.pop_front();
                 }
             }
             if ed.documents.is_empty() {
@@ -526,7 +552,7 @@ impl OxideWorkspace {
     pub fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut reopened_title: Option<String> = None;
         self.editor.update(cx, |ed, cx| {
-            if let Some(doc) = ed.closed_documents.pop() {
+            if let Some(doc) = ed.closed_documents.pop_back() {
                 reopened_title = Some(doc.display_title());
                 ed.documents.push(doc);
                 ed.active_index = ed.documents.len() - 1;
@@ -678,7 +704,7 @@ impl OxideWorkspace {
     }
 
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = match fs::read_to_string(&path) {
+        let raw = match read_file_to_string_limited(&path, MAX_DOCUMENT_FILE_BYTES) {
             Ok(text) => text,
             Err(err) => {
                 self.status_notice = format!("Open failed: {}", err);
@@ -686,6 +712,7 @@ impl OxideWorkspace {
                 return;
             }
         };
+        let fp = file_fingerprint(&path);
 
         let display_name = path
             .file_name()
@@ -720,6 +747,7 @@ impl OxideWorkspace {
                 &raw,
                 syntax,
             );
+            doc.disk_fingerprint = fp;
             doc.mark_saved();
 
             if replace_blank_untitled {
@@ -849,6 +877,7 @@ impl OxideWorkspace {
                     let should_update_syntax = detected != "plain"
                         && (doc.syntax_id == "plain" || update_syntax_from_path);
                     doc.set_file_path(path.clone(), should_update_syntax.then_some(detected));
+                    doc.disk_fingerprint = file_fingerprint(&path);
                     doc.mark_saved();
                     save_result = Ok(Some((doc.id.clone(), doc.display_title())));
                 }
@@ -1057,6 +1086,7 @@ impl OxideWorkspace {
 
         let new_palette = self.editor.update(cx, |ed, cx| {
             ed.syntax_registry = syn_reg;
+            ed.syntax_generation = ed.syntax_generation.wrapping_add(1);
             ed.theme_registry = theme_reg;
             if let Some(resolved) = ed.theme_registry.resolve_id(&ed.settings.theme_id) {
                 ed.settings.theme_id = resolved;
@@ -1418,20 +1448,10 @@ impl Render for OxideWorkspace {
 
             let active = ed.active_doc();
             let (line, col) = active.cursor_line_col_1based();
-            let sel_chars = if active.has_selection() {
-                active.selected_text().chars().count()
-            } else {
-                0
-            };
+            let sel_chars = active.selected_char_count();
             let zoom_percent = ((ed.settings.clamped_font_size() / 14.0) * 100.0).round() as usize;
             let syntax_name = ed.syntax_registry.display_name(&active.syntax_id);
-            let match_count = if ed.find_query.is_empty() {
-                0
-            } else {
-                active
-                    .find_all(&ed.find_query, ed.find_case_sensitive)
-                    .len()
-            };
+            let match_count = ed.find_match_count();
 
             let snap = StatusSnapshot {
                 line,
@@ -1451,6 +1471,19 @@ impl Render for OxideWorkspace {
                 .resolve_id(&ed.settings.theme_id)
                 .unwrap_or_else(|| ed.settings.theme_id.clone());
 
+            let syntaxes = if self.show_syntax_picker {
+                ed.syntax_registry.available_syntaxes()
+            } else {
+                Vec::new()
+            };
+            let themes = if self.open_menu == Some(ActiveMenu::View)
+                && self.open_submenu == Some(ActiveSubmenu::Themes)
+            {
+                ed.theme_registry.available_themes()
+            } else {
+                Vec::new()
+            };
+
             (
                 ed.settings.clone(),
                 palette,
@@ -1458,8 +1491,8 @@ impl Render for OxideWorkspace {
                 snap,
                 match_count,
                 ed.find_case_sensitive,
-                ed.syntax_registry.available_syntaxes(),
-                ed.theme_registry.available_themes(),
+                syntaxes,
+                themes,
                 resolved_theme,
                 active.syntax_id.clone(),
                 active.is_untitled(),
@@ -1585,6 +1618,10 @@ impl Render for OxideWorkspace {
             }))
             .on_action(cx.listener(|ws, _: &FindPreviousAction, window, cx| {
                 ws.find_previous(window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &QuitApp, _window, cx| {
+                ws.run_autosave_pass(false, cx);
+                cx.quit();
             }))
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 style.border_2().border_color(palette.accent)
@@ -1819,8 +1856,19 @@ fn locate_bundled_plugin_subdir(sub: &str) -> PathBuf {
         if adjacent.is_dir() {
             return adjacent;
         }
+        // In release builds, never fall back to a relative `./plugins` directory in the
+        // current working directory so launching from untrusted folders cannot load plugins.
+        #[cfg(not(debug_assertions))]
+        return adjacent;
     }
-    PathBuf::from("plugins").join(sub)
+    #[cfg(debug_assertions)]
+    {
+        PathBuf::from("plugins").join(sub)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        PathBuf::new()
+    }
 }
 
 /// Pre-warms Windows' COM Common Item Dialog (`CLSID_FileSaveDialog`) on a background STA
@@ -1889,41 +1937,46 @@ fn prewarm_save_dialog() {
         release: unsafe extern "system" fn(*mut c_void) -> u32,
     }
 
-    let _ = std::thread::Builder::new()
-        .name("oxidepad-dialog-warmup".to_owned())
-        .spawn(|| unsafe {
-            // Pre-load ExplorerFrame.dll from System32 only (prevents DLL search-order hijacking)
-            // so the Windows Common Item Dialog UI dependencies are resident before first Save As.
-            let explorer_frame: Vec<u16> = "ExplorerFrame.dll\0".encode_utf16().collect();
-            let _ = LoadLibraryExW(
-                explorer_frame.as_ptr(),
-                ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            );
+    static WARMUP_ONCE: std::sync::Once = std::sync::Once::new();
+    WARMUP_ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("oxidepad-dialog-warmup".to_owned())
+            .spawn(|| unsafe {
+                // Pre-load ExplorerFrame.dll from System32 only (prevents DLL search-order hijacking)
+                // so the Windows Common Item Dialog UI dependencies are resident before first Save As.
+                let explorer_frame: Vec<u16> = "ExplorerFrame.dll\0".encode_utf16().collect();
+                let _ = LoadLibraryExW(
+                    explorer_frame.as_ptr(),
+                    ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
 
-            let hr_init = CoInitializeEx(
-                ptr::null_mut(),
-                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
-            );
-            if hr_init < 0 {
-                return;
-            }
+                let hr_init = CoInitializeEx(
+                    ptr::null_mut(),
+                    COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                );
+                if hr_init < 0 {
+                    return;
+                }
 
-            let mut dialog_ptr: *mut c_void = ptr::null_mut();
-            let hr_create = CoCreateInstance(
-                &CLSID_FILE_SAVE_DIALOG,
-                ptr::null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &IID_IFILE_SAVE_DIALOG,
-                &mut dialog_ptr,
-            );
-            if hr_create >= 0 && !dialog_ptr.is_null() {
-                let vtbl = *(dialog_ptr as *const *const IUnknownVtbl);
-                ((*vtbl).release)(dialog_ptr);
-            }
+                let mut dialog_ptr: *mut c_void = ptr::null_mut();
+                let hr_create = CoCreateInstance(
+                    &CLSID_FILE_SAVE_DIALOG,
+                    ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    &IID_IFILE_SAVE_DIALOG,
+                    &mut dialog_ptr,
+                );
+                if hr_create >= 0 && !dialog_ptr.is_null() {
+                    let vtbl = *(dialog_ptr as *const *const IUnknownVtbl);
+                    if !vtbl.is_null() {
+                        ((*vtbl).release)(dialog_ptr);
+                    }
+                }
 
-            CoUninitialize();
-        });
+                CoUninitialize();
+            });
+    });
 }
 
 #[cfg(not(target_os = "windows"))]

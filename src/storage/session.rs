@@ -1,11 +1,21 @@
-use std::fs;
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::editor::{Document, LineEnding};
 use crate::syntax::SyntaxRegistry;
+
+pub const MAX_RECENT_FILES: usize = 15;
+pub const MAX_DOCUMENT_FILE_BYTES: u64 = 50 * 1024 * 1024;
+pub const MAX_SESSION_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_RESTORED_TABS: usize = 200;
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -84,7 +94,25 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn clamped_font_size(&self) -> f32 {
-        self.font_size.clamp(10.0, 32.0)
+        if self.font_size.is_finite() {
+            self.font_size.clamp(10.0, 32.0)
+        } else {
+            14.0
+        }
+    }
+
+    pub fn clamped_tab_spaces(&self) -> usize {
+        self.tab_spaces.clamp(1, 16)
+    }
+
+    pub fn clamped_autosave_interval_secs(&self) -> u64 {
+        self.autosave_interval_secs.clamp(1, 3600)
+    }
+
+    pub fn sanitize(&mut self) {
+        self.font_size = self.clamped_font_size();
+        self.tab_spaces = self.clamped_tab_spaces();
+        self.autosave_interval_secs = self.clamped_autosave_interval_secs();
     }
 }
 
@@ -98,8 +126,6 @@ pub struct TabSessionEntry {
     pub cursor_offset: usize,
     pub has_unsaved_buffer: bool,
 }
-
-pub const MAX_RECENT_FILES: usize = 15;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionManifest {
@@ -173,7 +199,7 @@ impl SessionStore {
     pub fn default_app_dir() -> PathBuf {
         dirs::data_local_dir()
             .or_else(dirs::config_dir)
-            .unwrap_or_else(|| PathBuf::from("."))
+            .unwrap_or_else(std::env::temp_dir)
             .join("OxidePad")
     }
 
@@ -211,9 +237,12 @@ impl SessionStore {
     }
 
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
+        fs::create_dir_all(&self.root_dir)?;
         fs::create_dir_all(self.autosave_dir())?;
         fs::create_dir_all(self.user_plugins_syntax_dir())?;
         fs::create_dir_all(self.user_plugins_themes_dir())?;
+        restrict_dir_permissions(&self.root_dir);
+        restrict_dir_permissions(&self.autosave_dir());
         Ok(())
     }
 
@@ -228,6 +257,47 @@ impl SessionStore {
         next_untitled_index: usize,
         recent_files: &[PathBuf],
     ) -> anyhow::Result<usize> {
+        let mut unused_cache = None;
+        self.perform_autosave_cached(
+            settings,
+            documents,
+            active_tab_index,
+            next_untitled_index,
+            recent_files,
+            &mut unused_cache,
+        )
+    }
+
+    /// Like `perform_autosave`, but skips all disk I/O when no document needs writing and
+    /// the serialized session manifest matches `last_manifest_json`.
+    pub fn perform_autosave_cached(
+        &self,
+        settings: &AppSettings,
+        documents: &mut [Document],
+        active_tab_index: usize,
+        next_untitled_index: usize,
+        recent_files: &[PathBuf],
+        last_manifest_json: &mut Option<Vec<u8>>,
+    ) -> anyhow::Result<usize> {
+        let any_doc_pending = documents.iter().any(|doc| {
+            let needs_direct = settings.autosave_enabled && doc.is_dirty() && doc.file_path.is_some();
+            let needs_recovery = (doc.file_path.is_none() || doc.is_dirty()) && doc.needs_autosave();
+            needs_direct || needs_recovery
+        });
+
+        if !any_doc_pending && let Some(prev_json) = last_manifest_json.as_ref() {
+            let candidate = build_manifest_json(
+                settings,
+                documents,
+                active_tab_index,
+                next_untitled_index,
+                recent_files,
+            )?;
+            if candidate == *prev_json {
+                return Ok(0);
+            }
+        }
+
         self.ensure_dirs()?;
         let mut saved_count = 0usize;
         let mut entries = Vec::with_capacity(documents.len());
@@ -238,24 +308,28 @@ impl SessionStore {
             active_ids.push(safe_id.to_owned());
 
             // When autosave is enabled and the tab is backed by a file on disk, write directly
-            // using atomic temp-file replacement.
+            // using atomic temp-file replacement, unless the file was replaced by a symlink or
+            // modified externally since we loaded/saved it.
             if settings.autosave_enabled
                 && doc.is_dirty()
                 && let Some(path) = doc.file_path.clone()
+                && can_safely_autosave_to_path(&path, doc.disk_fingerprint)
                 && write_file_atomic(&path, doc.encoded_for_disk().as_bytes()).is_ok()
             {
+                doc.disk_fingerprint = file_fingerprint(&path);
                 doc.mark_saved();
                 let _ = self.remove_recovery_buffer(&doc.id);
                 saved_count += 1;
             }
 
             // Persist a recovery buffer for untitled tabs or file-backed tabs that still have
-            // unsaved edits (e.g. when direct autosave is disabled or target path is read-only).
+            // unsaved edits (e.g. when direct autosave is disabled, target path is read-only,
+            // or the file changed externally).
             let keep_recovery_buffer = doc.file_path.is_none() || doc.is_dirty();
             if keep_recovery_buffer {
-                if doc.needs_autosave() || !self.buffer_path_for_id(&doc.id)?.exists() {
-                    let buf_path = self.buffer_path_for_id(&doc.id)?;
-                    write_file_atomic(&buf_path, doc.text().as_bytes())?;
+                let buf_path = self.buffer_path_for_id(&doc.id)?;
+                if doc.needs_autosave() || !buf_path.exists() {
+                    write_private_file_atomic(&buf_path, doc.text().as_bytes())?;
                     doc.mark_autosaved();
                     saved_count += 1;
                 }
@@ -284,7 +358,10 @@ impl SessionStore {
             recent_files: recent_files.to_vec(),
         };
         let json = serde_json::to_vec_pretty(&manifest)?;
-        write_file_atomic(&self.manifest_path(), &json)?;
+        if last_manifest_json.as_deref() != Some(json.as_slice()) {
+            write_private_file_atomic(&self.manifest_path(), &json)?;
+            *last_manifest_json = Some(json);
+        }
         Ok(saved_count)
     }
 
@@ -292,25 +369,44 @@ impl SessionStore {
         &self,
         syntax_registry: &SyntaxRegistry,
     ) -> Option<(SessionManifest, Vec<RestoredTab>)> {
-        let raw = fs::read_to_string(self.manifest_path()).ok()?;
-        let manifest: SessionManifest = serde_json::from_str(&raw).ok()?;
-        let mut restored = Vec::new();
+        let raw = read_file_to_string_limited(&self.manifest_path(), MAX_SESSION_FILE_BYTES).ok()?;
+        let mut manifest: SessionManifest = serde_json::from_str(&raw).ok()?;
+        manifest.settings.sanitize();
+        if manifest.recent_files.len() > MAX_RECENT_FILES {
+            manifest.recent_files.truncate(MAX_RECENT_FILES);
+        }
+        manifest.next_untitled_index = manifest.next_untitled_index.clamp(1, usize::MAX - 10_000);
 
-        for entry in &manifest.tabs {
+        let mut restored = Vec::new();
+        let mut seen_ids = HashSet::new();
+
+        for entry in manifest.tabs.iter().take(MAX_RESTORED_TABS) {
             if validate_buffer_id(&entry.id).is_err() {
+                continue;
+            }
+            if !seen_ids.insert(entry.id.clone()) {
                 continue;
             }
             let buf_path = self.buffer_path_for_id(&entry.id).ok();
             let recovery_text = buf_path
                 .as_ref()
-                .and_then(|p| fs::read_to_string(p).ok());
+                .and_then(|p| read_file_to_string_limited(p, MAX_DOCUMENT_FILE_BYTES).ok());
+            let mut disk_fp = None;
 
             let (content, is_recovered_dirty) = match (&entry.file_path, recovery_text) {
-                (Some(_), Some(buf)) if entry.has_unsaved_buffer => (buf, true),
-                (Some(file_path), _) => match fs::read_to_string(file_path) {
-                    Ok(disk_text) => (disk_text, false),
-                    Err(_) => continue,
-                },
+                (Some(file_path), Some(buf)) if entry.has_unsaved_buffer => {
+                    disk_fp = file_fingerprint(file_path);
+                    (buf, true)
+                }
+                (Some(file_path), _) => {
+                    match read_file_to_string_limited(file_path, MAX_DOCUMENT_FILE_BYTES) {
+                        Ok(disk_text) => {
+                            disk_fp = file_fingerprint(file_path);
+                            (disk_text, false)
+                        }
+                        Err(_) => continue,
+                    }
+                }
                 (None, Some(buf)) => {
                     let non_empty = !buf.is_empty();
                     (buf, non_empty)
@@ -324,13 +420,15 @@ impl SessionStore {
                 syntax_registry.detect_syntax_id(entry.file_path.as_deref())
             };
 
+            let clean_title = sanitize_restored_title(&entry.title);
             let mut doc = Document::from_raw_text(
                 entry.id.clone(),
-                entry.title.clone(),
+                clean_title,
                 entry.file_path.clone(),
                 &content,
                 syntax_id,
             );
+            doc.disk_fingerprint = disk_fp;
             doc.line_ending = entry.line_ending;
             doc.set_cursor(entry.cursor_offset);
             if is_recovered_dirty {
@@ -385,33 +483,245 @@ fn validate_buffer_id(id: &str) -> anyhow::Result<&str> {
     Ok(id)
 }
 
-/// Writes `bytes` to a sibling temporary file before renaming over `target` so an interrupted
-/// write cannot leave a truncated file on disk.
+/// Reads a regular UTF-8 file up to `max_bytes` using a single opened handle (TOCTOU-safe).
+pub fn read_file_to_string_limited(path: &Path, max_bytes: u64) -> anyhow::Result<String> {
+    let file =
+        File::open(path).with_context(|| format!("failed opening '{}'", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("cannot stat '{}'", path.display()))?;
+    if !meta.is_file() {
+        bail!("'{}' is not a regular file", path.display());
+    }
+    if meta.len() > max_bytes {
+        bail!("'{}' exceeds {} byte limit", path.display(), max_bytes);
+    }
+
+    let initial_cap = usize::try_from(meta.len()).unwrap_or(0).min(64 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed reading '{}'", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        bail!("'{}' exceeds {} byte limit", path.display(), max_bytes);
+    }
+    String::from_utf8(bytes).with_context(|| format!("'{}' is not valid UTF-8", path.display()))
+}
+
+/// Captures `(len, mtime)` for a regular file to detect external edits before autosaving.
+pub fn file_fingerprint(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let meta = fs::metadata(path).ok()?;
+    meta.is_file().then(|| (meta.len(), meta.modified().ok()))
+}
+
+fn can_safely_autosave_to_path(
+    path: &Path,
+    expected_fp: Option<(u64, Option<SystemTime>)>,
+) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return false;
+            }
+            if let Some((expected_len, expected_mtime)) = expected_fp {
+                meta.len() == expected_len && meta.modified().ok() == expected_mtime
+            } else {
+                true
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => expected_fp.is_none(),
+        Err(_) => false,
+    }
+}
+
+fn build_manifest_json(
+    settings: &AppSettings,
+    documents: &[Document],
+    active_tab_index: usize,
+    next_untitled_index: usize,
+    recent_files: &[PathBuf],
+) -> anyhow::Result<Vec<u8>> {
+    let entries: Vec<TabSessionEntry> = documents
+        .iter()
+        .map(|doc| TabSessionEntry {
+            id: doc.id.clone(),
+            title: doc.title.clone(),
+            file_path: doc.file_path.clone(),
+            syntax_id: doc.syntax_id.clone(),
+            line_ending: doc.line_ending,
+            cursor_offset: doc.cursor_offset(),
+            has_unsaved_buffer: doc.file_path.is_none() || doc.is_dirty(),
+        })
+        .collect();
+    let manifest = SessionManifest {
+        settings: settings.clone(),
+        active_tab_index: active_tab_index.min(entries.len().saturating_sub(1)),
+        next_untitled_index,
+        tabs: entries,
+        recent_files: recent_files.to_vec(),
+    };
+    Ok(serde_json::to_vec_pretty(&manifest)?)
+}
+
+fn sanitize_restored_title(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Untitled".to_owned()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+#[cfg(unix)]
+fn restrict_dir_permissions(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_permissions(_dir: &Path) {}
+
+/// Writes `bytes` to a uniquely named, exclusively created sibling temporary file (`create_new`)
+/// with `sync_all()` before renaming over `target` so an interrupted write cannot leave a
+/// truncated file and pre-planted symlinks cannot be followed.
 pub fn write_file_atomic(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    write_file_atomic_impl(target, bytes, false)
+}
+
+fn write_private_file_atomic(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    write_file_atomic_impl(target, bytes, true)
+}
+
+fn write_file_atomic_impl(target: &Path, bytes: &[u8], private_mode: bool) -> anyhow::Result<()> {
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed creating directory '{}'", parent.display()))?;
     }
+
+    #[cfg(unix)]
+    let existing_perms = if !private_mode {
+        fs::metadata(target).ok().map(|m| m.permissions())
+    } else {
+        None
+    };
+
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("oxidepad");
-    let tmp_path = target.with_file_name(format!(".{}.oxidepad.tmp", file_name));
-    fs::write(&tmp_path, bytes)
-        .with_context(|| format!("failed writing temp file '{}'", tmp_path.display()))?;
+    let pid = std::process::id();
+
+    let (tmp_path, mut tmp_file) = create_unique_temp_file(target, file_name, pid, private_mode)?;
+
+    let write_res: anyhow::Result<()> = (|| {
+        tmp_file
+            .write_all(bytes)
+            .with_context(|| format!("failed writing temp file '{}'", tmp_path.display()))?;
+        tmp_file
+            .sync_all()
+            .with_context(|| format!("failed syncing temp file '{}'", tmp_path.display()))?;
+        #[cfg(unix)]
+        if let Some(perms) = existing_perms {
+            let _ = tmp_file.set_permissions(perms);
+        }
+        Ok(())
+    })();
+
+    drop(tmp_file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
     if let Err(rename_err) = fs::rename(&tmp_path, target) {
-        // Fallback on Windows filesystems/shares (e.g. network or synced folders) that reject atomic overwrite rename.
-        fs::write(target, bytes).with_context(|| {
-            format!(
-                "failed writing '{}' after rename error ({})",
+        // Fallback on Windows filesystems/shares (e.g. network or synced folders) that reject
+        // atomic overwrite rename, refusing to follow symlinks on fallback.
+        let is_symlink = fs::symlink_metadata(target)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_symlink {
+            let _ = fs::remove_file(&tmp_path);
+            bail!(
+                "refusing fallback overwrite of symlink '{}' after rename error ({})",
                 target.display(),
                 rename_err
-            )
-        })?;
+            );
+        }
+
+        let fallback_res = (|| -> anyhow::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(target)
+                .with_context(|| {
+                    format!(
+                        "failed opening '{}' after rename error ({})",
+                        target.display(),
+                        rename_err
+                    )
+                })?;
+            file.write_all(bytes).with_context(|| {
+                format!(
+                    "failed writing '{}' after rename error ({})",
+                    target.display(),
+                    rename_err
+                )
+            })?;
+            let _ = file.sync_all();
+            Ok(())
+        })();
         let _ = fs::remove_file(&tmp_path);
+        fallback_res?;
     }
     Ok(())
+}
+
+fn create_unique_temp_file(
+    target: &Path,
+    file_name: &str,
+    pid: u32,
+    private_mode: bool,
+) -> anyhow::Result<(PathBuf, File)> {
+    for _ in 0..32 {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_name = format!(".{}.{}.{}.{}.oxidepad.tmp", file_name, pid, nanos, seq);
+        let tmp_path = target.with_file_name(tmp_name);
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private_mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private_mode;
+
+        match opts.open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed creating temp file '{}'", tmp_path.display())
+                });
+            }
+        }
+    }
+    bail!(
+        "could not allocate unique temp file for '{}'",
+        target.display()
+    )
 }
 

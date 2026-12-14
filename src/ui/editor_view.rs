@@ -1,3 +1,5 @@
+use std::cell::{Ref, RefCell};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -23,33 +25,83 @@ use crate::syntax::{HighlightSpan, SyntaxRegistry, TokenKind};
 use crate::theme::{ThemePalette, ThemeRegistry};
 
 #[derive(Clone)]
+enum TabMapping {
+    Identity(usize),
+    Mapped {
+        doc_to_disp: Vec<usize>,
+        disp_to_doc: Vec<usize>,
+    },
+}
+
+impl TabMapping {
+    fn doc_to_disp(&self, rel_doc: usize) -> usize {
+        match self {
+            Self::Identity(len) => rel_doc.min(*len),
+            Self::Mapped { doc_to_disp, .. } => {
+                doc_to_disp[rel_doc.min(doc_to_disp.len().saturating_sub(1))]
+            }
+        }
+    }
+
+    fn disp_to_doc(&self, disp_idx: usize) -> usize {
+        match self {
+            Self::Identity(len) => disp_idx.min(*len),
+            Self::Mapped { disp_to_doc, .. } => {
+                disp_to_doc[disp_idx.min(disp_to_doc.len().saturating_sub(1))]
+            }
+        }
+    }
+
+    fn doc_byte_len(&self) -> usize {
+        match self {
+            Self::Identity(len) => *len,
+            Self::Mapped { doc_to_disp, .. } => doc_to_disp.len().saturating_sub(1),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct RenderedRowHitbox {
     doc_byte_start: usize,
     top: Pixels,
     bottom: Pixels,
     text_left: Pixels,
     shaped_line: ShapedLine,
-    disp_to_doc_rel: Vec<usize>,
-    doc_rel_to_disp: Vec<usize>,
+    tab_map: TabMapping,
 }
 
 impl RenderedRowHitbox {
     fn doc_byte_for_x(&self, x: Pixels) -> usize {
         let rel_x = (x - self.text_left).max(px(0.0));
-        let disp_idx = self
-            .shaped_line
-            .closest_index_for_x(rel_x)
-            .min(self.disp_to_doc_rel.len().saturating_sub(1));
-        self.doc_byte_start + self.disp_to_doc_rel[disp_idx]
+        let disp_idx = self.shaped_line.closest_index_for_x(rel_x);
+        self.doc_byte_start + self.tab_map.disp_to_doc(disp_idx)
     }
 
     fn x_for_doc_byte(&self, doc_byte: usize) -> Pixels {
-        let rel = doc_byte
-            .saturating_sub(self.doc_byte_start)
-            .min(self.doc_rel_to_disp.len().saturating_sub(1));
-        let disp_idx = self.doc_rel_to_disp[rel];
+        let rel = doc_byte.saturating_sub(self.doc_byte_start);
+        let disp_idx = self.tab_map.doc_to_disp(rel);
         self.text_left + self.shaped_line.x_for_index(disp_idx)
     }
+}
+
+#[derive(Default)]
+struct FindMatchCache {
+    doc_id: String,
+    revision: u64,
+    query: String,
+    case_sensitive: bool,
+    matches: Vec<Range<usize>>,
+}
+
+#[derive(Default)]
+struct HighlightCache {
+    doc_id: String,
+    revision: u64,
+    syntax_id: String,
+    syntax_generation: u64,
+    start_line: usize,
+    end_line: usize,
+    spans: Vec<Vec<HighlightSpan>>,
 }
 
 const SCROLLBAR_TRACK_WIDTH: f32 = 14.0;
@@ -210,14 +262,17 @@ pub struct EditorView {
     focus_handle: FocusHandle,
     pub documents: Vec<Document>,
     pub active_index: usize,
-    pub closed_documents: Vec<Document>,
+    pub closed_documents: VecDeque<Document>,
     pub next_untitled_counter: usize,
     pub syntax_registry: Arc<SyntaxRegistry>,
+    pub syntax_generation: u64,
     pub theme_registry: Arc<ThemeRegistry>,
     pub settings: AppSettings,
     pub find_query: String,
     pub find_case_sensitive: bool,
     pub pending_context_menu_pos: Option<Point<Pixels>>,
+    find_match_cache: RefCell<FindMatchCache>,
+    highlight_cache: RefCell<HighlightCache>,
     last_bounds: Option<Bounds<Pixels>>,
     last_rows: Vec<RenderedRowHitbox>,
     last_visible_lines: usize,
@@ -249,14 +304,17 @@ impl EditorView {
             focus_handle: cx.focus_handle(),
             documents: docs,
             active_index: clamped_active,
-            closed_documents: Vec::new(),
+            closed_documents: VecDeque::new(),
             next_untitled_counter: counter,
             syntax_registry,
+            syntax_generation: 0,
             theme_registry,
             settings,
             find_query: String::new(),
             find_case_sensitive: false,
             pending_context_menu_pos: None,
+            find_match_cache: RefCell::new(FindMatchCache::default()),
+            highlight_cache: RefCell::new(HighlightCache::default()),
             last_bounds: None,
             last_rows: Vec::new(),
             last_visible_lines: 24,
@@ -265,6 +323,74 @@ impl EditorView {
             is_scrollbar_hovered: false,
             is_mouse_selecting: false,
         }
+    }
+
+    fn ensure_find_cache(&self) {
+        let doc = self.active_doc();
+        let mut cache = self.find_match_cache.borrow_mut();
+        if cache.doc_id == doc.id
+            && cache.revision == doc.revision()
+            && cache.query == self.find_query
+            && cache.case_sensitive == self.find_case_sensitive
+        {
+            return;
+        }
+        cache.doc_id.clone_from(&doc.id);
+        cache.revision = doc.revision();
+        cache.query.clone_from(&self.find_query);
+        cache.case_sensitive = self.find_case_sensitive;
+        cache.matches = if self.find_query.is_empty() {
+            Vec::new()
+        } else {
+            doc.find_all(&self.find_query, self.find_case_sensitive)
+        };
+    }
+
+    pub fn find_match_count(&self) -> usize {
+        if self.find_query.is_empty() {
+            return 0;
+        }
+        self.ensure_find_cache();
+        self.find_match_cache.borrow().matches.len()
+    }
+
+    fn visible_find_matches(&self, visible_start: usize, visible_end: usize) -> Vec<Range<usize>> {
+        if self.find_query.is_empty() {
+            return Vec::new();
+        }
+        self.ensure_find_cache();
+        let cache = self.find_match_cache.borrow();
+        let start_idx = cache.matches.partition_point(|m| m.end <= visible_start);
+        cache.matches[start_idx..]
+            .iter()
+            .take_while(|m| m.start < visible_end)
+            .cloned()
+            .collect()
+    }
+
+    fn cached_highlights(&self, start_line: usize, end_line: usize) -> Ref<'_, [Vec<HighlightSpan>]> {
+        let doc = self.active_doc();
+        {
+            let mut cache = self.highlight_cache.borrow_mut();
+            let valid = cache.doc_id == doc.id
+                && cache.revision == doc.revision()
+                && cache.syntax_id == doc.syntax_id
+                && cache.syntax_generation == self.syntax_generation
+                && cache.start_line == start_line
+                && cache.end_line == end_line;
+            if !valid {
+                cache.doc_id.clone_from(&doc.id);
+                cache.revision = doc.revision();
+                cache.syntax_id.clone_from(&doc.syntax_id);
+                cache.syntax_generation = self.syntax_generation;
+                cache.start_line = start_line;
+                cache.end_line = end_line;
+                cache.spans = self
+                    .syntax_registry
+                    .highlight_document_lines(doc, start_line, end_line);
+            }
+        }
+        Ref::map(self.highlight_cache.borrow(), |c| c.spans.as_slice())
     }
 
     pub fn palette(&self) -> ThemePalette {
@@ -487,13 +613,13 @@ impl EditorView {
     }
 
     fn on_tab(&mut self, _: &EditorTab, window: &mut Window, cx: &mut Context<Self>) {
-        let spaces = self.settings.tab_spaces;
+        let spaces = self.settings.clamped_tab_spaces();
         self.active_doc_mut().indent_selection(spaces);
         self.notify_edit(window, cx);
     }
 
     fn on_backtab(&mut self, _: &EditorBacktab, window: &mut Window, cx: &mut Context<Self>) {
-        let spaces = self.settings.tab_spaces;
+        let spaces = self.settings.clamped_tab_spaces();
         self.active_doc_mut().unindent_selection(spaces);
         self.notify_edit(window, cx);
     }
@@ -879,8 +1005,8 @@ impl EntityInputHandler for EditorView {
             let base_utf16 = doc.utf8_to_utf16_offset(start);
             let max_utf16 = doc.utf8_to_utf16_offset(inserted_end);
             let sel_utf8 = doc.utf16_range_to_utf8(
-                &((base_utf16 + rel_sel_utf16.start).min(max_utf16)
-                    ..(base_utf16 + rel_sel_utf16.end).min(max_utf16)),
+                &(base_utf16.saturating_add(rel_sel_utf16.start).min(max_utf16)
+                    ..base_utf16.saturating_add(rel_sel_utf16.end).min(max_utf16)),
             );
             doc.set_selection(sel_utf8.start, sel_utf8.end);
         }
@@ -896,7 +1022,7 @@ impl EntityInputHandler for EditorView {
     ) -> Option<Bounds<Pixels>> {
         let utf8 = self.active_doc().utf16_range_to_utf8(&range_utf16);
         for row in &self.last_rows {
-            let row_end = row.doc_byte_start + row.doc_rel_to_disp.len().saturating_sub(1);
+            let row_end = row.doc_byte_start + row.tab_map.doc_byte_len();
             if utf8.start >= row.doc_byte_start && utf8.start <= row_end {
                 let x1 = row.x_for_doc_byte(utf8.start);
                 let x2 = row.x_for_doc_byte(utf8.end.min(row_end));
@@ -1029,36 +1155,35 @@ impl Element for EditorCanvasElement {
             .min(total_lines.saturating_sub(1));
         let max_logical_end = (start_line + visible_capacity + 2).min(total_lines);
 
-        let line_highlights =
-            view.syntax_registry
-                .highlight_document_lines(doc, start_line, max_logical_end);
+        let line_highlights = view.cached_highlights(start_line, max_logical_end);
 
         let selected_range = doc.selected_range();
         let cursor_byte = doc.cursor_offset();
         let (cursor_line, _) = doc.byte_to_line_col(cursor_byte);
 
-        // Compute find matches intersecting the visible slice.
+        // Slice cached find matches intersecting the visible viewport in O(log M).
         let visible_doc_start = doc.line_byte_range(start_line).start;
         let visible_doc_end = doc
             .line_byte_range(max_logical_end.saturating_sub(1))
             .end;
-        let find_matches: Vec<Range<usize>> = if view.find_query.is_empty() {
-            Vec::new()
-        } else {
-            doc.find_all(&view.find_query, view.find_case_sensitive)
-                .into_iter()
-                .filter(|m| m.end > visible_doc_start && m.start < visible_doc_end)
-                .collect()
-        };
+        let find_matches = view.visible_find_matches(visible_doc_start, visible_doc_end);
 
         let approx_char_width = (f32::from(font_size) * 0.6).max(6.0);
         let wrap_cols = ((text_area_width / approx_char_width).floor() as usize).max(16);
+        let tab_spaces = view.settings.clamped_tab_spaces();
+
+        let visible_lines: Vec<String> = (start_line..max_logical_end)
+            .map(|idx| doc.line_text(idx))
+            .collect();
 
         let mut segments: Vec<VisualSegment> = Vec::with_capacity(visible_capacity + 2);
         'outer: for line_idx in start_line..max_logical_end {
             let line_range = doc.line_byte_range(line_idx);
-            let line_str = doc.line_text(line_idx);
-            if !view.settings.word_wrap || line_str.chars().count() <= wrap_cols {
+            let line_str = &visible_lines[line_idx - start_line];
+            if !view.settings.word_wrap
+                || line_str.len() <= wrap_cols
+                || line_str.chars().count() <= wrap_cols
+            {
                 segments.push(VisualSegment {
                     line_idx,
                     is_first_segment: true,
@@ -1069,7 +1194,7 @@ impl Element for EditorCanvasElement {
                     break;
                 }
             } else {
-                for (seg_idx, local_range) in split_line_for_wrap(&line_str, wrap_cols)
+                for (seg_idx, local_range) in split_line_for_wrap(line_str, wrap_cols)
                     .into_iter()
                     .enumerate()
                 {
@@ -1095,10 +1220,9 @@ impl Element for EditorCanvasElement {
                 break;
             }
 
-            let full_line = doc.line_text(seg.line_idx);
+            let full_line = &visible_lines[seg.line_idx - start_line];
             let raw_slice = &full_line[seg.line_local_range.clone()];
-            let (display_str, doc_rel_to_disp, disp_to_doc_rel) =
-                expand_tabs_with_mapping(raw_slice, view.settings.tab_spaces);
+            let (display_str, tab_map) = expand_tabs_with_mapping(raw_slice, tab_spaces);
 
             let spans_for_line = line_highlights
                 .get(seg.line_idx - start_line)
@@ -1109,7 +1233,7 @@ impl Element for EditorCanvasElement {
                 &display_str,
                 &seg.line_local_range,
                 seg.doc_byte_start,
-                &doc_rel_to_disp,
+                &tab_map,
                 spans_for_line,
                 doc.marked_range.as_ref(),
                 &base_font,
@@ -1166,8 +1290,7 @@ impl Element for EditorCanvasElement {
                 bottom: row_bottom,
                 text_left,
                 shaped_line: code_line.clone(),
-                disp_to_doc_rel,
-                doc_rel_to_disp,
+                tab_map,
             };
 
             let seg_doc_end = seg.doc_byte_start + raw_slice.len();
@@ -1446,14 +1569,10 @@ impl Render for EditorView {
     }
 }
 
-fn expand_tabs_with_mapping(
-    raw_slice: &str,
-    tab_spaces: usize,
-) -> (String, Vec<usize>, Vec<usize>) {
-    let tab_w = tab_spaces.max(1);
+fn expand_tabs_with_mapping(raw_slice: &str, tab_spaces: usize) -> (String, TabMapping) {
+    let tab_w = tab_spaces.clamp(1, 16);
     if !raw_slice.contains('\t') {
-        let identity: Vec<usize> = (0..=raw_slice.len()).collect();
-        return (raw_slice.to_owned(), identity.clone(), identity);
+        return (raw_slice.to_owned(), TabMapping::Identity(raw_slice.len()));
     }
 
     let mut display = String::with_capacity(raw_slice.len() + 8);
@@ -1481,7 +1600,13 @@ fn expand_tabs_with_mapping(
     doc_to_disp[raw_slice.len()] = display.len();
     disp_to_doc.push(raw_slice.len());
 
-    (display, doc_to_disp, disp_to_doc)
+    (
+        display,
+        TabMapping::Mapped {
+            doc_to_disp,
+            disp_to_doc,
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1489,7 +1614,7 @@ fn build_runs_for_segment(
     display_str: &str,
     local_range: &Range<usize>,
     doc_byte_start: usize,
-    doc_rel_to_disp: &[usize],
+    tab_map: &TabMapping,
     line_spans: &[HighlightSpan],
     marked_range: Option<&Range<usize>>,
     font: &gpui::Font,
@@ -1500,13 +1625,12 @@ fn build_runs_for_segment(
     }
 
     let seg_len = local_range.end - local_range.start;
-    let marked_rel: Option<Range<usize>> = marked_range.and_then(|mr| {
+    let marked_disp: Option<Range<usize>> = marked_range.and_then(|mr| {
         let seg_doc_end = doc_byte_start + seg_len;
         if mr.end > doc_byte_start && mr.start < seg_doc_end {
-            Some(
-                mr.start.saturating_sub(doc_byte_start)
-                    ..mr.end.min(seg_doc_end).saturating_sub(doc_byte_start),
-            )
+            let r_start = mr.start.saturating_sub(doc_byte_start);
+            let r_end = mr.end.min(seg_doc_end).saturating_sub(doc_byte_start);
+            Some(tab_map.doc_to_disp(r_start)..tab_map.doc_to_disp(r_end))
         } else {
             None
         }
@@ -1521,15 +1645,15 @@ fn build_runs_for_segment(
         }
         let rel_start = span.range.start.max(local_range.start) - local_range.start;
         let rel_end = span.range.end.min(local_range.end) - local_range.start;
-        let disp_start = doc_rel_to_disp[rel_start].max(covered_disp);
-        let disp_end = doc_rel_to_disp[rel_end].max(disp_start);
+        let disp_start = tab_map.doc_to_disp(rel_start).max(covered_disp);
+        let disp_end = tab_map.doc_to_disp(rel_end).max(disp_start);
 
         if disp_start > covered_disp {
             push_run_with_ime(
                 &mut runs,
                 covered_disp..disp_start,
                 TokenKind::Plain,
-                marked_rel.as_ref().map(|r| doc_rel_to_disp[r.start]..doc_rel_to_disp[r.end]),
+                marked_disp.clone(),
                 font,
                 palette,
             );
@@ -1540,7 +1664,7 @@ fn build_runs_for_segment(
                 &mut runs,
                 disp_start..disp_end,
                 span.kind,
-                marked_rel.as_ref().map(|r| doc_rel_to_disp[r.start]..doc_rel_to_disp[r.end]),
+                marked_disp.clone(),
                 font,
                 palette,
             );
@@ -1553,7 +1677,7 @@ fn build_runs_for_segment(
             &mut runs,
             covered_disp..display_str.len(),
             TokenKind::Plain,
-            marked_rel.as_ref().map(|r| doc_rel_to_disp[r.start]..doc_rel_to_disp[r.end]),
+            marked_disp,
             font,
             palette,
         );

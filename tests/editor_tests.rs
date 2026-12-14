@@ -180,3 +180,31 @@ fn rename_untitled_tab_validates_and_rejects_file_backed_docs() {
     assert_eq!(doc.display_title(), "saved.rs");
 }
 
+#[test]
+fn cached_word_count_selected_char_count_and_marked_range_clearing() {
+    let mut doc = Document::from_raw_text("tab-7", "notes.txt", None, "hello 🙂 world", "plain");
+    assert_eq!(doc.word_count(), 3);
+    // Repeated reads hit cache and return identical count.
+    assert_eq!(doc.word_count(), 3);
+
+    // Zero-allocation selected_char_count handles multi-byte UTF-8 accurately.
+    doc.select_all();
+    assert_eq!(doc.selected_char_count(), doc.len_chars());
+    assert_eq!(doc.selected_char_count(), 13);
+
+    // Mutating operations must clear active IME marked_range and clamp tab_spaces safely.
+    doc.marked_range = Some(0..5);
+    doc.indent_selection(999_999);
+    assert!(doc.marked_range.is_none());
+    assert!(doc.text().starts_with(&" ".repeat(16)));
+
+    doc.marked_range = Some(0..5);
+    doc.unindent_selection(999_999);
+    assert!(doc.marked_range.is_none());
+
+    doc.marked_range = Some(0..5);
+    assert_eq!(doc.replace_all("world", "oxide pad", false), 1);
+    assert!(doc.marked_range.is_none());
+    assert_eq!(doc.word_count(), 4);
+}
+
