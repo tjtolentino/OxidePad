@@ -224,6 +224,11 @@ fn close_confirmation_triggers_only_for_unsaved_content() {
     assert!(untitled.is_empty());
     assert!(!untitled.needs_close_confirmation());
 
+    // 3b. Renaming an empty unsaved tab so it is no longer default "Untitled N" triggers prompt.
+    assert!(untitled.rename_untitled("scratch_notes"));
+    assert!(untitled.is_empty());
+    assert!(untitled.needs_close_confirmation());
+
     // 4. Clean file-backed tab does not prompt; editing it triggers prompt; saving clears it.
     let mut backed = Document::from_raw_text(
         "tab-2",
@@ -238,6 +243,12 @@ fn close_confirmation_triggers_only_for_unsaved_content() {
     backed.insert_text(" + edit");
     assert!(backed.needs_close_confirmation());
 
+    backed.mark_saved();
+    assert!(!backed.needs_close_confirmation());
+
+    // 4b. Toggling line endings marks a file-backed tab dirty and triggers prompt.
+    backed.toggle_line_ending();
+    assert!(backed.needs_close_confirmation());
     backed.mark_saved();
     assert!(!backed.needs_close_confirmation());
 

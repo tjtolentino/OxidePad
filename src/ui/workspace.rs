@@ -1085,7 +1085,7 @@ impl OxideWorkspace {
     pub fn toggle_active_line_ending(&mut self, cx: &mut Context<Self>) {
         self.editor.update(cx, |ed, cx| {
             let doc = ed.active_doc_mut();
-            doc.line_ending = doc.line_ending.toggled();
+            doc.toggle_line_ending();
             cx.notify();
         });
         cx.notify();

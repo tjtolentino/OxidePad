@@ -269,14 +269,19 @@ impl Document {
     }
 
     /// Returns `true` when closing this tab could lose unsaved work:
-    /// - untitled tabs that contain text, or
+    /// - unsaved tabs that contain text or were given a custom tab name, or
     /// - file-backed tabs with unsaved modifications.
     pub fn needs_close_confirmation(&self) -> bool {
         if self.is_untitled() {
-            !self.is_empty()
+            !self.is_empty() || !is_default_untitled_title(&self.title)
         } else {
             self.is_dirty()
         }
+    }
+
+    pub fn toggle_line_ending(&mut self) {
+        self.line_ending = self.line_ending.toggled();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn needs_autosave(&self) -> bool {
