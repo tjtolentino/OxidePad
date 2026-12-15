@@ -3,3 +3,11 @@
 - Enforced a single active native file dialog instance via `FileDialogGuard` and parented `rfd::AsyncFileDialog` for Open File.
 - Improved Open File dialog startup responsiveness by moving off `background_executor` onto `rfd::AsyncFileDialog` (dedicated STA thread) and pre-warming both `CLSID_FileOpenDialog` and `CLSID_FileSaveDialog` along with System32 shell dialog DLLs (`comdlg32.dll`, `ExplorerFrame.dll`, `propsys.dll`).
 - Added unit tests for single-instance dialog locking and Windows COM file dialog pre-warming.
+
+## 2026-12-15 17:50:44 +08:00
+
+- Added `package.ps1` to sync the `Cargo.toml` version to the current date (`yy.M.d` / `YY.MM.DD`), compile the release binary (halting with an error notification on build failure), and package `target\release\oxidepad.exe` and `target\release\plugins` into `release\oxidepad_<version>.zip` with automatic `a`–`z` conflict suffixes.
+
+## 2026-12-15 17:57:41 +08:00
+
+- Updated `package.ps1` archive naming to always use `oxidepad_YYMMDD<a-z>.zip` (without dots in the date and always appending an `a`–`z` suffix, e.g., `oxidepad_261215a.zip`, `oxidepad_261215b.zip`).
