@@ -17,3 +17,7 @@
 ## 2026-12-15 19:19:10 +08:00
 
 - Added a standalone, interactive `codemap.html` visual diagram of the OxidePad codebase with clickable module details, guided workflow traces, live search, light/dark themes, and a searchable file directory to make the project easy for newcomers to explore.
+
+## 2026-12-15 22:56:51 +08:00
+
+- Added a Batch / CMD syntax plugin to highlight Windows `.bat` and `.cmd` scripts (including comments, labels, strings, variables, commands, and operators) and automatically list them in Save dialogs, along with tests and updated documentation.

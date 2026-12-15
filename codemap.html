@@ -1178,7 +1178,7 @@
           <span>v26.12.15</span>
           <span class="meta-dot">Rust 2024 &amp; GPUI 0.3.0</span>
           <span class="meta-dot">23 Rust files (11,230 LOC)</span>
-          <span class="meta-dot">14 syntax + 4 theme plugins</span>
+          <span class="meta-dot">15 syntax + 4 theme plugins</span>
         </div>
       </div>
     </div>
@@ -1345,10 +1345,11 @@
 
       <div class="disclosure-stack">
         <details class="ref-details">
-          <summary>Bundled Syntax Plugins (14 TOML languages)</summary>
+          <summary>Bundled Syntax Plugins (15 TOML languages)</summary>
           <div class="details-body">
             Loaded from <code>plugins/syntax/*.toml</code> (adjacent to <code>oxidepad.exe</code>) and optionally overridden in <code>%LOCALAPPDATA%\OxidePad\plugins\syntax\</code>. Built-in <code>plain</code> cannot be overridden.
             <ul class="tag-cloud" role="list">
+              <li>batch.toml (Batch/CMD)</li>
               <li>cpp.toml (C/C++)</li>
               <li>css.toml (CSS)</li>
               <li>dockerfile.toml</li>
@@ -1792,13 +1793,13 @@
         {
           id: "plugins_syntax",
           title: "plugins/syntax/*.toml",
-          subtitle: "14 external language grammars",
-          meta: "14 TOML files · hot-reloadable",
+          subtitle: "15 external language grammars",
+          meta: "15 TOML files · hot-reloadable",
           layer: "ext",
           x: 50, y: 786, w: 290, h: 112,
           summary: "Declarative TOML syntax definitions shipped alongside oxidepad.exe and mirrored by build.rs. Users can edit them or drop custom grammars into %LOCALAPPDATA%\\OxidePad\\plugins\\syntax\\ without recompiling.",
           symbols: [
-            { name: "Bundled Languages", desc: "C/C++, CSS, Dockerfile, Go, HTML/XML, JSON, Markdown, Python, Rust, Shell/PowerShell, SQL, TOML/INI, JS/TS, YAML." },
+            { name: "Bundled Languages", desc: "Batch/CMD, C/C++, CSS, Dockerfile, Go, HTML/XML, JSON, Markdown, Python, Rust, Shell/PowerShell, SQL, TOML/INI, JS/TS, YAML." },
             { name: "Manifest Fields", desc: "id, name, extensions, line_comments, block_comment_start/end, and ordered [[rules]] regex entries." }
           ],
           notes: [
@@ -1848,7 +1849,7 @@
           symbols: [
             { name: "editor_tests.rs (259 LOC)", desc: "Undo/redo, CRLF, UTF-16 IME, Unicode find/replace, word-wrap fuzzing, close-confirmation rules." },
             { name: "storage_tests.rs (266 LOC)", desc: "Autosave/restore roundtrips, path-traversal blocking, crafted session clamping, external-edit detection." },
-            { name: "syntax_plugin_tests.rs & theme_plugin_tests.rs", desc: "Loads all 14 syntaxes & 4 themes with 0 warnings, long-line safety, Windows reserved filename guards." },
+            { name: "syntax_plugin_tests.rs & theme_plugin_tests.rs", desc: "Loads all 15 syntaxes & 4 themes with 0 warnings, long-line safety, Windows reserved filename guards." },
             { name: "Inline src/ui/ tests (12)", desc: "ScrollbarMetrics, TabScrollState hysteresis, FileDialogGuard, Windows COM warmup, modal helpers." }
           ],
           notes: [

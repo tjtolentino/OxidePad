@@ -10,7 +10,7 @@ OxidePad is a fast, minimal, GPU-accelerated tabbed notepad replacement built in
 
 - **GPU-Accelerated, Minimal UI**: Powered by Zed's GPUI framework for responsive rendering in a clean, distraction-free workspace.
 - **Flexible Tabbed Workspace**: Position tabs on the **Top**, **Left**, or **Right**, scroll overflowing tab bars via mouse wheel or arrow controls with a pinned `+` button and auto-scroll to the active tab, double-click empty tab-bar space to open a new tab, rename untitled scratch tabs inline (double-click, right-click, or `F2`), with recent-file history and closed-tab restoration.
-- **Plugin-Driven Syntax Highlighting**: All language definitions live externally in `plugins\syntax\*.toml` (14 languages included), populate the Save / Save As file-type list and default extension automatically, and can be extended or hot-reloaded without recompiling.
+- **Plugin-Driven Syntax Highlighting**: All language definitions live externally in `plugins\syntax\*.toml` (15 languages included), populate the Save / Save As file-type list and default extension automatically, and can be extended or hot-reloaded without recompiling.
 - **Plugin-Driven Color Themes**: Dark and light schemes load from `plugins\themes\*.toml` (includes Oxide Dark, Oxide Light, Nord, and Paper Light).
 - **Autosave & Session Restore**: Periodically saves open documents, untitled scratch tabs, and workspace preferences (font family, font size, layout, and theme) across restarts.
 
@@ -102,7 +102,7 @@ cargo build --release
 The self-contained production folder is `target\release\`, containing:
 
 - `target\release\oxidepad.exe` (single standalone executable)
-- `target\release\plugins\syntax\*.toml` (14 external syntax definitions)
+- `target\release\plugins\syntax\*.toml` (15 external syntax definitions)
 - `target\release\plugins\themes\*.toml` (4 external theme definitions)
 
 When distributing OxidePad, ship `oxidepad.exe` together with its adjacent `plugins\` folder (custom user `.toml` plugins in `%LOCALAPPDATA%\OxidePad\plugins\{syntax,themes}\` are also loaded automatically).

@@ -11,7 +11,7 @@ fn plain_registry_has_no_builtin_code_languages_until_plugins_load() {
     assert_eq!(reg.detect_syntax_id(Some(Path::new("src/main.rs"))), "plain");
 
     let count = reg.load_plugins_dir(Path::new("plugins/syntax"));
-    assert_eq!(count, 14, "expected all 14 bundled syntax TOML plugins to load");
+    assert_eq!(count, 15, "expected all 15 bundled syntax TOML plugins to load");
     assert!(
         reg.load_warnings.is_empty(),
         "unexpected plugin warnings: {:?}",
@@ -26,6 +26,8 @@ fn plain_registry_has_no_builtin_code_languages_until_plugins_load() {
     assert_eq!(reg.detect_syntax_id(Some(Path::new("query.sql"))), "sql");
     assert_eq!(reg.detect_syntax_id(Some(Path::new("server.go"))), "go");
     assert_eq!(reg.detect_syntax_id(Some(Path::new("Dockerfile"))), "dockerfile");
+    assert_eq!(reg.detect_syntax_id(Some(Path::new("build.bat"))), "batch");
+    assert_eq!(reg.detect_syntax_id(Some(Path::new("git-save.cmd"))), "batch");
 }
 
 #[test]
@@ -96,6 +98,11 @@ fn suggested_save_filename_uses_tab_name_and_selected_language_extension() {
         reg.suggested_save_filename("Untitled 1", "markdown"),
         "Untitled 1.md"
     );
+    assert_eq!(reg.suggested_save_filename("deploy", "batch"), "deploy.bat");
+    assert_eq!(
+        reg.suggested_save_filename("git-save.cmd", "batch"),
+        "git-save.cmd"
+    );
 
     // Does not double an extension that already matches the selected language.
     assert_eq!(
@@ -126,8 +133,8 @@ fn save_dialog_filters_include_all_plugin_languages_with_active_first() {
     reg.load_plugins_dir(Path::new("plugins/syntax"));
 
     let filters = reg.save_dialog_filters("python");
-    // 1 plain + 14 bundled plugins + 1 "All Files"
-    assert_eq!(filters.len(), 16);
+    // 1 plain + 15 bundled plugins + 1 "All Files"
+    assert_eq!(filters.len(), 17);
     assert_eq!(filters[0].name, "Python");
     assert_eq!(filters[0].extensions, vec!["py", "pyw", "pyi"]);
     assert_eq!(filters.last().unwrap().name, "All Files");
@@ -176,4 +183,60 @@ extensions = ["txt"]
     assert_eq!(spans.len(), 1);
     assert_eq!(spans[0].kind, TokenKind::Plain);
     assert!(in_comment);
+}
+
+#[test]
+fn batch_plugin_highlights_comments_labels_variables_and_commands() {
+    let mut reg = SyntaxRegistry::new_plain_only();
+    reg.load_plugins_dir(Path::new("plugins/syntax"));
+
+    let batch = reg.get("batch").expect("batch plugin loaded");
+    assert!(batch.is_external_plugin());
+    assert_eq!(batch.name(), "Batch / CMD");
+
+    // Line comments: ::, REM, and @rem (case-insensitive)
+    for comment_line in [
+        ":: double colon comment",
+        "  REM indented remark",
+        "@rem silent remark",
+    ] {
+        let (spans, _) = batch.highlight_line(comment_line, false);
+        assert_eq!(spans.len(), 1, "expected full-line comment for '{comment_line}'");
+        assert_eq!(spans[0].kind, TokenKind::Comment);
+    }
+
+    // Identifiers starting with "rem" must not be misclassified as REM comments.
+    let (rem_id_spans, _) = batch.highlight_line("remove_temp", false);
+    assert_eq!(rem_id_spans.len(), 1);
+    assert_eq!(rem_id_spans[0].kind, TokenKind::Plain);
+
+    // Label at start of line
+    let (label_spans, _) = batch.highlight_line(":deploy_step", false);
+    assert_eq!(label_spans.len(), 1);
+    assert_eq!(label_spans[0].kind, TokenKind::Heading);
+
+    // @echo off -> operator, built-in command, constant
+    let (echo_spans, _) = batch.highlight_line("@echo off", false);
+    assert!(echo_spans.iter().any(|s| s.kind == TokenKind::Operator && s.range == (0..1)));
+    assert!(echo_spans.iter().any(|s| s.kind == TokenKind::Function && s.range == (1..5)));
+    assert!(echo_spans.iter().any(|s| s.kind == TokenKind::Constant && s.range == (6..9)));
+
+    // Trailing backslash inside double-quoted Windows path must still close the string cleanly.
+    let path_line = r#"set "OUT=C:\Program Files\" && echo %OUT%"#;
+    let (path_spans, _) = batch.highlight_line(path_line, false);
+    assert!(path_spans.iter().any(|s| s.kind == TokenKind::Keyword && &path_line[s.range.clone()] == "set"));
+    assert!(
+        path_spans
+            .iter()
+            .any(|s| s.kind == TokenKind::String && &path_line[s.range.clone()] == r#""OUT=C:\Program Files\""#)
+    );
+    assert!(path_spans.iter().any(|s| s.kind == TokenKind::Attribute && &path_line[s.range.clone()] == "%OUT%"));
+
+    // Parameters, delayed expansion, FOR variables, redirection, and numbers
+    let complex = "for %%i in (%~dp0) do echo !COUNT! 2>&1";
+    let (complex_spans, _) = batch.highlight_line(complex, false);
+    assert!(complex_spans.iter().any(|s| s.kind == TokenKind::Attribute && &complex[s.range.clone()] == "%%i"));
+    assert!(complex_spans.iter().any(|s| s.kind == TokenKind::Attribute && &complex[s.range.clone()] == "%~dp0"));
+    assert!(complex_spans.iter().any(|s| s.kind == TokenKind::Attribute && &complex[s.range.clone()] == "!COUNT!"));
+    assert!(complex_spans.iter().any(|s| s.kind == TokenKind::Operator && &complex[s.range.clone()] == "2>&1"));
 }

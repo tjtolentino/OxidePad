@@ -1,0 +1,55 @@
+id = "batch"
+name = "Batch / CMD"
+extensions = ["bat", "cmd"]
+
+[[rules]]
+pattern = '^\s*::.*$'
+token = "comment"
+
+[[rules]]
+pattern = '^\s*@?(?i:rem)(?:[\s.,;=/+].*|$)'
+token = "comment"
+
+[[rules]]
+pattern = '^\s*:[a-zA-Z0-9_.-]+'
+token = "heading"
+
+[[rules]]
+pattern = '"[^"]*"'
+token = "string"
+
+[[rules]]
+pattern = '%[a-zA-Z_][a-zA-Z0-9_.()-]*(?::[^%\r\n]*)?%'
+token = "attribute"
+
+[[rules]]
+pattern = '![a-zA-Z_][a-zA-Z0-9_.()-]*(?::[^!\r\n]*)?!'
+token = "attribute"
+
+[[rules]]
+pattern = '%%(?:~[fdpnxsatz]*(?:\$[a-zA-Z0-9_]+:)?)?[a-zA-Z]'
+token = "attribute"
+
+[[rules]]
+pattern = '%(?:~[fdpnxsatz]*(?:\$[a-zA-Z0-9_]+:)?)?[0-9*]'
+token = "attribute"
+
+[[rules]]
+pattern = '(?i)(?:if|else|for|in|do|goto|call|exit|set|setlocal|endlocal|shift|not|exist|defined|errorlevel|cmdextversion|equ|neq|lss|leq|gtr|geq)\b'
+token = "keyword"
+
+[[rules]]
+pattern = '(?i)(?:echo|cls|cd|chdir|md|mkdir|rd|rmdir|dir|copy|xcopy|robocopy|move|del|erase|ren|rename|type|more|find|findstr|sort|tree|pushd|popd|path|prompt|title|color|mode|date|time|ver|vol|label|assoc|ftype|start|pause|timeout|choice|where|attrib|mklink|chcp|verify|fc|clip|cmd|setx)\b'
+token = "function"
+
+[[rules]]
+pattern = '(?i)(?:on|off|nul|con|prn|aux|true|false|eof|enabledelayedexpansion|disabledelayedexpansion|enableextensions|disableextensions)\b'
+token = "constant"
+
+[[rules]]
+pattern = '(?:[0-9]>&[0-9]|[0-9]?>>?|<<?|\|\||&&|[|&^@=+\-*/<>])'
+token = "operator"
+
+[[rules]]
+pattern = '(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b'
+token = "number"
