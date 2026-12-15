@@ -1,3 +1,5 @@
+# OXIDEPAD CHANGE HISTORY
+
 ## 2026-12-15 17:28:34 +08:00
 
 - Enforced a single active native file dialog instance via `FileDialogGuard` and parented `rfd::AsyncFileDialog` for Open File.
