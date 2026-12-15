@@ -13,3 +13,7 @@
 ## 2026-12-15 17:57:41 +08:00
 
 - Updated `package.ps1` archive naming to always use `oxidepad_YYMMDD<a-z>.zip` (without dots in the date and always appending an `a`–`z` suffix, e.g., `oxidepad_261215a.zip`, `oxidepad_261215b.zip`).
+
+## 2026-12-15 19:19:10 +08:00
+
+- Added a standalone, interactive `codemap.html` visual diagram of the OxidePad codebase with clickable module details, guided workflow traces, live search, light/dark themes, and a searchable file directory to make the project easy for newcomers to explore.

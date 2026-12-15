@@ -1,0 +1,2617 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    // Prevent flash of un-themed content by restoring any saved color-scheme override before first paint.
+    try {
+      const savedScheme = localStorage.getItem("color-scheme");
+      if (savedScheme === "light" || savedScheme === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = savedScheme;
+      }
+    } catch {
+      // Ignore storage access errors in restricted browsing contexts.
+    }
+  </script>
+  <title>OxidePad Code Map | Architecture &amp; Module Diagram</title>
+  <style>
+    /* =========================================================================
+       1. Design Tokens (Mirrored directly from plugins/themes/oxide-*.toml)
+       ========================================================================= */
+    :root {
+      /* Raw light tokens (Oxide Light) */
+      --bg-app-light: #f3f5f8;
+      --bg-toolbar-light: #f6f7fa;
+      --bg-surface-light: #ffffff;
+      --bg-subtle-light: #edeff4;
+      --bg-hover-light: #e7ecf5;
+      --border-light: #d0d7e3;
+      --border-subtle-light: #e2e7f0;
+      --text-primary-light: #1e2430;
+      --text-secondary-light: #4a5466;
+      --text-muted-light: #636e82;
+      --accent-light: #2468d8;
+      --accent-soft-light: #2468d81c;
+      --layer-entry-light: #7c3aed;
+      --layer-ui-light: #1d5fd1;
+      --layer-canvas-light: #0d7a6f;
+      --layer-core-light: #b85614;
+      --layer-ext-light: #257942;
+      --edge-muted-light: #9aa5b8;
+      --scrollbar-track-light: #e7ebf2;
+      --scrollbar-thumb-light: #6b768a;
+      --shadow-light: 0 2px 10px rgba(24, 36, 58, 0.08);
+
+      /* Raw dark tokens (Oxide Dark) */
+      --bg-app-dark: #131519;
+      --bg-toolbar-dark: #171a20;
+      --bg-surface-dark: #1c2027;
+      --bg-subtle-dark: #15181e;
+      --bg-hover-dark: #252b36;
+      --border-dark: #2f3644;
+      --border-subtle-dark: #232833;
+      --text-primary-dark: #e4e8ef;
+      --text-secondary-dark: #a6b0c0;
+      --text-muted-dark: #8893a6;
+      --accent-dark: #5b9dff;
+      --accent-soft-dark: #5b9dff28;
+      --layer-entry-dark: #c68dff;
+      --layer-ui-dark: #6caaff;
+      --layer-canvas-dark: #63c7b8;
+      --layer-core-dark: #f0a668;
+      --layer-ext-dark: #98d17c;
+      --edge-muted-dark: #525c70;
+      --scrollbar-track-dark: #161920;
+      --scrollbar-thumb-dark: #748096;
+      --shadow-dark: 0 4px 16px rgba(0, 0, 0, 0.35);
+
+      /* Semantic defaults (light fallback for browsers without light-dark()) */
+      --bg-app: var(--bg-app-light);
+      --bg-toolbar: var(--bg-toolbar-light);
+      --bg-surface: var(--bg-surface-light);
+      --bg-subtle: var(--bg-subtle-light);
+      --bg-hover: var(--bg-hover-light);
+      --border: var(--border-light);
+      --border-subtle: var(--border-subtle-light);
+      --text-primary: var(--text-primary-light);
+      --text-secondary: var(--text-secondary-light);
+      --text-muted: var(--text-muted-light);
+      --accent: var(--accent-light);
+      --accent-soft: var(--accent-soft-light);
+      --layer-entry: var(--layer-entry-light);
+      --layer-ui: var(--layer-ui-light);
+      --layer-canvas: var(--layer-canvas-light);
+      --layer-core: var(--layer-core-light);
+      --layer-ext: var(--layer-ext-light);
+      --edge-muted: var(--edge-muted-light);
+      --scrollbar-track: var(--scrollbar-track-light);
+      --scrollbar-thumb: var(--scrollbar-thumb-light);
+      --shadow: var(--shadow-light);
+
+      /* Typography & layout tokens */
+      --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, "Cascadia Code", Consolas, Menlo, monospace;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+
+      /* Mandatory base color-scheme follows OS unless overridden by <meta> */
+      color-scheme: light dark;
+      accent-color: var(--accent);
+    }
+
+    /* Map <meta name="color-scheme"> override back to CSS color-scheme */
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) {
+      color-scheme: dark;
+    }
+    :root:has(> head > meta[name="color-scheme"][content="light"]) {
+      color-scheme: light;
+    }
+
+    /* Fallback for older browsers without light-dark() */
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg-app: var(--bg-app-dark);
+        --bg-toolbar: var(--bg-toolbar-dark);
+        --bg-surface: var(--bg-surface-dark);
+        --bg-subtle: var(--bg-subtle-dark);
+        --bg-hover: var(--bg-hover-dark);
+        --border: var(--border-dark);
+        --border-subtle: var(--border-subtle-dark);
+        --text-primary: var(--text-primary-dark);
+        --text-secondary: var(--text-secondary-dark);
+        --text-muted: var(--text-muted-dark);
+        --accent: var(--accent-dark);
+        --accent-soft: var(--accent-soft-dark);
+        --layer-entry: var(--layer-entry-dark);
+        --layer-ui: var(--layer-ui-dark);
+        --layer-canvas: var(--layer-canvas-dark);
+        --layer-core: var(--layer-core-dark);
+        --layer-ext: var(--layer-ext-dark);
+        --edge-muted: var(--edge-muted-dark);
+        --scrollbar-track: var(--scrollbar-track-dark);
+        --scrollbar-thumb: var(--scrollbar-thumb-dark);
+        --shadow: var(--shadow-dark);
+      }
+    }
+
+    /* Modern light-dark() automatically tracks :root color-scheme & manual override */
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg-app: light-dark(var(--bg-app-light), var(--bg-app-dark));
+        --bg-toolbar: light-dark(var(--bg-toolbar-light), var(--bg-toolbar-dark));
+        --bg-surface: light-dark(var(--bg-surface-light), var(--bg-surface-dark));
+        --bg-subtle: light-dark(var(--bg-subtle-light), var(--bg-subtle-dark));
+        --bg-hover: light-dark(var(--bg-hover-light), var(--bg-hover-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --border-subtle: light-dark(var(--border-subtle-light), var(--border-subtle-dark));
+        --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
+        --text-secondary: light-dark(var(--text-secondary-light), var(--text-secondary-dark));
+        --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --accent-soft: light-dark(var(--accent-soft-light), var(--accent-soft-dark));
+        --layer-entry: light-dark(var(--layer-entry-light), var(--layer-entry-dark));
+        --layer-ui: light-dark(var(--layer-ui-light), var(--layer-ui-dark));
+        --layer-canvas: light-dark(var(--layer-canvas-light), var(--layer-canvas-dark));
+        --layer-core: light-dark(var(--layer-core-light), var(--layer-core-dark));
+        --layer-ext: light-dark(var(--layer-ext-light), var(--layer-ext-dark));
+        --edge-muted: light-dark(var(--edge-muted-light), var(--edge-muted-dark));
+        --scrollbar-track: light-dark(var(--scrollbar-track-light), var(--scrollbar-track-dark));
+        --scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
+        --shadow: light-dark(var(--shadow-light), var(--shadow-dark));
+      }
+    }
+
+    /* =========================================================================
+       2. Base Reset, Scrollbars & Accessibility Utilities
+       ========================================================================= */
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg-app);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 0.9375rem;
+      line-height: 1.5;
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .scroller {
+      scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+      scrollbar-width: thin;
+    }
+
+    /* Legacy WebKit/Blink fallback guarded so it never conflicts with standard properties */
+    @supports not (scrollbar-color: auto) {
+      .scroller {
+        scrollbar-width: auto;
+      }
+      .scroller::-webkit-scrollbar {
+        width: 10px;
+        height: 10px;
+      }
+      .scroller::-webkit-scrollbar-thumb {
+        background: var(--scrollbar-thumb);
+        border-radius: 5px;
+      }
+      .scroller::-webkit-scrollbar-track {
+        background: var(--scrollbar-track);
+      }
+    }
+
+    /* Visually hidden utility (accessible to screen readers; visible on focus for skip links) */
+    .visually-hidden:where(:not(:focus-within, :active)) {
+      position: absolute !important;
+      clip-path: inset(50%) !important;
+      overflow: hidden !important;
+      width: 1px !important;
+      height: 1px !important;
+      margin: -1px !important;
+      padding: 0 !important;
+      border: 0 !important;
+      white-space: nowrap !important;
+    }
+
+    .skip-link {
+      position: fixed;
+      top: 10px;
+      left: 10px;
+      z-index: 1000;
+      padding: 8px 14px;
+      border-radius: var(--radius-sm);
+      background: var(--accent);
+      color: #ffffff;
+      font-weight: 600;
+      text-decoration: none;
+    }
+
+    /* High-contrast focus rings across interactive elements */
+    :where(a, button, input, summary, [tabindex]):focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.85em;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-subtle);
+      padding: 0.1em 0.35em;
+      border-radius: 4px;
+    }
+
+    /* =========================================================================
+       3. Theme Toggle Visibility (CSS-driven, stays accurate without JS)
+       ========================================================================= */
+    .theme-option-light { display: none; }
+    .theme-option-dark { display: inline-flex; align-items: center; gap: 6px; }
+
+    /* When OS is dark and meta is system ("light dark"), show "Switch to light" */
+    @media (prefers-color-scheme: dark) {
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-option-dark {
+        display: none;
+      }
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-option-light {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+    }
+
+    /* Explicit dark override always shows "Switch to light" */
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-option-dark {
+      display: none;
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-option-light {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* Explicit light override always shows "Switch to dark" */
+    :root:has(> head > meta[name="color-scheme"][content="light"]) .theme-option-light {
+      display: none;
+    }
+    :root:has(> head > meta[name="color-scheme"][content="light"]) .theme-option-dark {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* =========================================================================
+       4. Top Header & Controls
+       ========================================================================= */
+    .site-header {
+      background: var(--bg-toolbar);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px 18px;
+      position: sticky;
+      top: 0;
+      z-index: 30;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .brand-icon {
+      width: 34px;
+      height: 34px;
+      flex-shrink: 0;
+      border-radius: 8px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: grid;
+      place-items: center;
+      border: 1px solid var(--border);
+    }
+
+    .brand-title-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      line-height: 1.2;
+    }
+
+    .brand-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+    }
+
+    .meta-dot::before {
+      content: "·";
+      margin-right: 6px;
+      color: var(--text-muted);
+    }
+
+    .header-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .search-box {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 0 10px;
+      min-block-size: 36px;
+    }
+
+    .search-box:focus-within {
+      border-color: var(--accent);
+    }
+
+    .search-box input {
+      border: 0;
+      background: transparent;
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 0.875rem;
+      width: clamp(160px, 22vw, 260px);
+      padding: 6px 0;
+    }
+
+    .search-box input:focus {
+      outline: none;
+    }
+
+    .search-box input::placeholder {
+      color: var(--text-muted);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-block-size: 36px;
+      min-inline-size: 36px;
+      padding: 6px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 0.84rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 120ms ease, border-color 120ms ease;
+    }
+
+    .btn:hover {
+      background: var(--bg-hover);
+      border-color: var(--accent);
+    }
+
+    .btn-sm {
+      min-block-size: 30px;
+      min-inline-size: 30px;
+      padding: 4px 10px;
+      font-size: 0.8rem;
+    }
+
+    /* =========================================================================
+       5. Flow Navigation Bar
+       ========================================================================= */
+    .flow-bar {
+      background: var(--bg-subtle);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .flow-bar-label {
+      font-size: 0.78rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      margin-right: 4px;
+    }
+
+    .flow-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .flow-pill {
+      min-block-size: 32px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      font: inherit;
+      font-size: 0.82rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+
+    .flow-pill:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    .flow-pill[aria-pressed="true"] {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    /* =========================================================================
+       6. Main Workspace Grid (Diagram + Inspector)
+       ========================================================================= */
+    main {
+      flex: 1;
+      width: 100%;
+      max-width: 1680px;
+      margin: 0 auto;
+      padding: 16px 20px 32px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .flow-banner {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: var(--radius-md);
+      padding: 12px 16px;
+      box-shadow: var(--shadow);
+    }
+
+    .flow-banner[hidden] {
+      display: none;
+    }
+
+    .flow-banner-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+
+    .flow-banner h2 {
+      margin: 0;
+      font-size: 0.98rem;
+    }
+
+    .flow-steps {
+      margin: 0;
+      padding-left: 20px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 6px 20px;
+      font-size: 0.84rem;
+      color: var(--text-secondary);
+    }
+
+    .flow-steps li strong {
+      color: var(--text-primary);
+    }
+
+    .workspace-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 390px;
+      gap: 16px;
+      align-items: start;
+    }
+
+    @media (max-width: 1120px) {
+      .workspace-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    /* =========================================================================
+       7. Diagram Card & Interactive SVG Styling
+       ========================================================================= */
+    .diagram-card {
+      margin: 0;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .diagram-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      background: var(--bg-toolbar);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .legend-swatch {
+      width: 11px;
+      height: 11px;
+      border-radius: 3px;
+      border: 1px solid transparent;
+    }
+
+    .swatch-entry { background: var(--layer-entry); }
+    .swatch-ui { background: var(--layer-ui); }
+    .swatch-canvas { background: var(--layer-canvas); }
+    .swatch-core { background: var(--layer-core); }
+    .swatch-ext { background: var(--layer-ext); }
+
+    .zoom-controls {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .zoom-readout {
+      min-width: 46px;
+      text-align: center;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+    }
+
+    .diagram-viewport {
+      position: relative;
+      background:
+        radial-gradient(circle at 1px 1px, var(--border-subtle) 1px, transparent 0) 0 0 / 22px 22px,
+        var(--bg-subtle);
+      height: clamp(500px, 68vh, 780px);
+      overflow: hidden;
+      cursor: grab;
+      /* Scope touch-action: none strictly to the interactive pan/zoom canvas */
+      touch-action: none;
+    }
+
+    .diagram-viewport.is-dragging {
+      cursor: grabbing;
+    }
+
+    .diagram-svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+      user-select: none;
+    }
+
+    .diagram-caption {
+      padding: 10px 14px;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      background: var(--bg-toolbar);
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    /* SVG Swimlanes */
+    .swimlane-rect {
+      fill: var(--bg-surface);
+      fill-opacity: 0.72;
+      stroke: var(--border);
+      stroke-width: 1.25;
+      stroke-dasharray: 5 4;
+      rx: 12;
+    }
+
+    .swimlane-title {
+      fill: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+    }
+
+    /* SVG Edges */
+    .edge-path {
+      fill: none;
+      stroke: var(--edge-muted);
+      stroke-width: 1.5;
+      opacity: 0.42;
+      transition: opacity 150ms ease, stroke-width 150ms ease, stroke 150ms ease;
+    }
+
+    .edge-path.is-dimmed {
+      opacity: 0.1;
+    }
+
+    .edge-path.is-highlighted {
+      stroke: var(--accent);
+      stroke-width: 2.6;
+      opacity: 0.96;
+    }
+
+    .edge-path.is-flow-active {
+      stroke: var(--accent);
+      stroke-width: 2.8;
+      opacity: 0.98;
+      stroke-dasharray: 8 5;
+      animation: flowDash 1.2s linear infinite;
+    }
+
+    @keyframes flowDash {
+      from { stroke-dashoffset: 26; }
+      to { stroke-dashoffset: 0; }
+    }
+
+    .edge-label-bg {
+      fill: var(--bg-surface);
+      stroke: var(--border);
+      stroke-width: 1;
+      rx: 4;
+      opacity: 0;
+      transition: opacity 150ms ease;
+    }
+
+    .edge-label-text {
+      fill: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 10.5px;
+      font-weight: 600;
+      text-anchor: middle;
+      dominant-baseline: central;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 150ms ease;
+    }
+
+    .edge-group.show-label .edge-label-bg,
+    .edge-group.show-label .edge-label-text {
+      opacity: 1;
+    }
+
+    /* SVG Nodes */
+    .node-group {
+      cursor: pointer;
+      transition: opacity 150ms ease;
+    }
+
+    .node-group:focus-visible .node-card {
+      stroke: var(--accent);
+      stroke-width: 3;
+    }
+
+    .node-group.is-dimmed {
+      opacity: 0.24;
+    }
+
+    .node-card {
+      fill: var(--bg-surface);
+      stroke: var(--border);
+      stroke-width: 1.5;
+      rx: 9;
+      transition: stroke 140ms ease, stroke-width 140ms ease, fill 140ms ease;
+    }
+
+    .node-group:hover .node-card {
+      stroke: var(--accent);
+      stroke-width: 2;
+    }
+
+    .node-group.is-selected .node-card {
+      stroke: var(--accent);
+      stroke-width: 2.8;
+      fill: var(--bg-hover);
+    }
+
+    .node-group.is-neighbor .node-card {
+      stroke: var(--text-secondary);
+      stroke-width: 2;
+    }
+
+    .node-group.is-search-hit .node-card {
+      stroke: var(--layer-core);
+      stroke-width: 2.6;
+    }
+
+    .node-accent-bar {
+      rx: 3;
+    }
+
+    .node-title {
+      fill: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 700;
+    }
+
+    .node-subtitle {
+      fill: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 11px;
+    }
+
+    .node-meta {
+      fill: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 10px;
+    }
+
+    .node-step-badge-bg {
+      fill: var(--accent);
+    }
+
+    .node-step-badge-text {
+      fill: #ffffff;
+      font-family: var(--font-sans);
+      font-size: 11px;
+      font-weight: 700;
+      text-anchor: middle;
+      dominant-baseline: central;
+    }
+
+    /* =========================================================================
+       8. Module Inspector Aside
+       ========================================================================= */
+    .inspector {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow);
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      max-height: clamp(560px, 76vh, 840px);
+      overflow-y: auto;
+    }
+
+    .inspector-header {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      border-bottom: 1px solid var(--border-subtle);
+      padding-bottom: 12px;
+    }
+
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .layer-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--layer-color, var(--border));
+      color: var(--text-primary);
+    }
+
+    .loc-badge {
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: var(--text-muted);
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .inspector h2 {
+      margin: 0;
+      font-size: 1.08rem;
+      font-family: var(--font-mono);
+      word-break: break-word;
+    }
+
+    .inspector-summary {
+      margin: 0;
+      font-size: 0.9rem;
+      color: var(--text-secondary);
+    }
+
+    .inspector-section h3 {
+      margin: 0 0 8px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+
+    .symbol-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .symbol-item {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 7px 10px;
+      font-size: 0.83rem;
+    }
+
+    .symbol-item code {
+      background: transparent;
+      border: 0;
+      padding: 0;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .symbol-item p {
+      margin: 3px 0 0;
+      color: var(--text-secondary);
+      font-size: 0.8rem;
+    }
+
+    .link-chip-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .link-chip {
+      min-block-size: 30px;
+      padding: 4px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: border-color 120ms ease, background-color 120ms ease;
+    }
+
+    .link-chip:hover {
+      border-color: var(--accent);
+      background: var(--bg-hover);
+    }
+
+    .link-chip-rel {
+      font-family: var(--font-sans);
+      font-size: 0.72rem;
+      color: var(--text-muted);
+    }
+
+    .note-list {
+      margin: 0;
+      padding-left: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 0.83rem;
+      color: var(--text-secondary);
+    }
+
+    /* =========================================================================
+       9. Accessible Directory Table & Collapsible Reference Panels
+       ========================================================================= */
+    .reference-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow);
+      padding: 18px 20px;
+    }
+
+    .card h2 {
+      margin: 0 0 6px;
+      font-size: 1.05rem;
+    }
+
+    .card-lead {
+      margin: 0 0 14px;
+      font-size: 0.88rem;
+      color: var(--text-secondary);
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.86rem;
+      text-align: left;
+    }
+
+    caption {
+      text-align: left;
+      padding: 10px 12px;
+      font-size: 0.82rem;
+      color: var(--text-muted);
+      background: var(--bg-toolbar);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    th, td {
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      vertical-align: top;
+    }
+
+    th {
+      background: var(--bg-subtle);
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    tbody tr:hover {
+      background: var(--bg-hover);
+    }
+
+    tbody tr.is-selected-row {
+      background: var(--accent-soft);
+    }
+
+    .row-select-btn {
+      min-block-size: 28px;
+      padding: 3px 8px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+      color: var(--accent);
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .row-select-btn:hover {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .disclosure-stack {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 14px;
+    }
+
+    details.ref-details {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+
+    details.ref-details summary {
+      padding: 13px 16px;
+      font-weight: 600;
+      font-size: 0.92rem;
+      cursor: pointer;
+      background: var(--bg-toolbar);
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    details.ref-details summary::-webkit-details-marker {
+      display: none;
+    }
+
+    details.ref-details summary::after {
+      content: "+";
+      font-family: var(--font-mono);
+      font-size: 1rem;
+      color: var(--text-muted);
+    }
+
+    details.ref-details[open] summary::after {
+      content: "−";
+    }
+
+    details.ref-details[open] summary {
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .details-body {
+      padding: 14px 16px;
+      font-size: 0.85rem;
+      color: var(--text-secondary);
+    }
+
+    .details-body ul {
+      margin: 0;
+      padding-left: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .tag-cloud {
+      list-style: none;
+      margin: 8px 0 0;
+      padding: 0;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .tag-cloud li {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      padding: 3px 8px;
+      border-radius: 5px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+    }
+
+    .site-footer {
+      border-top: 1px solid var(--border);
+      background: var(--bg-toolbar);
+      padding: 14px 20px;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px 16px;
+    }
+
+    /* Respect reduced-motion preferences */
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+
+    /* Ensure larger touch targets on coarse pointers */
+    @media (pointer: coarse) {
+      .btn, .flow-pill, .link-chip, .row-select-btn {
+        min-block-size: 44px;
+        min-inline-size: 44px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="brand">
+      <div class="brand-icon" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"
+            d="M5 1C4.65482 1 4.375 1.27982 4.375 1.625V2.25H4C3.17157 2.25 2.5 2.92157 2.5 3.75V13C2.5 13.8284 3.17157 14.5 4 14.5H12C12.8284 14.5 13.5 13.8284 13.5 13V3.75C13.5 2.92157 12.8284 2.25 12 2.25H11.625V1.625C11.625 1.27982 11.3452 1 11 1C10.6548 1 10.375 1.27982 10.375 1.625V2.25H8.625V1.625C8.625 1.27982 8.34518 1 8 1C7.65482 1 7.375 1.27982 7.375 1.625V2.25H5.625V1.625C5.625 1.27982 5.34518 1 5 1ZM4.75 6.25C4.33579 6.25 4 6.58579 4 7C4 7.41421 4.33579 7.75 4.75 7.75H11.25C11.6642 7.75 12 7.41421 12 7C12 6.58579 11.6642 6.25 11.25 6.25H4.75ZM4.75 9C4.33579 9 4 9.33579 4 9.75C4 10.1642 4.33579 10.5 4.75 10.5H11.25C11.6642 10.5 12 10.1642 12 9.75C12 9.33579 11.6642 9 11.25 9H4.75ZM4.75 11.75C4.33579 11.75 4 12.0858 4 12.5C4 12.9142 4.33579 13.25 4.75 13.25H9.25C9.66421 13.25 10 12.9142 10 12.5C10 12.0858 9.66421 11.75 9.25 11.75H4.75Z"/>
+        </svg>
+      </div>
+      <div class="brand-title-wrap">
+        <h1 id="main-content" tabindex="-1">OxidePad Code Map</h1>
+        <div class="brand-meta">
+          <span>v26.12.15</span>
+          <span class="meta-dot">Rust 2024 &amp; GPUI 0.3.0</span>
+          <span class="meta-dot">23 Rust files (11,230 LOC)</span>
+          <span class="meta-dot">14 syntax + 4 theme plugins</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="header-actions">
+      <search>
+        <div class="search-box">
+          <label for="module-search" class="visually-hidden">Search modules, files, or symbols</label>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="11" cy="11" r="7"></circle>
+            <path d="M20 20l-3.5-3.5"></path>
+          </svg>
+          <input id="module-search" type="search" placeholder="Filter modules or symbols…">
+        </div>
+      </search>
+
+      <button type="button" id="theme-toggle" class="btn">
+        <span class="theme-option-dark">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"></path>
+          </svg>
+          <span>Dark</span>
+          <span class="visually-hidden">Switch to dark theme</span>
+        </span>
+        <span class="theme-option-light">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path>
+          </svg>
+          <span>Light</span>
+          <span class="visually-hidden">Switch to light theme</span>
+        </span>
+      </button>
+    </div>
+  </header>
+
+  <nav class="flow-bar" aria-label="Architecture flows">
+    <span class="flow-bar-label">Trace Flow:</span>
+    <ul class="flow-list" role="list" id="flow-pills">
+      <li><button type="button" class="flow-pill" data-flow="all" aria-pressed="true">All Modules</button></li>
+      <li><button type="button" class="flow-pill" data-flow="startup" aria-pressed="false">1. Startup &amp; Bootstrap</button></li>
+      <li><button type="button" class="flow-pill" data-flow="edit-render" aria-pressed="false">2. Edit &amp; GPU Render Loop</button></li>
+      <li><button type="button" class="flow-pill" data-flow="autosave" aria-pressed="false">3. Autosave &amp; Recovery</button></li>
+      <li><button type="button" class="flow-pill" data-flow="plugins" aria-pressed="false">4. Plugins &amp; Hot Reload</button></li>
+      <li><button type="button" class="flow-pill" data-flow="overlays" aria-pressed="false">5. UI Chrome &amp; Overlays</button></li>
+    </ul>
+  </nav>
+
+  <!-- Single centralized polite status region for screen-reader announcements -->
+  <div id="live-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+
+  <main>
+    <section id="flow-banner" class="flow-banner" hidden>
+      <div class="flow-banner-header">
+        <h2 id="flow-banner-title">Flow Walkthrough</h2>
+        <button type="button" id="flow-clear-btn" class="btn btn-sm">Show All Modules</button>
+      </div>
+      <ol id="flow-banner-steps" class="flow-steps"></ol>
+    </section>
+
+    <div class="workspace-grid">
+      <figure class="diagram-card">
+        <div class="diagram-toolbar">
+          <div class="legend" role="group" aria-label="Architecture layer color key">
+            <span class="legend-item"><span class="legend-swatch swatch-entry"></span>Entry &amp; Build</span>
+            <span class="legend-item"><span class="legend-swatch swatch-ui"></span>UI Chrome</span>
+            <span class="legend-item"><span class="legend-swatch swatch-canvas"></span>GPU Editor Canvas</span>
+            <span class="legend-item"><span class="legend-swatch swatch-core"></span>Headless Core (lib)</span>
+            <span class="legend-item"><span class="legend-swatch swatch-ext"></span>Plugins, Assets &amp; Tests</span>
+          </div>
+
+          <div class="zoom-controls" role="group" aria-label="Diagram zoom controls">
+            <button type="button" id="zoom-out" class="btn btn-sm" aria-label="Zoom out diagram">−</button>
+            <span id="zoom-readout" class="zoom-readout">100%</span>
+            <button type="button" id="zoom-in" class="btn btn-sm" aria-label="Zoom in diagram">+</button>
+            <button type="button" id="zoom-reset" class="btn btn-sm">Reset View</button>
+          </div>
+        </div>
+
+        <div id="diagram-viewport" class="diagram-viewport">
+          <svg id="codemap-svg" class="diagram-svg" viewBox="0 0 1320 960" role="img" aria-labelledby="diagram-svg-title diagram-svg-desc">
+            <title id="diagram-svg-title">OxidePad Codebase Architecture Diagram</title>
+            <desc id="diagram-svg-desc">
+              Layered module diagram of OxidePad showing Entry &amp; Dispatch (main.rs, actions.rs, lib.rs, build.rs),
+              UI Shell &amp; Chrome (OxideWorkspace, menu_bar, tab_bar, find_bar, status_bar, mini_input, context_menu, modals),
+              GPU Editor Canvas (editor_view.rs), Headless Core Engines (editor document/history, syntax registry/engine, theme, storage session),
+              and External Plugins, Assets, and Integration Tests.
+            </desc>
+            <defs>
+              <marker id="arrow-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--edge-muted)"></path>
+              </marker>
+              <marker id="arrow-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--accent)"></path>
+              </marker>
+            </defs>
+            <g id="svg-pan-zoom-layer">
+              <g id="svg-swimlanes"></g>
+              <g id="svg-edges"></g>
+              <g id="svg-nodes"></g>
+            </g>
+          </svg>
+        </div>
+
+        <figcaption class="diagram-caption">
+          Click or press <kbd>Enter</kbd> on any module box to inspect its structs, functions, and dependencies.
+          Drag the canvas to pan, or hold <kbd>Ctrl</kbd> + scroll (or use + / −) to zoom. A full keyboard-navigable table appears below.
+        </figcaption>
+      </figure>
+
+      <aside class="inspector scroller" aria-label="Module inspector">
+        <div class="inspector-header">
+          <div class="badge-row">
+            <span id="insp-layer" class="layer-badge">UI Chrome</span>
+            <span id="insp-loc" class="loc-badge">2,220 lines</span>
+          </div>
+          <h2 id="insp-title">src/ui/workspace.rs</h2>
+          <p id="insp-summary" class="inspector-summary"></p>
+        </div>
+
+        <section class="inspector-section">
+          <h3>Key Types &amp; Functions</h3>
+          <ul id="insp-symbols" class="symbol-list" role="list"></ul>
+        </section>
+
+        <section class="inspector-section">
+          <h3>Depends On (Outgoing)</h3>
+          <ul id="insp-outgoing" class="link-chip-list" role="list"></ul>
+        </section>
+
+        <section class="inspector-section">
+          <h3>Used By (Incoming)</h3>
+          <ul id="insp-incoming" class="link-chip-list" role="list"></ul>
+        </section>
+
+        <section class="inspector-section">
+          <h3>Design Notes &amp; Invariants</h3>
+          <ul id="insp-notes" class="note-list"></ul>
+        </section>
+      </aside>
+    </div>
+
+    <section class="reference-grid" aria-labelledby="directory-heading">
+      <div class="card">
+        <h2 id="directory-heading">Complete Module &amp; File Directory</h2>
+        <p class="card-lead">
+          Structured index of every component in the diagram. Selecting any module highlights it and its dependencies above.
+        </p>
+        <div class="table-wrap scroller">
+          <table>
+            <caption>OxidePad modules, source paths, architectural layers, line counts, and responsibilities</caption>
+            <thead>
+              <tr>
+                <th scope="col">Module</th>
+                <th scope="col">Layer</th>
+                <th scope="col">Size</th>
+                <th scope="col">Primary Responsibility</th>
+              </tr>
+            </thead>
+            <tbody id="directory-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="disclosure-stack">
+        <details class="ref-details">
+          <summary>Bundled Syntax Plugins (14 TOML languages)</summary>
+          <div class="details-body">
+            Loaded from <code>plugins/syntax/*.toml</code> (adjacent to <code>oxidepad.exe</code>) and optionally overridden in <code>%LOCALAPPDATA%\OxidePad\plugins\syntax\</code>. Built-in <code>plain</code> cannot be overridden.
+            <ul class="tag-cloud" role="list">
+              <li>cpp.toml (C/C++)</li>
+              <li>css.toml (CSS)</li>
+              <li>dockerfile.toml</li>
+              <li>go.toml (Go)</li>
+              <li>html.toml (HTML/XML)</li>
+              <li>json.toml (JSON)</li>
+              <li>markdown.toml</li>
+              <li>python.toml</li>
+              <li>rust.toml (Rust)</li>
+              <li>shell.toml (Bash/PS1)</li>
+              <li>sql.toml (SQL)</li>
+              <li>toml.toml (TOML/INI)</li>
+              <li>typescript.toml (JS/TS)</li>
+              <li>yaml.toml (YAML)</li>
+            </ul>
+          </div>
+        </details>
+
+        <details class="ref-details">
+          <summary>Bundled Theme Plugins (4 TOML palettes)</summary>
+          <div class="details-body">
+            Loaded from <code>plugins/themes/*.toml</code> with 22 UI colors and 11 syntax colors (<code>#RRGGBB</code> or <code>#RRGGBBAA</code>):
+            <ul>
+              <li><strong>Oxide Dark</strong> (<code>oxide-dark</code>, default dark) — Deep slate canvas <code>#181b21</code>, blue accent <code>#5b9dff</code>.</li>
+              <li><strong>Oxide Light</strong> (<code>oxide-light</code>, light) — Crisp white editor <code>#ffffff</code>, cobalt accent <code>#2468d8</code>.</li>
+              <li><strong>Nord</strong> (<code>nord</code>, dark) — Arctic polar slate <code>#2e3440</code>, frost accent <code>#88c0d0</code>.</li>
+              <li><strong>Paper Light</strong> (<code>paper-light</code>, light) — Warm cream paper <code>#fcfaf5</code>, copper accent <code>#b85c1e</code>.</li>
+            </ul>
+          </div>
+        </details>
+
+        <details class="ref-details">
+          <summary>Core External Rust Dependencies (Cargo.toml)</summary>
+          <div class="details-body">
+            <ul>
+              <li><code>gpui 0.3.0</code> + <code>gpui_platform 0.3.0</code> — Zed's GPU-accelerated UI framework, layout, text shaping, and windowing.</li>
+              <li><code>ropey 1.6</code> — B-tree rope text buffer providing fast edits and O(1) structural cloning for undo/redo snapshots.</li>
+              <li><code>regex 1.11</code> — Linear-time regex engine with bounded DFA size (2 MiB cap) for safe untrusted syntax plugins.</li>
+              <li><code>rfd 0.15</code> — Native OS async Open / Save file dialogs on a dedicated STA thread.</li>
+              <li><code>serde</code> / <code>serde_json</code> / <code>toml</code> — Serialization for <code>session.json</code> and external plugin manifests.</li>
+              <li><code>dirs 6.0</code> &amp; <code>anyhow 1.0</code> — Cross-platform app-data paths and ergonomic error propagation.</li>
+            </ul>
+          </div>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <span>OxidePad Architecture Code Map — Single-file, zero-dependency interactive reference.</span>
+    <span>Generated from workspace source (<code>src/</code>, <code>tests/</code>, <code>plugins/</code>, <code>build.rs</code>).</span>
+  </footer>
+
+  <script>
+    (() => {
+      "use strict";
+
+      /* =====================================================================
+         1. Codebase Graph Data (100% derived from verified source analysis)
+         ===================================================================== */
+      const LAYERS = {
+        entry: { label: "Entry & Build", colorVar: "var(--layer-entry)" },
+        ui: { label: "UI Chrome", colorVar: "var(--layer-ui)" },
+        canvas: { label: "GPU Editor Canvas", colorVar: "var(--layer-canvas)" },
+        core: { label: "Headless Core (lib)", colorVar: "var(--layer-core)" },
+        ext: { label: "Plugins, Assets & Tests", colorVar: "var(--layer-ext)" }
+      };
+
+      const SWIMLANES = [
+        { id: "lane-entry", title: "1. Entry, Actions & Build Pipeline", x: 24, y: 20, w: 1272, h: 118 },
+        { id: "lane-ui", title: "2. UI Shell & Chrome (src/ui/)", x: 24, y: 158, w: 1272, h: 214 },
+        { id: "lane-canvas", title: "3. Main GPU Editor Surface (src/ui/editor_view.rs)", x: 24, y: 392, w: 1272, h: 120 },
+        { id: "lane-core", title: "4. Headless Core Engines (oxidepad library crate)", x: 24, y: 532, w: 1272, h: 194 },
+        { id: "lane-ext", title: "5. External Plugins, Assets & Integration Tests", x: 24, y: 746, w: 1272, h: 174 }
+      ];
+
+      const NODES = [
+        // Lane 1: Entry & Build
+        {
+          id: "main",
+          title: "src/main.rs",
+          subtitle: "App bootstrap, shortcuts & window",
+          meta: "199 LOC · binary entry",
+          layer: "entry",
+          x: 56, y: 52, w: 236, h: 68,
+          summary: "Binary entry point that parses CLI file arguments, binds platform-aware keyboard shortcuts and native menus, and launches the centered 1080×720 GPUI window hosting OxideWorkspace.",
+          symbols: [
+            { name: "main()", desc: "Hides Windows console in release builds, reads CLI PathBuf args, opens OxideWorkspace, and quits when the last window closes." },
+            { name: "register_keybindings(cx)", desc: "Binds global workspace, EditorView, and MiniTextInput shortcuts using the platform-aware bind_mod! macro (cmd on macOS, ctrl elsewhere)." },
+            { name: "register_system_menus(cx)", desc: "Registers OS-level File, Edit, View, and Help menus." }
+          ],
+          notes: [
+            "Uses #![cfg_attr(not(debug_assertions), windows_subsystem = \"windows\")] so release binaries open cleanly without a console window.",
+            "Separates keybindings by GPUI key_context: None (global), EditorView, and MiniTextInput."
+          ]
+        },
+        {
+          id: "actions",
+          title: "src/actions.rs",
+          subtitle: "77 GPUI action unit types",
+          meta: "87 LOC · dispatch catalog",
+          layer: "entry",
+          x: 356, y: 52, w: 236, h: 68,
+          summary: "Central catalog of 77 strongly typed GPUI action structs dispatched by keybindings and menus across the workspace, main editor, and single-line mini text inputs.",
+          symbols: [
+            { name: "Workspace Actions (30)", desc: "NewTab, OpenFile, SaveFile, RenameTab, CloseActiveTab, ReopenClosedTab, CycleTheme, ReloadPlugins, ShowFind, DismissOverlay, QuitApp, etc." },
+            { name: "Editor Actions (35)", desc: "Cursor/word/page movement & selection, EditorUndo, EditorRedo, EditorCut/Copy/Paste, EditorDuplicateLine, EditorDeleteLine." },
+            { name: "MiniTextInput Actions (13)", desc: "Single-line editing, selection, clipboard, and MiniSubmit for Find, Replace, Go to Line, and Tab Rename." }
+          ],
+          notes: [
+            "Decouples keyboard shortcuts and menus from handlers so actions bubble naturally up GPUI's focus hierarchy."
+          ]
+        },
+        {
+          id: "lib",
+          title: "src/lib.rs",
+          subtitle: "Headless library crate root",
+          meta: "5 LOC · pub mod facade",
+          layer: "entry",
+          x: 656, y: 52, w: 220, h: 68,
+          summary: "Exposes OxidePad's headless core modules (editor, storage, syntax, theme) as the oxidepad library crate so both the desktop binary and integration tests share the exact same logic without needing a GPU context.",
+          symbols: [
+            { name: "pub mod editor", desc: "Rope-backed Document model and O(1) snapshot EditHistory." },
+            { name: "pub mod storage", desc: "SessionStore, AppSettings, recent files, and crash-safe atomic I/O." },
+            { name: "pub mod syntax / theme", desc: "External TOML regex syntax highlighters and color palette registries." }
+          ],
+          notes: [
+            "Keeps business logic cleanly testable under standard cargo test with zero GUI window dependencies."
+          ]
+        },
+        {
+          id: "build",
+          title: "build.rs & build-package.ps1",
+          subtitle: "Icon embed, plugin mirror & zip",
+          meta: "111 + 185 LOC · build/release",
+          layer: "entry",
+          x: 940, y: 52, w: 320, h: 68,
+          summary: "build.rs mirrors plugins/ into target/<profile>/plugins/ and compiles the Windows .ico resource; build-package.ps1 automates date versioning, LTO release compilation, and versioned zip packaging.",
+          symbols: [
+            { name: "sync_directory_recursive()", desc: "Tracks every file under plugins/ for Cargo rebuilds and prunes stale copied plugins." },
+            { name: "compile_windows_icon()", desc: "Invokes windres (GNU) or rc.exe (MSVC) to link assets/oxidepad.rc into oxidepad.exe." },
+            { name: "build-package.ps1", desc: "Syncs Cargo.toml to yy.M.d, builds --release (LTO + strip), and creates release/oxidepad_YYMMDD<a-z>.zip." }
+          ],
+          notes: [
+            "Release profile enables opt-level=3, thin LTO, codegen-units=1, and symbol stripping for a single standalone executable."
+          ]
+        },
+
+        // Lane 2: UI Shell & Chrome
+        {
+          id: "workspace",
+          title: "src/ui/workspace.rs",
+          subtitle: "OxideWorkspace root orchestrator",
+          meta: "2,220 LOC · root GPUI view",
+          layer: "ui",
+          x: 50, y: 192, w: 292, h: 158,
+          summary: "Central GPUI root view that owns the EditorView entity, 4 MiniTextInput overlays, SessionStore, and UI overlay state. Coordinates startup bootstrap, tabs, async file dialogs, drag-and-drop, autosave timers, hot plugin reload, and z-ordered overlays.",
+          symbols: [
+            { name: "OxideWorkspace::new()", desc: "Loads bundled & user plugins, restores session.json + recovery buffers, opens CLI files, spawns autosave loop & COM dialog warmup." },
+            { name: "FileDialogGuard & win_dialog_warmup", desc: "Enforces a single active native rfd AsyncFileDialog and pre-warms Windows CLSID_FileOpenDialog/SaveDialog on an STA thread." },
+            { name: "run_autosave_pass() / reload_all_plugins()", desc: "Persists dirty files & scratch buffers safely; hot-reloads TOML syntaxes & themes and invalidates highlight caches." },
+            { name: "Render::render()", desc: "Composes menu bar, tab bar (Top/Left/Right), find bar, EditorView, status bar, and 5 z-ordered overlay layers." }
+          ],
+          notes: [
+            "In release builds, strictly loads bundled plugins from <exe_dir>/plugins (never relative CWD ./plugins).",
+            "Escape unwinds overlays in priority order: close-confirm modal → inline rename → About modal → menus/popovers → Find bar.",
+            "Retains up to 20 recently closed tabs (with undo history stripped to save memory) for Ctrl+Shift+T restoration."
+          ]
+        },
+        {
+          id: "menu_bar",
+          title: "src/ui/menu_bar.rs",
+          boxTitle: "menu_bar.rs",
+          subtitle: "Top menus & flyout submenus",
+          meta: "1,120 LOC · File/Edit/View/Help",
+          layer: "ui",
+          x: 388, y: 192, w: 198, h: 70,
+          summary: "Renders the in-window menu bar with embedded OxidePad glyph, File/Edit/View/Help dropdowns, and cascading flyout submenus for Recent Files, Tab Position, Themes, Font Family, and Font Size.",
+          symbols: [
+            { name: "ActiveMenu & ActiveSubmenu", desc: "Tracks open top-level menu and nested flyout state (RecentFiles, TabPosition, Themes, FontFamily, FontSize)." },
+            { name: "render_menu_bar()", desc: "Renders the app glyph (embedded SVG) and menu trigger buttons." },
+            { name: "render_menu_dropdown() / render_active_submenu()", desc: "Builds clickable action items with shortcut hints and active checkmarks." }
+          ],
+          notes: [
+            "Embeds assets/oxidepad_glyph.svg at compile time via include_bytes! and tints it dynamically using palette.accent."
+          ]
+        },
+        {
+          id: "tab_bar",
+          title: "src/ui/tab_bar.rs",
+          boxTitle: "tab_bar.rs",
+          subtitle: "Top/Left/Right tabs & scroll",
+          meta: "827 LOC · horizontal & vertical",
+          layer: "ui",
+          x: 608, y: 192, w: 198, h: 70,
+          summary: "Renders both the horizontal top tab strip and the vertical left/right tab sidebar with dirty dots, inline untitled-tab renaming, double-click actions, middle-click close, and hysteresis-stabilized overflow arrows.",
+          symbols: [
+            { name: "TabSummary", desc: "Read-only view model per tab (index, title, is_dirty, is_active, is_untitled)." },
+            { name: "TabScrollState::evaluate()", desc: "Applies hysteresis deadband so overflow scroll arrows never flicker when resizing near the boundary." },
+            { name: "render_horizontal_tabs() / render_vertical_tabs()", desc: "Renders scrollable tab list with pinned '+' button and inline MiniTextInput when renaming." }
+          ],
+          notes: [
+            "Includes 3 inline unit tests verifying anti-oscillation hysteresis and scroll offset clamping."
+          ]
+        },
+        {
+          id: "find_bar",
+          title: "src/ui/find_bar.rs",
+          boxTitle: "find_bar.rs",
+          subtitle: "Find, Replace & Go to Line",
+          meta: "178 LOC · inline overlay bar",
+          layer: "ui",
+          x: 828, y: 192, w: 198, h: 70,
+          summary: "Renders the collapsible inline bar above the editor supporting Find, Find & Replace (with live match counter and Aa case-sensitivity toggle), and Go to Line modes.",
+          symbols: [
+            { name: "OverlayMode", desc: "Enum switching the bar between Find, Replace, and GoToLine." },
+            { name: "render_overlay_bar()", desc: "Composes MiniTextInput instances with Previous/Next, Replace, Replace All, and Close controls." }
+          ],
+          notes: [
+            "Shares live query state with EditorView's FindMatchCache so matches highlight instantly while typing."
+          ]
+        },
+        {
+          id: "status_bar",
+          title: "src/ui/status_bar.rs",
+          boxTitle: "status_bar.rs",
+          subtitle: "Ln/Col, stats & quick pills",
+          meta: "141 LOC · 26px bottom bar",
+          layer: "ui",
+          x: 1048, y: 192, w: 214, h: 70,
+          summary: "Renders the 26 px bottom status strip displaying cursor Ln/Col, selection/word/character counts, transient notices, and clickable pills for Autosave, Zoom reset, LF/CRLF toggle, UTF-8, and Syntax picker.",
+          symbols: [
+            { name: "StatusSnapshot", desc: "Lightweight snapshot of cursor position, counts, line ending, syntax name, and notice text." },
+            { name: "render_status_bar()", desc: "Builds interactive status pills wired directly to OxideWorkspace callbacks." }
+          ],
+          notes: [
+            "Clicking the syntax pill opens the bottom-right syntax language selector popover."
+          ]
+        },
+        {
+          id: "mini_input",
+          title: "src/ui/mini_input.rs",
+          boxTitle: "mini_input.rs",
+          subtitle: "Reusable single-line input",
+          meta: "766 LOC · IME + selection",
+          layer: "ui",
+          x: 388, y: 282, w: 198, h: 68,
+          summary: "Self-contained GPU single-line text input widget with mouse drag selection, clipboard, UTF-16 IME support, 4 KiB length cap, and compact styling—reused across Find, Replace, Go to Line, and Tab Rename.",
+          symbols: [
+            { name: "MiniTextInput", desc: "Implements Focusable, EntityInputHandler, and Render; supports new() and new_compact()." },
+            { name: "MiniInputElement", desc: "Custom gpui::Element handling single-line text shaping, selection quads, and caret drawing." },
+            { name: "sanitize_mini_text()", desc: "Flattens newlines into spaces and caps text safely at 4,096 bytes." }
+          ],
+          notes: [
+            "Dispatches on_change/on_submit callbacks via window.defer to prevent GPUI re-entrant entity lease panics."
+          ]
+        },
+        {
+          id: "context_menu",
+          title: "src/ui/context_menu.rs",
+          boxTitle: "context_menu.rs",
+          subtitle: "Editor & tab right-click menus",
+          meta: "301 LOC · viewport-clamped",
+          layer: "ui",
+          x: 608, y: 282, w: 198, h: 68,
+          summary: "Renders viewport-clamped right-click context menus for the editor canvas (clipboard, line ops, case transform, sort, trim whitespace, undo/redo) and for individual tabs (Rename, Close).",
+          symbols: [
+            { name: "render_editor_context_menu()", desc: "Positions and draws editor text-editing actions anchored to the right-click point." },
+            { name: "render_tab_context_menu()", desc: "Offers Rename Tab (for untitled scratch tabs) and Close Tab." }
+          ],
+          notes: [
+            "Clamps menu coordinates to window bounds so menus never clip off screen edges."
+          ]
+        },
+        {
+          id: "close_confirm",
+          title: "src/ui/close_confirm_modal.rs",
+          boxTitle: "close_confirm_modal.rs",
+          subtitle: "Unsaved changes prompt",
+          meta: "212 LOC · Save/Discard/Cancel",
+          layer: "ui",
+          x: 828, y: 282, w: 204, h: 68,
+          summary: "Modal confirmation dialog triggered when closing a dirty file-backed tab or a non-empty/custom-renamed untitled tab, offering Cancel, Don't Save, and Save actions.",
+          symbols: [
+            { name: "render_close_confirm_modal()", desc: "Renders full-screen dimmed backdrop and centered confirmation card." },
+            { name: "format_close_confirm_message()", desc: "Safely truncates long document titles beyond 48 characters with an ellipsis." }
+          ],
+          notes: [
+            "Blocks closing until the user chooses Save, Don't Save, or Cancel (or presses Escape)."
+          ]
+        },
+        {
+          id: "about_modal",
+          title: "src/ui/about_modal.rs",
+          boxTitle: "about_modal.rs",
+          subtitle: "Version, MIT & Ko-fi modal",
+          meta: "197 LOC · app metadata",
+          layer: "ui",
+          x: 1054, y: 282, w: 208, h: 68,
+          summary: "Displays the About OxidePad dialog with embedded app glyph, version (from CARGO_PKG_VERSION), MIT license notice, clickable GitHub repository link, and Ko-fi support link.",
+          symbols: [
+            { name: "render_about_modal()", desc: "Renders centered modal dialog with external link buttons." },
+            { name: "APP_NAME / APP_VERSION", desc: "Compile-time metadata verified by an inline unit test." }
+          ],
+          notes: [
+            "Shares the embedded assets/oxidepad_glyph.svg vector icon with menu_bar.rs."
+          ]
+        },
+
+        // Lane 3: GPU Editor Surface
+        {
+          id: "editor_view",
+          title: "src/ui/editor_view.rs",
+          subtitle: "GPU-rendered code canvas · Virtualized lines · Word wrap · Highlight & Find caches · IME · Custom scrollbar",
+          meta: "1,817 LOC · EditorView + EditorCanvasElement",
+          layer: "canvas",
+          x: 240, y: 426, w: 840, h: 68,
+          summary: "The core GPU-accelerated text editor view. Holds all open Document tabs, handles keyboard/mouse/IME input, shapes only visible lines (with soft word wrap and tab expansion), caches syntax tokens & find matches, and renders a custom interactive scrollbar.",
+          symbols: [
+            { name: "EditorView", desc: "Implements Focusable, EntityInputHandler, and Render; owns documents, active_index, closed_documents, SyntaxRegistry, ThemeRegistry, and AppSettings." },
+            { name: "EditorCanvasElement (prepaint / paint)", desc: "Virtualized gpui::Element shaping visible logical/wrapped rows, syntax + IME TextRuns, selection/find/cursor quads, and gutter line numbers." },
+            { name: "HighlightCache & FindMatchCache", desc: "Avoids re-tokenizing unchanged viewports; slices visible search matches in O(log M) with partition_point." },
+            { name: "ScrollbarMetrics & TabMapping", desc: "Custom thumb drag/track-jump geometry (5 unit tests) and exact byte-to-visual-column tab expansion." }
+          ],
+          notes: [
+            "Only shapes and paints rows intersecting the current viewport, keeping large files responsive.",
+            "Double-click selects whole words; triple-click selects entire lines; right-click relays coordinates to OxideWorkspace for the context menu.",
+            "syntax_generation counter ensures HighlightCache invalidates immediately on ReloadPlugins."
+          ]
+        },
+
+        // Lane 4: Headless Core Engines
+        {
+          id: "editor_doc",
+          title: "src/editor/document.rs",
+          subtitle: "Rope text model, cursor & search",
+          meta: "1,190 LOC · Document + LineEnding",
+          layer: "core",
+          x: 50, y: 566, w: 276, h: 68,
+          summary: "Headless single-tab document model backed by ropey::Rope. Stores LF-normalized text, tracks selection/cursor/revisions, converts UTF-8↔UTF-16 offsets for OS IME, and implements editing transforms, find/replace, and word-wrap splitting.",
+          symbols: [
+            { name: "Document", desc: "Manages rope, anchor/head selection, preferred_column, marked_range, revision/saved_revision/autosaved_revision, and cached_word_count." },
+            { name: "LineEnding (Lf / CrLf)", desc: "Auto-detects original line endings on load and re-encodes them faithfully on disk save." },
+            { name: "find_all() / replace_all()", desc: "ASCII fast-path + Unicode case-folding offset table; caps replace_all output at 128 MiB." },
+            { name: "split_line_for_wrap()", desc: "Deterministic Unicode-safe line wrapper tested across max_cols 1..=100." }
+          ],
+          notes: [
+            "Every edit records an O(1) Rope snapshot before mutation; undoing back to saved_revision automatically clears is_dirty().",
+            "rename_untitled() blocks file-backed docs, strips control chars, and enforces a 120-char cap."
+          ]
+        },
+        {
+          id: "editor_history",
+          title: "src/editor/history.rs",
+          subtitle: "Bounded O(1) Rope undo/redo",
+          meta: "60 LOC · max 250 snapshots",
+          layer: "core",
+          x: 50, y: 646, w: 276, h: 62,
+          summary: "Lightweight bounded undo/redo history stack exploiting ropey::Rope's structural sharing so full document snapshots clone in O(1) time with minimal memory overhead.",
+          symbols: [
+            { name: "HistoryEntry", desc: "Snapshot containing cloned Rope, anchor, head, and original revision counter." },
+            { name: "EditHistory::{record, undo, redo}", desc: "VecDeque-backed undo/redo stacks bounded to 250 entries by default." }
+          ],
+          notes: [
+            "Restoring revision on undo lets Document detect exact return to the last saved state."
+          ]
+        },
+        {
+          id: "syntax_registry",
+          title: "src/syntax/registry.rs",
+          subtitle: "Language lookup, filters & spans",
+          meta: "303 LOC · SyntaxRegistry",
+          layer: "core",
+          x: 366, y: 566, w: 276, h: 68,
+          summary: "Central registry of all loaded syntax highlighters. Auto-detects language by file extension or exact filename (like Dockerfile), builds Save dialog filters & safe filenames, and highlights visible document line ranges.",
+          symbols: [
+            { name: "SyntaxRegistry", desc: "Indexes modules by id and extension; keeps built-in 'plain' protected from external override." },
+            { name: "highlight_document_lines()", desc: "Scans up to 2,000 preceding lines for multiline block-comment state before tokenizing visible lines." },
+            { name: "suggested_save_filename() & save_dialog_filters()", desc: "Sanitizes filenames, guards Windows reserved names (CON, NUL, COM1…), and orders active language first." }
+          ],
+          notes: [
+            "Collects malformed plugin diagnostics into load_warnings instead of crashing startup."
+          ]
+        },
+        {
+          id: "syntax_engine",
+          title: "src/syntax/mod.rs & plugin_loader.rs",
+          boxTitle: "syntax/mod.rs + plugin_loader",
+          subtitle: "Bounded regex tokenizer & TOML loader",
+          meta: "314 + 137 LOC · RegexSyntaxModule",
+          layer: "core",
+          x: 366, y: 646, w: 276, h: 62,
+          summary: "Compiles external TOML syntax manifests into anchored regex tokenizers with multiline block-comment tracking and strict safety caps for untrusted plugins and very long lines.",
+          symbols: [
+            { name: "TokenKind (11 semantic tokens)", desc: "Plain, Keyword, TypeName, Function, String, Number, Comment, Operator, Attribute, Heading, Constant." },
+            { name: "RegexSyntaxModule & CompiledRule", desc: "Anchors patterns with \\A(?:...), consumes whole identifiers to prevent mid-word keyword matches, and coalesces adjacent spans." },
+            { name: "load_plugins_from_dir()", desc: "Caps plugin files at 256 KiB, 64 rules/plugin, 64 plugins/dir, and 2 MiB compiled regex DFA." }
+          ],
+          notes: [
+            "Lines longer than 8 KiB skip full regex scanning to avoid quadratic slowdowns while still updating block-comment state."
+          ]
+        },
+        {
+          id: "theme",
+          title: "src/theme.rs",
+          subtitle: "Color palettes & TOML theme loader",
+          meta: "404 LOC · ThemeRegistry",
+          layer: "core",
+          x: 682, y: 566, w: 276, h: 142,
+          summary: "Defines the 22 UI color slots and 11 syntax token colors, validates and parses external TOML themes (#RRGGBB / #RRGGBBAA), handles legacy 'dark'/'light' aliases, and provides an emergency fallback palette.",
+          symbols: [
+            { name: "ThemePalette & SyntaxPalette", desc: "Maps UI surfaces and TokenKind variants to GPUI Rgba values." },
+            { name: "ThemeRegistry", desc: "Loads bundled & user themes (capped at 128 KiB/file, 64 themes/dir), resolves aliases, and cycles themes." },
+            { name: "parse_hex_color()", desc: "Strictly validates 6-digit RGB and 8-digit RGBA hex strings." }
+          ],
+          notes: [
+            "resolve_id() transparently maps legacy 'dark' → 'oxide-dark' and 'light' → 'oxide-light' for seamless upgrades."
+          ]
+        },
+        {
+          id: "storage",
+          title: "src/storage/session.rs",
+          subtitle: "Crash-safe autosave & session.json",
+          meta: "727 LOC · SessionStore + atomic I/O",
+          layer: "core",
+          x: 998, y: 566, w: 264, h: 142,
+          summary: "Persists user preferences (AppSettings), open tabs, scratch/recovery .buffer files, and recent-file history under <local_data_dir>/OxidePad using atomic temp-file writes, size bounds, and external-edit fingerprinting.",
+          symbols: [
+            { name: "SessionStore::perform_autosave_cached()", desc: "Skips disk writes when idle; atomically saves cleanable file-backed tabs or writes private recovery .buffer files." },
+            { name: "can_safely_autosave_to_path()", desc: "Rejects symlinks and externally modified files via (len, mtime) file_fingerprint checks." },
+            { name: "write_file_atomic() & read_file_to_string_limited()", desc: "Sibling temp file + sync_all + atomic rename; single-handle TOCTOU-safe 50 MiB bounded UTF-8 reader." },
+            { name: "AppSettings & TabPosition", desc: "Sanitizes & clamps restored settings (font 10..32, tab spaces 1..16, autosave 1..3600s)." }
+          ],
+          notes: [
+            "Rejects path-traversal characters in recovery buffer IDs and caps restored tabs at 200 and session.json at 2 MiB.",
+            "Prunes orphaned .buffer files automatically when tabs are saved or closed."
+          ]
+        },
+
+        // Lane 5: External Plugins, Assets & Tests
+        {
+          id: "plugins_syntax",
+          title: "plugins/syntax/*.toml",
+          subtitle: "14 external language grammars",
+          meta: "14 TOML files · hot-reloadable",
+          layer: "ext",
+          x: 50, y: 786, w: 290, h: 112,
+          summary: "Declarative TOML syntax definitions shipped alongside oxidepad.exe and mirrored by build.rs. Users can edit them or drop custom grammars into %LOCALAPPDATA%\\OxidePad\\plugins\\syntax\\ without recompiling.",
+          symbols: [
+            { name: "Bundled Languages", desc: "C/C++, CSS, Dockerfile, Go, HTML/XML, JSON, Markdown, Python, Rust, Shell/PowerShell, SQL, TOML/INI, JS/TS, YAML." },
+            { name: "Manifest Fields", desc: "id, name, extensions, line_comments, block_comment_start/end, and ordered [[rules]] regex entries." }
+          ],
+          notes: [
+            "Also dynamically populates the Save / Save As file-type filter dropdown and suggested default extensions."
+          ]
+        },
+        {
+          id: "plugins_themes",
+          title: "plugins/themes/*.toml",
+          subtitle: "4 external dark & light themes",
+          meta: "4 TOML files · hot-reloadable",
+          layer: "ext",
+          x: 374, y: 786, w: 282, h: 112,
+          summary: "External TOML color scheme definitions shipped in plugins/themes/ and overridable from the user app-data directory. Supports hot-reloading from the View menu.",
+          symbols: [
+            { name: "Bundled Themes", desc: "Oxide Dark (default), Oxide Light, Nord, and Paper Light." },
+            { name: "Manifest Sections", desc: "Metadata (id, name, appearance) + [ui] (22 color keys) + [syntax] (11 token color keys)." }
+          ],
+          notes: [
+            "This Code Map itself uses the exact hex color tokens from oxide-light.toml and oxide-dark.toml."
+          ]
+        },
+        {
+          id: "assets",
+          title: "assets/",
+          subtitle: "Icons, Win32 .rc & screenshots",
+          meta: "SVG + ICO + RC + 3 JPGs",
+          layer: "ext",
+          x: 690, y: 786, w: 268, h: 112,
+          summary: "Visual identity assets including the multi-resolution Windows .ico embedded into the executable, monochrome SVG glyph compiled into the UI, and README theme screenshots.",
+          symbols: [
+            { name: "oxidepad.ico & oxidepad.rc", desc: "16/32/48/256 px Windows icon compiled into oxidepad.exe by build.rs." },
+            { name: "oxidepad_glyph.svg", desc: "16×16 monochrome notepad glyph embedded via include_bytes! in menu_bar.rs and about_modal.rs." }
+          ],
+          notes: [
+            "storage_tests.rs validates the binary ICO header resolutions and glyph SVG presence automatically."
+          ]
+        },
+        {
+          id: "tests",
+          title: "tests/*.rs (+ inline tests)",
+          subtitle: "4 integration suites + 12 UI tests",
+          meta: "756 LOC · cargo test",
+          layer: "ext",
+          x: 992, y: 786, w: 270, h: 112,
+          summary: "Automated verification suite covering text editing, Unicode wrapping, crash-safe storage & security bounds, syntax & theme plugin parsing, and UI geometry/dialog invariants.",
+          symbols: [
+            { name: "editor_tests.rs (259 LOC)", desc: "Undo/redo, CRLF, UTF-16 IME, Unicode find/replace, word-wrap fuzzing, close-confirmation rules." },
+            { name: "storage_tests.rs (266 LOC)", desc: "Autosave/restore roundtrips, path-traversal blocking, crafted session clamping, external-edit detection." },
+            { name: "syntax_plugin_tests.rs & theme_plugin_tests.rs", desc: "Loads all 14 syntaxes & 4 themes with 0 warnings, long-line safety, Windows reserved filename guards." },
+            { name: "Inline src/ui/ tests (12)", desc: "ScrollbarMetrics, TabScrollState hysteresis, FileDialogGuard, Windows COM warmup, modal helpers." }
+          ],
+          notes: [
+            "Integration tests import the headless oxidepad library crate directly via src/lib.rs."
+          ]
+        }
+      ];
+
+      // Directed edges: source -> target, with explicit anchor sides for clean routing
+      const EDGES = [
+        { id: "e-main-actions", from: "main", to: "actions", label: "binds 77 shortcuts", fromSide: "right", toSide: "left", flows: ["startup", "edit-render"] },
+        { id: "e-main-workspace", from: "main", to: "workspace", label: "opens GPUI window", fromSide: "bottom", toSide: "top", flows: ["startup"] },
+        { id: "e-actions-workspace", from: "actions", to: "workspace", label: "workspace actions", fromSide: "bottom", toSide: "top", flows: ["edit-render", "overlays"] },
+        { id: "e-actions-editor", from: "actions", to: "editor_view", label: "editor actions", fromSide: "bottom", toSide: "top", curve: -36, flows: ["edit-render"] },
+        { id: "e-actions-mini", from: "actions", to: "mini_input", label: "mini-input actions", fromSide: "bottom", toSide: "top", flows: ["overlays"] },
+
+        { id: "e-ws-menu", from: "workspace", to: "menu_bar", label: "renders menus", fromSide: "right", toSide: "left", flows: ["overlays"] },
+        { id: "e-ws-tab", from: "workspace", to: "tab_bar", label: "renders tabs", fromSide: "right", toSide: "top", curve: -26, flows: ["overlays"] },
+        { id: "e-ws-find", from: "workspace", to: "find_bar", label: "renders find bar", fromSide: "right", toSide: "top", curve: -36, flows: ["overlays"] },
+        { id: "e-ws-status", from: "workspace", to: "status_bar", label: "renders status", fromSide: "right", toSide: "top", curve: -44, flows: ["overlays"] },
+        { id: "e-ws-mini", from: "workspace", to: "mini_input", label: "owns 4 inputs", fromSide: "right", toSide: "left", flows: ["overlays"] },
+        { id: "e-ws-ctx", from: "workspace", to: "context_menu", label: "right-click menus", fromSide: "right", toSide: "bottom", curve: 26, flows: ["overlays"] },
+        { id: "e-ws-close", from: "workspace", to: "close_confirm", label: "dirty close modal", fromSide: "right", toSide: "bottom", curve: 36, flows: ["overlays"] },
+        { id: "e-ws-about", from: "workspace", to: "about_modal", label: "about modal", fromSide: "right", toSide: "bottom", curve: 44, flows: ["overlays"] },
+
+        { id: "e-ws-editor", from: "workspace", to: "editor_view", label: "owns & observes", fromSide: "bottom", toSide: "left", flows: ["startup", "edit-render", "autosave", "plugins"] },
+        { id: "e-ws-storage", from: "workspace", to: "storage", label: "restore & autosave", fromSide: "bottom", toSide: "top", curve: 48, flows: ["startup", "autosave"] },
+
+        { id: "e-ed-doc", from: "editor_view", to: "editor_doc", label: "mutates & shapes", fromSide: "bottom", toSide: "top", flows: ["edit-render"] },
+        { id: "e-ed-syntax", from: "editor_view", to: "syntax_registry", label: "caches highlights", fromSide: "bottom", toSide: "top", flows: ["edit-render", "plugins"] },
+        { id: "e-ed-theme", from: "editor_view", to: "theme", label: "reads palette", fromSide: "bottom", toSide: "top", flows: ["edit-render", "plugins"] },
+        { id: "e-ed-storage", from: "editor_view", to: "storage", label: "uses AppSettings", fromSide: "bottom", toSide: "top", flows: ["autosave"] },
+
+        { id: "e-doc-hist", from: "editor_doc", to: "editor_history", label: "O(1) Rope snapshots", fromSide: "bottom", toSide: "top", flows: ["edit-render"] },
+        { id: "e-synreg-syneng", from: "syntax_registry", to: "syntax_engine", label: "compiles & tokenizes", fromSide: "bottom", toSide: "top", flows: ["edit-render", "plugins"] },
+        { id: "e-syneng-plugins", from: "syntax_engine", to: "plugins_syntax", label: "loads *.toml", fromSide: "bottom", toSide: "top", flows: ["startup", "plugins"] },
+        { id: "e-theme-plugins", from: "theme", to: "plugins_themes", label: "loads *.toml", fromSide: "bottom", toSide: "top", flows: ["startup", "plugins"] },
+        { id: "e-storage-doc", from: "storage", to: "editor_doc", label: "encodes / restores", fromSide: "left", toSide: "right", curve: -34, flows: ["startup", "autosave"] },
+
+        { id: "e-build-plugins", from: "build", to: "plugins_syntax", label: "mirrors plugins/", fromSide: "right", toSide: "right", curve: 44, flows: ["plugins"] },
+        { id: "e-build-assets", from: "build", to: "assets", label: "embeds .ico", fromSide: "bottom", toSide: "right", curve: 32, flows: ["plugins"] },
+        { id: "e-lib-core", from: "lib", to: "syntax_registry", label: "exports core crate", fromSide: "bottom", toSide: "top", curve: -20, flows: [] },
+        { id: "e-tests-lib", from: "tests", to: "storage", label: "verifies core & plugins", fromSide: "top", toSide: "bottom", flows: [] }
+      ];
+
+      const FLOWS = {
+        all: null,
+        startup: {
+          title: "1. Startup & Bootstrap Flow",
+          nodes: ["main", "actions", "workspace", "editor_view", "storage", "editor_doc", "syntax_engine", "plugins_syntax", "theme", "plugins_themes"],
+          numbered: { main: 1, workspace: 2, storage: 3, plugins_syntax: 4, editor_view: 5 },
+          steps: [
+            { lead: "main.rs", body: "reads CLI file paths, binds all 77 shortcuts (actions.rs) & OS menus, and opens a 1080×720 GPUI window." },
+            { lead: "OxideWorkspace::new()", body: "creates app-data folders and loads bundled + user TOML syntax & theme plugins." },
+            { lead: "SessionStore::load_session()", body: "restores saved preferences, open tabs, and scratch .buffer recovery files." },
+            { lead: "CLI files", body: "open deduplicated against restored tabs, with normalize_startup_untitled() keeping empty scratch tabs tidy." },
+            { lead: "EditorView", body: "initializes with 4 MiniTextInput overlays, starts the async autosave loop, and pre-warms Windows file dialogs." }
+          ]
+        },
+        "edit-render": {
+          title: "2. Edit, Undo/Redo & GPU Render Loop",
+          nodes: ["main", "actions", "workspace", "editor_view", "editor_doc", "editor_history", "syntax_registry", "syntax_engine", "theme"],
+          numbered: { actions: 1, editor_view: 2, editor_doc: 3, editor_history: 4, syntax_registry: 5 },
+          steps: [
+            { lead: "Keybindings & IME", body: "match GPUI actions (actions.rs) or OS UTF-16 text input targeting EditorView." },
+            { lead: "Document", body: "records an O(1) cloned Rope snapshot in EditHistory (max 250), mutates text, and bumps revision." },
+            { lead: "cx.observe(&editor)", body: "notifies OxideWorkspace to refresh tab dirty dots, Ln/Col, and find match counts." },
+            { lead: "EditorCanvasElement::prepaint()", body: "wraps only visible lines, pulls cached spans from SyntaxRegistry, and shapes GPUI TextRuns." },
+            { lead: "paint()", body: "draws gutter, active line, find matches, selection, cursor, shaped text, and custom scrollbar on the GPU." }
+          ]
+        },
+        autosave: {
+          title: "3. Crash-Safe Autosave & Recovery Flow",
+          nodes: ["workspace", "editor_view", "storage", "editor_doc"],
+          numbered: { workspace: 1, storage: 2, editor_doc: 3, editor_view: 4 },
+          steps: [
+            { lead: "Triggers", body: "periodic async timer (default 3s), tab/setting changes, window close hook, or QuitApp." },
+            { lead: "Idle skip", body: "perform_autosave_cached() compares serialized JSON against last_manifest_json to avoid unnecessary disk writes." },
+            { lead: "File-backed tabs", body: "checks can_safely_autosave_to_path() (rejects symlinks & external edits via fingerprint) before atomic save." },
+            { lead: "Untitled & fallback tabs", body: "atomically writes private recovery autosave/<id>.buffer files and updates session.json." }
+          ]
+        },
+        plugins: {
+          title: "4. External Plugins & Hot Reload Flow",
+          nodes: ["build", "plugins_syntax", "plugins_themes", "syntax_engine", "syntax_registry", "theme", "workspace", "editor_view", "assets"],
+          numbered: { build: 1, plugins_syntax: 2, syntax_engine: 3, theme: 4, workspace: 5 },
+          steps: [
+            { lead: "Build-time mirroring", body: "build.rs copies plugins/ into target/<profile>/plugins/ and prunes deleted files." },
+            { lead: "Layered loading", body: "bundled plugins beside oxidepad.exe load first, then user overrides in %LOCALAPPDATA%\\OxidePad\\plugins\\." },
+            { lead: "Bounded compilation", body: "syntax regexes cap at 2 MiB DFA & 64 rules; bad TOML files log into load_warnings without crashing." },
+            { lead: "Hot reload", body: "ReloadPlugins rebuilds both registries, bumps syntax_generation to flush HighlightCache, and refreshes all palettes." }
+          ]
+        },
+        overlays: {
+          title: "5. UI Chrome, Context Menus & Overlays",
+          nodes: ["actions", "workspace", "menu_bar", "tab_bar", "find_bar", "status_bar", "mini_input", "context_menu", "close_confirm", "about_modal"],
+          numbered: { workspace: 1, menu_bar: 2, tab_bar: 3, mini_input: 4, close_confirm: 5 },
+          steps: [
+            { lead: "OxideWorkspace", body: "renders base chrome (Menu Bar, Top/Left/Right Tab Bar, Find Bar, Editor, Status Bar) then 5 z-ordered overlay layers." },
+            { lead: "MiniTextInput", body: "powers Find, Replace, Go to Line, and inline untitled Tab Rename using deferred callbacks to avoid GPUI borrow panics." },
+            { lead: "Popovers & Context Menus", body: "sit above an invisible click-to-dismiss backdrop and clamp to viewport edges." },
+            { lead: "Priority Escape", body: "unwinds cleanly: Close-confirm modal → Tab rename → About modal → Menus/popovers → Find bar." }
+          ]
+        }
+      };
+
+      /* =====================================================================
+         2. Application State & DOM References
+         ===================================================================== */
+      const SVG_NS = "http://www.w3.org/2000/svg";
+      const nodeById = new Map(NODES.map((n) => [n.id, n]));
+
+      const state = {
+        selectedId: "workspace",
+        activeFlow: "all",
+        searchQuery: "",
+        scale: 1,
+        tx: 0,
+        ty: 0
+      };
+
+      const el = {
+        svg: document.getElementById("codemap-svg"),
+        panZoomLayer: document.getElementById("svg-pan-zoom-layer"),
+        swimlanesGroup: document.getElementById("svg-swimlanes"),
+        edgesGroup: document.getElementById("svg-edges"),
+        nodesGroup: document.getElementById("svg-nodes"),
+        viewport: document.getElementById("diagram-viewport"),
+        zoomReadout: document.getElementById("zoom-readout"),
+        zoomIn: document.getElementById("zoom-in"),
+        zoomOut: document.getElementById("zoom-out"),
+        zoomReset: document.getElementById("zoom-reset"),
+        searchInput: document.getElementById("module-search"),
+        themeToggle: document.getElementById("theme-toggle"),
+        flowPills: document.querySelectorAll(".flow-pill"),
+        flowBanner: document.getElementById("flow-banner"),
+        flowBannerTitle: document.getElementById("flow-banner-title"),
+        flowBannerSteps: document.getElementById("flow-banner-steps"),
+        flowClearBtn: document.getElementById("flow-clear-btn"),
+        announcer: document.getElementById("live-announcer"),
+        inspLayer: document.getElementById("insp-layer"),
+        inspLoc: document.getElementById("insp-loc"),
+        inspTitle: document.getElementById("insp-title"),
+        inspSummary: document.getElementById("insp-summary"),
+        inspSymbols: document.getElementById("insp-symbols"),
+        inspOutgoing: document.getElementById("insp-outgoing"),
+        inspIncoming: document.getElementById("insp-incoming"),
+        inspNotes: document.getElementById("insp-notes"),
+        directoryTbody: document.getElementById("directory-tbody")
+      };
+
+      const nodeElements = new Map();
+      const edgeElements = new Map();
+      const rowElements = new Map();
+      let announceTimer = null;
+
+      function announce(message) {
+        clearTimeout(announceTimer);
+        announceTimer = setTimeout(() => {
+          el.announcer.textContent = message;
+        }, 120);
+      }
+
+      function svgEl(tag, attrs = {}) {
+        const node = document.createElementNS(SVG_NS, tag);
+        for (const [k, v] of Object.entries(attrs)) {
+          node.setAttribute(k, String(v));
+        }
+        return node;
+      }
+
+      /* =====================================================================
+         3. Theme Toggle (Follows dark-mode-toggle guidance: System vs Override)
+         ===================================================================== */
+      const metaColorScheme = document.querySelector('meta[name="color-scheme"]');
+      const darkMediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+      function getRenderedScheme() {
+        const metaVal = metaColorScheme.content;
+        if (metaVal === "light" || metaVal === "dark") {
+          return metaVal;
+        }
+        return darkMediaQuery.matches ? "dark" : "light";
+      }
+
+      function applySchemeToMeta(schemeOrNull) {
+        metaColorScheme.content = schemeOrNull ?? "light dark";
+      }
+
+      el.themeToggle.addEventListener("click", () => {
+        const rendered = getRenderedScheme();
+        const target = rendered === "dark" ? "light" : "dark";
+        const system = darkMediaQuery.matches ? "dark" : "light";
+
+        // Store literal override only when diverging from system; remove to restore system follow.
+        try {
+          if (target !== system) {
+            localStorage.setItem("color-scheme", target);
+            applySchemeToMeta(target);
+          } else {
+            localStorage.removeItem("color-scheme");
+            applySchemeToMeta(null);
+          }
+        } catch {
+          // Even if storage is blocked, apply the visual theme immediately.
+          applySchemeToMeta(target !== system ? target : null);
+        }
+        announce(`Switched to ${target} theme.`);
+      });
+
+      // Keep multiple open tabs synchronized if the user toggles the theme elsewhere.
+      window.addEventListener("storage", (event) => {
+        if (event.key === "color-scheme") {
+          const next = event.newValue === "light" || event.newValue === "dark" ? event.newValue : null;
+          applySchemeToMeta(next);
+        }
+      });
+
+      /* =====================================================================
+         4. SVG Diagram Rendering
+         ===================================================================== */
+      function getAnchorPoint(node, side) {
+        switch (side) {
+          case "top": return { x: node.x + node.w / 2, y: node.y };
+          case "bottom": return { x: node.x + node.w / 2, y: node.y + node.h };
+          case "left": return { x: node.x, y: node.y + node.h / 2 };
+          case "right": return { x: node.x + node.w, y: node.y + node.h / 2 };
+          default: return { x: node.x + node.w / 2, y: node.y + node.h / 2 };
+        }
+      }
+
+      function computeEdgePath(edge) {
+        const src = nodeById.get(edge.from);
+        const dst = nodeById.get(edge.to);
+        const p1 = getAnchorPoint(src, edge.fromSide);
+        const p2 = getAnchorPoint(dst, edge.toSide);
+        const curve = edge.curve || 0;
+
+        // Compute smooth cubic Bezier control points aligned with exit/entry normals
+        const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+        const pull = Math.min(90, Math.max(32, dist * 0.34));
+
+        const vec = (side) => {
+          if (side === "top") return { x: 0, y: -pull };
+          if (side === "bottom") return { x: 0, y: pull };
+          if (side === "left") return { x: -pull, y: 0 };
+          return { x: pull, y: 0 };
+        };
+
+        const v1 = vec(edge.fromSide);
+        const v2 = vec(edge.toSide);
+
+        const c1x = p1.x + v1.x + (edge.fromSide === "top" || edge.fromSide === "bottom" ? curve : 0);
+        const c1y = p1.y + v1.y + (edge.fromSide === "left" || edge.fromSide === "right" ? curve : 0);
+        const c2x = p2.x + v2.x + (edge.toSide === "top" || edge.toSide === "bottom" ? curve : 0);
+        const c2y = p2.y + v2.y + (edge.toSide === "left" || edge.toSide === "right" ? curve : 0);
+
+        // Approximate midpoint at t = 0.5 for edge label placement
+        const midX = 0.125 * p1.x + 0.375 * c1x + 0.375 * c2x + 0.125 * p2.x;
+        const midY = 0.125 * p1.y + 0.375 * c1y + 0.375 * c2y + 0.125 * p2.y;
+
+        return {
+          d: `M ${p1.x} ${p1.y} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${p2.x} ${p2.y}`,
+          midX,
+          midY
+        };
+      }
+
+      function renderDiagram() {
+        // 1. Swimlanes
+        for (const lane of SWIMLANES) {
+          const g = svgEl("g");
+          g.appendChild(svgEl("rect", {
+            class: "swimlane-rect",
+            x: lane.x, y: lane.y, width: lane.w, height: lane.h
+          }));
+          const title = svgEl("text", {
+            class: "swimlane-title",
+            x: lane.x + 14,
+            y: lane.y + 20
+          });
+          title.textContent = lane.title;
+          g.appendChild(title);
+          el.swimlanesGroup.appendChild(g);
+        }
+
+        // 2. Edges
+        for (const edge of EDGES) {
+          const { d, midX, midY } = computeEdgePath(edge);
+          const g = svgEl("g", { class: "edge-group", "data-edge-id": edge.id });
+          const path = svgEl("path", {
+            class: "edge-path",
+            d,
+            "marker-end": "url(#arrow-muted)"
+          });
+
+          const labelWidth = Math.max(66, edge.label.length * 6.3 + 14);
+          const labelBg = svgEl("rect", {
+            class: "edge-label-bg",
+            x: midX - labelWidth / 2,
+            y: midY - 10,
+            width: labelWidth,
+            height: 20
+          });
+          const labelText = svgEl("text", {
+            class: "edge-label-text",
+            x: midX,
+            y: midY
+          });
+          labelText.textContent = edge.label;
+
+          g.append(path, labelBg, labelText);
+          el.edgesGroup.appendChild(g);
+          edgeElements.set(edge.id, { group: g, path, edge });
+        }
+
+        // 3. Nodes (accessible keyboard-interactive SVG widgets)
+        for (const node of NODES) {
+          const layerInfo = LAYERS[node.layer];
+          const g = svgEl("g", {
+            class: "node-group",
+            role: "button",
+            tabindex: "0",
+            "data-node-id": node.id,
+            "aria-label": `${node.title}: ${node.subtitle}. ${layerInfo.label}.`
+          });
+
+          const card = svgEl("rect", {
+            class: "node-card",
+            x: node.x, y: node.y, width: node.w, height: node.h
+          });
+
+          const accentBar = svgEl("rect", {
+            class: "node-accent-bar",
+            x: node.x + 1,
+            y: node.y + 6,
+            width: 5,
+            height: node.h - 12,
+            fill: layerInfo.colorVar
+          });
+
+          const title = svgEl("text", {
+            class: "node-title",
+            x: node.x + 16,
+            y: node.y + 23
+          });
+          title.textContent = node.boxTitle || node.title;
+
+          const subtitle = svgEl("text", {
+            class: "node-subtitle",
+            x: node.x + 16,
+            y: node.y + 42
+          });
+          subtitle.textContent = node.subtitle;
+
+          const meta = svgEl("text", {
+            class: "node-meta",
+            x: node.x + 16,
+            y: node.y + node.h - 11
+          });
+          meta.textContent = node.meta;
+
+          // Optional numbered step badge shown when a flow trace is active
+          const badgeGroup = svgEl("g", { class: "node-step-badge", display: "none" });
+          const badgeCircle = svgEl("circle", {
+            class: "node-step-badge-bg",
+            cx: node.x + node.w - 14,
+            cy: node.y + 14,
+            r: 11
+          });
+          const badgeText = svgEl("text", {
+            class: "node-step-badge-text",
+            x: node.x + node.w - 14,
+            y: node.y + 14
+          });
+          badgeGroup.append(badgeCircle, badgeText);
+
+          g.append(card, accentBar, title, subtitle, meta, badgeGroup);
+
+          // Pointer & standard Enter/Space keyboard handlers (matches native button semantics)
+          g.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            selectNode(node.id, true);
+          });
+          g.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter") {
+              ev.preventDefault();
+              selectNode(node.id, true);
+            } else if (ev.key === " ") {
+              ev.preventDefault();
+            }
+          });
+          g.addEventListener("keyup", (ev) => {
+            if (ev.key === " ") {
+              ev.preventDefault();
+              selectNode(node.id, true);
+            }
+          });
+
+          el.nodesGroup.appendChild(g);
+          nodeElements.set(node.id, { group: g, badgeGroup, badgeText, node });
+        }
+      }
+
+      /* =====================================================================
+         5. Accessible Directory Table Rendering
+         ===================================================================== */
+      function renderDirectoryTable() {
+        const frag = document.createDocumentFragment();
+        for (const node of NODES) {
+          const tr = document.createElement("tr");
+          tr.dataset.nodeId = node.id;
+
+          const tdMod = document.createElement("td");
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "row-select-btn";
+          btn.textContent = node.title;
+          btn.addEventListener("click", () => {
+            selectNode(node.id, true);
+            el.viewport.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          });
+          tdMod.appendChild(btn);
+
+          const tdLayer = document.createElement("td");
+          tdLayer.textContent = LAYERS[node.layer].label;
+
+          const tdMeta = document.createElement("td");
+          tdMeta.textContent = node.meta;
+
+          const tdDesc = document.createElement("td");
+          tdDesc.textContent = node.summary;
+
+          tr.append(tdMod, tdLayer, tdMeta, tdDesc);
+          frag.appendChild(tr);
+          rowElements.set(node.id, tr);
+        }
+        el.directoryTbody.appendChild(frag);
+      }
+
+      /* =====================================================================
+         6. Inspector & Visual Highlight State Synchronization
+         ===================================================================== */
+      function matchesSearch(node, query) {
+        if (!query) return false;
+        const q = query.toLowerCase();
+        if (node.title.toLowerCase().includes(q)) return true;
+        if (node.subtitle.toLowerCase().includes(q)) return true;
+        if (node.summary.toLowerCase().includes(q)) return true;
+        if (LAYERS[node.layer].label.toLowerCase().includes(q)) return true;
+        return node.symbols.some((s) =>
+          s.name.toLowerCase().includes(q) || s.desc.toLowerCase().includes(q)
+        );
+      }
+
+      function renderInspector(nodeId) {
+        const node = nodeById.get(nodeId);
+        if (!node) return;
+        const layerInfo = LAYERS[node.layer];
+
+        el.inspLayer.textContent = layerInfo.label;
+        el.inspLayer.style.setProperty("--layer-color", layerInfo.colorVar);
+        el.inspLoc.textContent = node.meta;
+        el.inspTitle.textContent = node.title;
+        el.inspSummary.textContent = node.summary;
+
+        // Key symbols
+        el.inspSymbols.replaceChildren();
+        for (const sym of node.symbols) {
+          const li = document.createElement("li");
+          li.className = "symbol-item";
+          const code = document.createElement("code");
+          code.textContent = sym.name;
+          const p = document.createElement("p");
+          p.textContent = sym.desc;
+          li.append(code, p);
+          el.inspSymbols.appendChild(li);
+        }
+
+        // Outgoing & incoming edges
+        const outgoing = EDGES.filter((e) => e.from === nodeId);
+        const incoming = EDGES.filter((e) => e.to === nodeId);
+
+        function fillLinkList(ul, edges, pickTarget) {
+          ul.replaceChildren();
+          if (edges.length === 0) {
+            const li = document.createElement("li");
+            li.className = "loc-badge";
+            li.textContent = "None";
+            ul.appendChild(li);
+            return;
+          }
+          for (const edge of edges) {
+            const target = nodeById.get(pickTarget(edge));
+            if (!target) continue;
+            const li = document.createElement("li");
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "link-chip";
+
+            const nameSpan = document.createElement("span");
+            nameSpan.textContent = target.title;
+            const relSpan = document.createElement("span");
+            relSpan.className = "link-chip-rel";
+            relSpan.textContent = `(${edge.label})`;
+
+            btn.append(nameSpan, relSpan);
+            btn.addEventListener("click", () => selectNode(target.id, true));
+            li.appendChild(btn);
+            ul.appendChild(li);
+          }
+        }
+
+        fillLinkList(el.inspOutgoing, outgoing, (e) => e.to);
+        fillLinkList(el.inspIncoming, incoming, (e) => e.from);
+
+        // Design notes
+        el.inspNotes.replaceChildren();
+        for (const note of node.notes) {
+          const li = document.createElement("li");
+          li.textContent = note;
+          el.inspNotes.appendChild(li);
+        }
+      }
+
+      function updateView() {
+        const flow = FLOWS[state.activeFlow];
+        const query = state.searchQuery.trim();
+        const selected = state.selectedId;
+
+        // Connected neighbor IDs for the currently selected node
+        const neighborIds = new Set();
+        for (const edge of EDGES) {
+          if (edge.from === selected) neighborIds.add(edge.to);
+          if (edge.to === selected) neighborIds.add(edge.from);
+        }
+
+        // Search hit set
+        const searchHits = new Set();
+        if (query) {
+          for (const node of NODES) {
+            if (matchesSearch(node, query)) searchHits.add(node.id);
+          }
+        }
+
+        // Update flow walkthrough banner using safe DOM node construction
+        if (flow) {
+          el.flowBanner.hidden = false;
+          el.flowBannerTitle.textContent = flow.title;
+          el.flowBannerSteps.replaceChildren();
+          for (const step of flow.steps) {
+            const li = document.createElement("li");
+            const strong = document.createElement("strong");
+            strong.textContent = `${step.lead}: `;
+            li.append(strong, document.createTextNode(step.body));
+            el.flowBannerSteps.appendChild(li);
+          }
+        } else {
+          el.flowBanner.hidden = true;
+        }
+
+        // Update SVG nodes & table rows
+        for (const [id, item] of nodeElements) {
+          const inFlow = !flow || flow.nodes.includes(id);
+          const isSelected = id === selected;
+          const isNeighbor = neighborIds.has(id);
+          const isHit = searchHits.has(id);
+
+          let dimmed = false;
+          if (query) {
+            dimmed = !isHit && !isSelected;
+          } else if (flow) {
+            dimmed = !inFlow;
+          }
+
+          item.group.classList.toggle("is-selected", isSelected);
+          item.group.classList.toggle("is-neighbor", !isSelected && isNeighbor && !flow && !query);
+          item.group.classList.toggle("is-search-hit", isHit);
+          item.group.classList.toggle("is-dimmed", dimmed);
+          item.group.setAttribute("aria-pressed", String(isSelected));
+
+          // Numbered step badge for active flow
+          if (flow && flow.numbered[id]) {
+            item.badgeGroup.setAttribute("display", "inline");
+            item.badgeText.textContent = String(flow.numbered[id]);
+          } else {
+            item.badgeGroup.setAttribute("display", "none");
+          }
+
+          // Synchronize directory table filtering & selection highlight
+          const row = rowElements.get(id);
+          if (row) {
+            row.classList.toggle("is-selected-row", isSelected);
+            row.hidden = Boolean(query) && !isHit;
+          }
+        }
+
+        // Update SVG edges
+        for (const { group, path, edge } of edgeElements.values()) {
+          const touchesSelected = edge.from === selected || edge.to === selected;
+          const inFlow = flow && edge.flows.includes(state.activeFlow);
+
+          let highlighted = false;
+          let flowActive = false;
+          let dimmed = false;
+          let showLabel = false;
+
+          if (flow) {
+            flowActive = Boolean(inFlow);
+            dimmed = !inFlow;
+            showLabel = Boolean(inFlow) && touchesSelected;
+          } else if (query) {
+            const connectsHit = searchHits.has(edge.from) || searchHits.has(edge.to);
+            highlighted = connectsHit && touchesSelected;
+            dimmed = !connectsHit;
+            showLabel = highlighted;
+          } else {
+            highlighted = touchesSelected;
+            dimmed = !touchesSelected;
+            showLabel = touchesSelected;
+          }
+
+          path.classList.toggle("is-highlighted", highlighted);
+          path.classList.toggle("is-flow-active", flowActive);
+          path.classList.toggle("is-dimmed", dimmed);
+          path.setAttribute(
+            "marker-end",
+            highlighted || flowActive ? "url(#arrow-accent)" : "url(#arrow-muted)"
+          );
+          group.classList.toggle("show-label", showLabel);
+        }
+
+        renderInspector(selected);
+      }
+
+      function selectNode(nodeId, shouldAnnounce = false) {
+        if (!nodeById.has(nodeId)) return;
+        state.selectedId = nodeId;
+        updateView();
+        if (shouldAnnounce) {
+          const n = nodeById.get(nodeId);
+          announce(`Selected ${n.title}, ${LAYERS[n.layer].label}.`);
+        }
+      }
+
+      function setFlow(flowId) {
+        state.activeFlow = flowId;
+        for (const btn of el.flowPills) {
+          btn.setAttribute("aria-pressed", String(btn.dataset.flow === flowId));
+        }
+        const flow = FLOWS[flowId];
+        if (flow && !flow.nodes.includes(state.selectedId)) {
+          state.selectedId = flow.nodes[0];
+        }
+        updateView();
+        announce(flow ? `Tracing ${flow.title}.` : "Showing all modules.");
+      }
+
+      /* =====================================================================
+         7. Pan & Zoom Interaction (Non-intrusive: Ctrl+Wheel or Buttons)
+         ===================================================================== */
+      function applyTransform() {
+        el.panZoomLayer.setAttribute(
+          "transform",
+          `translate(${state.tx.toFixed(1)}, ${state.ty.toFixed(1)}) scale(${state.scale.toFixed(3)})`
+        );
+        el.zoomReadout.textContent = `${Math.round(state.scale * 100)}%`;
+      }
+
+      function setZoom(nextScale) {
+        const clamped = Math.min(2.2, Math.max(0.55, nextScale));
+        // Zoom gently toward the center of the 1320×960 canvas
+        const cx = 660;
+        const cy = 480;
+        const ratio = clamped / state.scale;
+        state.tx = cx - (cx - state.tx) * ratio;
+        state.ty = cy - (cy - state.ty) * ratio;
+        state.scale = clamped;
+        applyTransform();
+      }
+
+      function resetView() {
+        state.scale = 1;
+        state.tx = 0;
+        state.ty = 0;
+        applyTransform();
+      }
+
+      el.zoomIn.addEventListener("click", () => setZoom(state.scale + 0.15));
+      el.zoomOut.addEventListener("click", () => setZoom(state.scale - 0.15));
+      el.zoomReset.addEventListener("click", () => {
+        resetView();
+        announce("Diagram view reset to 100%.");
+      });
+
+      el.viewport.addEventListener("wheel", (ev) => {
+        // Require Ctrl/Meta for wheel zoom so normal page scrolling is never hijacked
+        if (!ev.ctrlKey && !ev.metaKey) return;
+        ev.preventDefault();
+        const delta = ev.deltaY < 0 ? 0.12 : -0.12;
+        setZoom(state.scale + delta);
+      }, { passive: false });
+
+      let dragState = null;
+      el.viewport.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0 || ev.target.closest(".node-group")) return;
+        dragState = {
+          pointerId: ev.pointerId,
+          startX: ev.clientX,
+          startY: ev.clientY,
+          origTx: state.tx,
+          origTy: state.ty
+        };
+        el.viewport.setPointerCapture(ev.pointerId);
+        el.viewport.classList.add("is-dragging");
+      });
+
+      el.viewport.addEventListener("pointermove", (ev) => {
+        if (!dragState || ev.pointerId !== dragState.pointerId) return;
+        const rect = el.svg.getBoundingClientRect();
+        const unitsPerPxX = 1320 / Math.max(1, rect.width);
+        const unitsPerPxY = 960 / Math.max(1, rect.height);
+        state.tx = dragState.origTx + (ev.clientX - dragState.startX) * unitsPerPxX;
+        state.ty = dragState.origTy + (ev.clientY - dragState.startY) * unitsPerPxY;
+        applyTransform();
+      });
+
+      function endDrag(ev) {
+        if (!dragState || ev.pointerId !== dragState.pointerId) return;
+        dragState = null;
+        el.viewport.classList.remove("is-dragging");
+      }
+
+      el.viewport.addEventListener("pointerup", endDrag);
+      el.viewport.addEventListener("pointercancel", endDrag);
+
+      /* =====================================================================
+         8. Event Wiring & Bootstrap
+         ===================================================================== */
+      for (const btn of el.flowPills) {
+        btn.addEventListener("click", () => setFlow(btn.dataset.flow));
+      }
+      el.flowClearBtn.addEventListener("click", () => setFlow("all"));
+
+      el.searchInput.addEventListener("input", () => {
+        state.searchQuery = el.searchInput.value;
+        const query = state.searchQuery.trim();
+        if (query) {
+          const firstHit = NODES.find((n) => matchesSearch(n, query));
+          if (firstHit) state.selectedId = firstHit.id;
+          const hitCount = NODES.filter((n) => matchesSearch(n, query)).length;
+          announce(`${hitCount} module${hitCount === 1 ? "" : "s"} matching "${query}".`);
+        } else {
+          announce("Search filter cleared.");
+        }
+        updateView();
+      });
+
+      renderDiagram();
+      renderDirectoryTable();
+      applyTransform();
+      updateView();
+    })();
+  </script>
+</body>
+</html>
