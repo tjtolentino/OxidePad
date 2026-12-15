@@ -1,0 +1,229 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Verify, and Draft Release (Windows x64)
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust MSVC toolchain
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable-x86_64-pc-windows-msvc --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
+          cargo --version
+
+      - name: Ensure Windows SDK rc.exe is on PATH
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command rc.exe -ErrorAction SilentlyContinue)) {
+            $candidates = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe" -ErrorAction SilentlyContinue
+            $rcExe = $candidates |
+              Sort-Object {
+                $verText = Split-Path (Split-Path $_.DirectoryName -Parent) -Leaf
+                try { [version]$verText } catch { [version]"0.0.0.0" }
+              } -Descending |
+              Select-Object -First 1
+
+            if (-not $rcExe) {
+              throw "rc.exe not found in Windows Kits; cannot embed Windows icon resource."
+            }
+
+            Add-Content -Path $env:GITHUB_PATH -Value $rcExe.DirectoryName
+            Write-Host "Added Windows SDK x64 bin directory to PATH: $($rcExe.DirectoryName)"
+          } else {
+            Write-Host "rc.exe already available on PATH: $((Get-Command rc.exe).Source)"
+          }
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Read package version from Cargo.toml
+        id: version
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $metadataJson = cargo metadata --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $metadata = $metadataJson | ConvertFrom-Json
+          $pkg = $metadata.packages | Where-Object { $_.name -eq "oxidepad" } | Select-Object -First 1
+          if (-not $pkg -or [string]::IsNullOrWhiteSpace($pkg.version)) {
+            throw "Failed to read oxidepad version from Cargo.toml."
+          }
+
+          $version = $pkg.version.Trim()
+          if ($version -notmatch '^[0-9A-Za-z._-]+$') {
+            throw "Invalid package version format: $version"
+          }
+
+          $tag = "v$version"
+          Write-Host "Detected version=$version, tag=$tag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+
+      - name: Check compilation
+        run: |
+          cargo check --all-targets --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Clippy lints
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run tests
+        run: |
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build release binary
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package and verify release zip
+        id: package
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $version = $env:APP_VERSION
+          $exeSource = Join-Path $PWD "target\release\oxidepad.exe"
+          $pluginsSource = Join-Path $PWD "plugins"
+
+          if (-not (Test-Path -LiteralPath $exeSource -PathType Leaf)) {
+            throw "Release binary not found at $exeSource"
+          }
+          if (-not (Test-Path -LiteralPath $pluginsSource -PathType Container)) {
+            throw "Plugins directory not found at $pluginsSource"
+          }
+
+          $distDir = Join-Path $PWD "dist"
+          $stageDir = Join-Path $distDir "package"
+          $zipName = "oxidepad-v$version-windows-x86_64.zip"
+          $zipPath = Join-Path $distDir $zipName
+
+          if (Test-Path -LiteralPath $distDir) {
+            Remove-Item -LiteralPath $distDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+          # Stage only oxidepad.exe and the entire plugins directory
+          Copy-Item -LiteralPath $exeSource -Destination (Join-Path $stageDir "oxidepad.exe")
+          Copy-Item -LiteralPath $pluginsSource -Destination (Join-Path $stageDir "plugins") -Recurse
+
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $stageDir,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+
+          # Verify archive contains strictly oxidepad.exe and all files under plugins/
+          $expectedFiles = @("oxidepad.exe")
+          $expectedFiles += Get-ChildItem -LiteralPath $pluginsSource -Recurse -File | ForEach-Object {
+            ([System.IO.Path]::GetRelativePath($PWD, $_.FullName)) -replace '\\', '/'
+          }
+          $expectedSorted = $expectedFiles | Sort-Object
+
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $actualEntries = $archive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }
+            $unexpectedDirs = $actualEntries | Where-Object { $_.EndsWith('/') -and -not $_.StartsWith('plugins/') }
+            if ($unexpectedDirs) {
+              throw "Unexpected directories in archive: $($unexpectedDirs -join ', ')"
+            }
+            $actualSorted = $actualEntries | Where-Object { -not $_.EndsWith('/') } | Sort-Object
+          } finally {
+            $archive.Dispose()
+          }
+
+          $diff = Compare-Object -ReferenceObject $expectedSorted -DifferenceObject $actualSorted
+          if ($diff) {
+            throw "Zip archive contents mismatch:`n$($diff | Out-String)"
+          }
+
+          Write-Host "Verified $zipName ($($actualSorted.Count) files):"
+          $actualSorted | ForEach-Object { Write-Host "  $_" }
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "zip_path=$zipPath"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "zip_name=$zipName"
+
+      - name: Create or update draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          ZIP_PATH: ${{ steps.package.outputs.zip_path }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $tag = $env:RELEASE_TAG
+          $zipPath = $env:ZIP_PATH
+          $targetSha = $env:TARGET_SHA
+
+          $releasesJson = gh release list --limit 100 --json tagName,isDraft
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $releases = @()
+          if (-not [string]::IsNullOrWhiteSpace($releasesJson)) {
+            $releases = @($releasesJson | ConvertFrom-Json)
+          }
+
+          # Never overwrite an already-published release for this version
+          $published = $releases | Where-Object { $_.tagName -eq $tag -and -not $_.isDraft } | Select-Object -First 1
+          if ($published) {
+            Write-Host "::notice::Published release $tag already exists. Skipping release creation; bump version in Cargo.toml for the next release."
+            exit 0
+          }
+
+          # Update an existing draft for this version in place instead of creating duplicates
+          $existingDraft = $releases | Where-Object { $_.tagName -eq $tag -and $_.isDraft } | Select-Object -First 1
+          if ($existingDraft) {
+            Write-Host "Updating existing draft release $tag (target $targetSha)..."
+            gh release edit $tag --draft --target $targetSha
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            gh release upload $tag $zipPath --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "Creating new draft release $tag (target $targetSha)..."
+            gh release create $tag $zipPath --draft --target $targetSha --title "OxidePad $tag" --generate-notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

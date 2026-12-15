@@ -38,6 +38,39 @@ use crate::ui::tab_bar::{
     next_scroll_offset, render_horizontal_tabs, render_vertical_tabs,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileDialogKind {
+    Open,
+    Save,
+}
+
+/// Ensures only one native modal file dialog (Open or Save) can be active at a time.
+#[derive(Debug, Default)]
+struct FileDialogGuard {
+    active: Option<FileDialogKind>,
+}
+
+impl FileDialogGuard {
+    fn try_acquire(&mut self, kind: FileDialogKind) -> bool {
+        if self.active.is_some() {
+            return false;
+        }
+        self.active = Some(kind);
+        true
+    }
+
+    fn release(&mut self, kind: FileDialogKind) {
+        if self.active == Some(kind) {
+            self.active = None;
+        }
+    }
+
+    #[cfg(test)]
+    fn active(&self) -> Option<FileDialogKind> {
+        self.active
+    }
+}
+
 pub struct OxideWorkspace {
     focus_handle: FocusHandle,
     pub editor: Entity<EditorView>,
@@ -58,7 +91,7 @@ pub struct OxideWorkspace {
     show_syntax_picker: bool,
     show_about: bool,
     pending_close_doc_id: Option<String>,
-    save_dialog_open: bool,
+    file_dialog_guard: FileDialogGuard,
     recent_files: Vec<PathBuf>,
     preferred_fonts: Vec<String>,
     other_fonts: Vec<String>,
@@ -253,7 +286,7 @@ impl OxideWorkspace {
             show_syntax_picker: false,
             show_about: false,
             pending_close_doc_id: None,
-            save_dialog_open: false,
+            file_dialog_guard: FileDialogGuard::default(),
             recent_files,
             preferred_fonts,
             other_fonts,
@@ -276,7 +309,7 @@ impl OxideWorkspace {
             workspace.run_autosave_pass(false, cx);
         }
         workspace.scroll_active_tab_into_view(cx);
-        prewarm_save_dialog();
+        prewarm_file_dialogs();
         workspace.start_autosave_loop(cx);
         workspace
     }
@@ -721,18 +754,28 @@ impl OxideWorkspace {
     }
 
     pub fn open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let task = cx
-            .background_executor()
-            .spawn(async move { rfd::FileDialog::new().pick_files() });
+        // Enforce a single active native file dialog at a time.
+        if !self.file_dialog_guard.try_acquire(FileDialogKind::Open) {
+            return;
+        }
+        self.commit_rename_tab(window, cx);
+        self.close_menus(cx);
+
+        // Launch rfd::AsyncFileDialog immediately on its dedicated STA thread (rather than
+        // blocking GPUI's background executor pool) and attach the workspace as parent window
+        // so the dialog stays modal and opens without COM apartment-marshaling delays.
+        let pick_task = rfd::AsyncFileDialog::new().set_parent(window).pick_files();
 
         cx.spawn_in(window, async move |weak_ws, cx| {
-            let Some(paths) = task.await else {
-                return;
-            };
+            let chosen = pick_task.await;
             let _ = weak_ws.update_in(cx, |ws, window, cx| {
-                for path in paths {
-                    ws.open_path(path, window, cx);
+                ws.file_dialog_guard.release(FileDialogKind::Open);
+                if let Some(handles) = chosen {
+                    for handle in handles {
+                        ws.open_path(handle.path().to_path_buf(), window, cx);
+                    }
                 }
+                ws.focus_editor(window, cx);
             });
         })
         .detach();
@@ -899,11 +942,10 @@ impl OxideWorkspace {
             return;
         }
 
-        // Enforce a single active Save / Save As dialog at a time.
-        if self.save_dialog_open {
+        // Enforce a single active native file dialog at a time.
+        if !self.file_dialog_guard.try_acquire(FileDialogKind::Save) {
             return;
         }
-        self.save_dialog_open = true;
 
         let mut dialog = rfd::AsyncFileDialog::new()
             .set_parent(window)
@@ -920,10 +962,12 @@ impl OxideWorkspace {
             dialog = dialog.add_filter(&filter.name, &ext_refs);
         }
 
+        let save_task = dialog.save_file();
+
         cx.spawn_in(window, async move |weak_ws, cx| {
-            let chosen = dialog.save_file().await;
+            let chosen = save_task.await;
             let _ = weak_ws.update_in(cx, |ws, window, cx| {
-                ws.save_dialog_open = false;
+                ws.file_dialog_guard.release(FileDialogKind::Save);
                 if let Some(handle) = chosen {
                     let saved = ws.write_doc_by_id_to_path(
                         &target_doc_id,
@@ -1973,11 +2017,8 @@ fn locate_bundled_plugin_subdir(sub: &str) -> PathBuf {
     }
 }
 
-/// Pre-warms Windows' COM Common Item Dialog (`CLSID_FileSaveDialog`) on a background STA
-/// thread during startup so heavy shell DLLs (`comdlg32`, `ExplorerFrame`, `shell32`,
-/// `propsys`) are already loaded when the user first invokes Save / Save As.
 #[cfg(target_os = "windows")]
-fn prewarm_save_dialog() {
+mod win_dialog_warmup {
     use std::ffi::c_void;
     use std::ptr;
 
@@ -1988,6 +2029,22 @@ fn prewarm_save_dialog() {
         data3: u16,
         data4: [u8; 8],
     }
+
+    // CLSID_FileOpenDialog = {DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}
+    const CLSID_FILE_OPEN_DIALOG: Guid = Guid {
+        data1: 0xDC1C_5A9C,
+        data2: 0xE88A,
+        data3: 0x4DDE,
+        data4: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7],
+    };
+
+    // IID_IFileOpenDialog = {D57C7288-D4AD-4768-BE02-9D969532D960}
+    const IID_IFILE_OPEN_DIALOG: Guid = Guid {
+        data1: 0xD57C_7288,
+        data2: 0xD4AD,
+        data3: 0x4768,
+        data4: [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60],
+    };
 
     // CLSID_FileSaveDialog = {C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}
     const CLSID_FILE_SAVE_DIALOG: Guid = Guid {
@@ -2039,47 +2096,125 @@ fn prewarm_save_dialog() {
         release: unsafe extern "system" fn(*mut c_void) -> u32,
     }
 
+    /// Loads a Windows system DLL strictly from System32 (preventing DLL search-order hijacking)
+    /// so Common Item Dialog dependencies stay resident in memory.
+    unsafe fn preload_system_dll(name: &str) {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+    }
+
+    /// Instantiates and immediately releases a COM Common Item Dialog class to warm its server.
+    unsafe fn instantiate_and_release(clsid: &Guid, iid: &Guid) -> bool {
+        let mut dialog_ptr: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            CoCreateInstance(
+                clsid,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                iid,
+                &mut dialog_ptr,
+            )
+        };
+        if hr >= 0 && !dialog_ptr.is_null() {
+            let vtbl = unsafe { *(dialog_ptr as *const *const IUnknownVtbl) };
+            if !vtbl.is_null() {
+                unsafe { ((*vtbl).release)(dialog_ptr) };
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Runs the synchronous STA COM warmup for both Open and Save file dialogs.
+    /// Returns `(open_ok, save_ok)` so tests can verify both COM classes instantiate cleanly.
+    pub(super) fn warm_dialogs_on_current_thread() -> (bool, bool) {
+        unsafe {
+            // Pin core shell dialog DLLs from System32 so COM does not unload them
+            // after the warmup thread exits.
+            preload_system_dll("comdlg32.dll");
+            preload_system_dll("ExplorerFrame.dll");
+            preload_system_dll("propsys.dll");
+
+            let hr_init = CoInitializeEx(
+                ptr::null_mut(),
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            );
+            if hr_init < 0 {
+                return (false, false);
+            }
+
+            let open_ok = instantiate_and_release(&CLSID_FILE_OPEN_DIALOG, &IID_IFILE_OPEN_DIALOG);
+            let save_ok = instantiate_and_release(&CLSID_FILE_SAVE_DIALOG, &IID_IFILE_SAVE_DIALOG);
+
+            CoUninitialize();
+            (open_ok, save_ok)
+        }
+    }
+}
+
+/// Pre-warms Windows' COM Common Item Dialogs (`CLSID_FileOpenDialog` and
+/// `CLSID_FileSaveDialog`) on a background STA thread during startup so heavy shell DLLs
+/// (`comdlg32`, `ExplorerFrame`, `propsys`) are already loaded before the user first
+/// invokes Open or Save / Save As.
+#[cfg(target_os = "windows")]
+fn prewarm_file_dialogs() {
     static WARMUP_ONCE: std::sync::Once = std::sync::Once::new();
     WARMUP_ONCE.call_once(|| {
         let _ = std::thread::Builder::new()
             .name("oxidepad-dialog-warmup".to_owned())
-            .spawn(|| unsafe {
-                // Pre-load ExplorerFrame.dll from System32 only (prevents DLL search-order hijacking)
-                // so the Windows Common Item Dialog UI dependencies are resident before first Save As.
-                let explorer_frame: Vec<u16> = "ExplorerFrame.dll\0".encode_utf16().collect();
-                let _ = LoadLibraryExW(
-                    explorer_frame.as_ptr(),
-                    ptr::null_mut(),
-                    LOAD_LIBRARY_SEARCH_SYSTEM32,
-                );
-
-                let hr_init = CoInitializeEx(
-                    ptr::null_mut(),
-                    COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
-                );
-                if hr_init < 0 {
-                    return;
-                }
-
-                let mut dialog_ptr: *mut c_void = ptr::null_mut();
-                let hr_create = CoCreateInstance(
-                    &CLSID_FILE_SAVE_DIALOG,
-                    ptr::null_mut(),
-                    CLSCTX_INPROC_SERVER,
-                    &IID_IFILE_SAVE_DIALOG,
-                    &mut dialog_ptr,
-                );
-                if hr_create >= 0 && !dialog_ptr.is_null() {
-                    let vtbl = *(dialog_ptr as *const *const IUnknownVtbl);
-                    if !vtbl.is_null() {
-                        ((*vtbl).release)(dialog_ptr);
-                    }
-                }
-
-                CoUninitialize();
+            .spawn(|| {
+                let _ = win_dialog_warmup::warm_dialogs_on_current_thread();
             });
     });
 }
 
 #[cfg(not(target_os = "windows"))]
-fn prewarm_save_dialog() {}
+fn prewarm_file_dialogs() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_dialog_guard_allows_only_one_dialog_at_a_time() {
+        let mut guard = FileDialogGuard::default();
+        assert_eq!(guard.active(), None);
+
+        // Acquiring Open blocks both duplicate Open dialogs and concurrent Save dialogs.
+        assert!(guard.try_acquire(FileDialogKind::Open));
+        assert_eq!(guard.active(), Some(FileDialogKind::Open));
+        assert!(!guard.try_acquire(FileDialogKind::Open));
+        assert!(!guard.try_acquire(FileDialogKind::Save));
+
+        // Releasing the wrong dialog kind does not clear the active Open lock.
+        guard.release(FileDialogKind::Save);
+        assert_eq!(guard.active(), Some(FileDialogKind::Open));
+
+        // Releasing Open allows acquiring Open or Save again.
+        guard.release(FileDialogKind::Open);
+        assert_eq!(guard.active(), None);
+
+        assert!(guard.try_acquire(FileDialogKind::Save));
+        assert!(!guard.try_acquire(FileDialogKind::Open));
+        guard.release(FileDialogKind::Save);
+        assert_eq!(guard.active(), None);
+        assert!(guard.try_acquire(FileDialogKind::Open));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_file_dialog_com_prewarm_creates_open_and_save_dialogs() {
+        // Run on a dedicated thread so COM STA initialization never collides with the test runner.
+        let (open_ok, save_ok) = std::thread::spawn(win_dialog_warmup::warm_dialogs_on_current_thread)
+            .join()
+            .expect("warmup thread should not panic");
+        assert!(open_ok, "CLSID_FileOpenDialog COM prewarm should succeed");
+        assert!(save_ok, "CLSID_FileSaveDialog COM prewarm should succeed");
+    }
+}

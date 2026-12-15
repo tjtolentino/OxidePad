@@ -107,6 +107,14 @@ The self-contained production folder is `target\release\`, containing:
 
 When distributing OxidePad, ship `oxidepad.exe` together with its adjacent `plugins\` folder (custom user `.toml` plugins in `%LOCALAPPDATA%\OxidePad\plugins\{syntax,themes}\` are also loaded automatically).
 
+### Automated Releases (GitHub Actions)
+
+The workflow in `.github/workflows/release.yml` runs on every push to `main` (and via manual `workflow_dispatch`):
+
+1. Runs `cargo check --all-targets --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, and `cargo build --release --locked` on `windows-latest`.
+2. Packages `oxidepad-v<version>-windows-x86_64.zip` containing only `oxidepad.exe` and the full `plugins\` directory, verifying its exact contents.
+3. Creates or updates a **draft** GitHub Release tagged `v<version>` (from `Cargo.toml`) for manual review before publishing. If a published release already exists for that version, the workflow skips overwriting it until `version` in `Cargo.toml` is bumped.
+
 ### Opening Files from the Command Line
 
 ```powershell

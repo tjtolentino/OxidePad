@@ -1,0 +1,4 @@
+## AGENTS.md
+
+- When running `cargo` commands (`cargo check`, `cargo test`, `cargo clippy`, `cargo build`) on Windows, always prefix them with `cmd /c` (for example: `cmd /c cargo check`) so the subshell exits cleanly upon completion.
+- Always log changes made to history.md with the timestamp as the header. Keep it simple and concise.
