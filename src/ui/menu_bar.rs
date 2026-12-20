@@ -5,9 +5,11 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, div, px, svg,
 };
 
+use crate::editor::IndentStyle;
 use crate::storage::{AppSettings, TabPosition};
 use crate::theme::{ThemeInfo, ThemePalette};
 use crate::ui::find_bar::OverlayMode;
+use crate::ui::indent_popover::PRESET_INDENT_SPACES;
 use crate::ui::workspace::OxideWorkspace;
 
 const NOTEPAD_GLYPH_SVG: &[u8] = include_bytes!("../../assets/oxidepad_glyph.svg");
@@ -28,6 +30,7 @@ pub enum ActiveSubmenu {
     Themes,
     FontFamily,
     FontSize,
+    Indentation,
 }
 
 impl ActiveSubmenu {
@@ -37,7 +40,11 @@ impl ActiveSubmenu {
             (ActiveMenu::File, Self::RecentFiles)
                 | (
                     ActiveMenu::View,
-                    Self::TabPosition | Self::Themes | Self::FontFamily | Self::FontSize
+                    Self::TabPosition
+                        | Self::Themes
+                        | Self::FontFamily
+                        | Self::FontSize
+                        | Self::Indentation
                 )
         )
     }
@@ -499,6 +506,14 @@ fn build_view_menu_items(
             palette,
             cx,
         ),
+        submenu_trigger(
+            "indentation-submenu-trigger",
+            "Indentation",
+            ActiveSubmenu::Indentation,
+            open_submenu,
+            palette,
+            cx,
+        ),
         menu_separator(palette),
         parent_menu_item(
             "Reload Plugins",
@@ -532,6 +547,8 @@ fn build_help_menu_items(
 pub struct SubmenuFlyoutProps<'a> {
     pub submenu: ActiveSubmenu,
     pub settings: &'a AppSettings,
+    pub active_indent_style: IndentStyle,
+    pub active_indent_spaces: usize,
     pub themes: &'a [ThemeInfo],
     pub resolved_theme_id: &'a str,
     pub recent_files: &'a [PathBuf],
@@ -548,6 +565,8 @@ pub fn render_active_submenu(
     let SubmenuFlyoutProps {
         submenu,
         settings,
+        active_indent_style,
+        active_indent_spaces,
         themes,
         resolved_theme_id,
         recent_files,
@@ -586,6 +605,17 @@ pub fn render_active_submenu(
             px(350.0),
             px(214.0),
             build_font_size_submenu_items(settings, palette, cx),
+        ),
+        ActiveSubmenu::Indentation => (
+            px(208.0),
+            px(350.0),
+            px(220.0),
+            build_indentation_submenu_items(
+                active_indent_style,
+                active_indent_spaces,
+                palette,
+                cx,
+            ),
         ),
     };
 
@@ -863,6 +893,74 @@ fn build_font_size_submenu_items(
             }),
         ));
     }
+
+    items
+}
+
+fn build_indentation_submenu_items(
+    indent_style: IndentStyle,
+    active_spaces: usize,
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> Vec<AnyElement> {
+    let is_tabs = indent_style == IndentStyle::Tabs;
+    let is_spaces = indent_style == IndentStyle::Spaces;
+    let is_custom = is_spaces && !PRESET_INDENT_SPACES.contains(&active_spaces);
+
+    let mut items = vec![
+        menu_item(
+            "Indent with Tabs",
+            None,
+            Some(is_tabs),
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.set_indent_style(IndentStyle::Tabs, window, cx);
+            }),
+        ),
+        menu_item(
+            "Indent with Spaces",
+            None,
+            Some(is_spaces),
+            palette,
+            cx.listener(|ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.set_indent_style(IndentStyle::Spaces, window, cx);
+            }),
+        ),
+        menu_separator(palette),
+    ];
+
+    for &count in PRESET_INDENT_SPACES {
+        let is_selected = is_spaces && active_spaces == count;
+        items.push(menu_item(
+            format!("{} Spaces", count),
+            None,
+            Some(is_selected),
+            palette,
+            cx.listener(move |ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.set_indent_spaces(count, window, cx);
+            }),
+        ));
+    }
+
+    items.push(menu_separator(palette));
+    let custom_label = if is_custom {
+        format!("Custom ({} Spaces)...", active_spaces)
+    } else {
+        "Custom Spaces...".to_owned()
+    };
+    items.push(menu_item(
+        custom_label,
+        None,
+        Some(is_custom),
+        palette,
+        cx.listener(|ws, _, window, cx| {
+            ws.close_menus(cx);
+            ws.open_custom_indent_picker(window, cx);
+        }),
+    ));
 
     items
 }

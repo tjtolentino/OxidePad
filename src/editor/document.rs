@@ -11,6 +11,36 @@ use crate::editor::history::{EditHistory, HistoryEntry};
 /// Safety cap on total byte output of a single `replace_all` operation (128 MiB).
 const MAX_REPLACE_ALL_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
 
+/// Allowed bounds and default width for space-based indentation.
+pub const MIN_INDENT_SPACES: usize = 1;
+pub const MAX_INDENT_SPACES: usize = 16;
+pub const DEFAULT_INDENT_SPACES: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum IndentStyle {
+    Spaces,
+    #[default]
+    Tabs,
+}
+
+impl IndentStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Spaces => "Spaces",
+            Self::Tabs => "Tabs",
+        }
+    }
+
+    /// Returns the literal text inserted for one indentation level.
+    pub fn indent_unit(self, spaces: usize) -> String {
+        match self {
+            Self::Spaces => " ".repeat(spaces.clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES)),
+            Self::Tabs => "\t".to_owned(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum LineEnding {
@@ -78,6 +108,8 @@ pub struct Document {
     pub file_path: Option<PathBuf>,
     pub syntax_id: String,
     pub line_ending: LineEnding,
+    pub indent_style: IndentStyle,
+    pub indent_spaces: usize,
     pub disk_fingerprint: Option<(u64, Option<SystemTime>)>,
     rope: Rope,
     anchor: usize,
@@ -100,6 +132,8 @@ impl Document {
             file_path: None,
             syntax_id: "plain".to_owned(),
             line_ending: LineEnding::default(),
+            indent_style: IndentStyle::default(),
+            indent_spaces: DEFAULT_INDENT_SPACES,
             disk_fingerprint: None,
             rope: Rope::new(),
             anchor: 0,
@@ -130,6 +164,8 @@ impl Document {
             file_path,
             syntax_id: syntax_id.into(),
             line_ending,
+            indent_style: IndentStyle::default(),
+            indent_spaces: DEFAULT_INDENT_SPACES,
             disk_fingerprint: None,
             rope: Rope::from_str(&normalized),
             anchor: 0,
@@ -282,6 +318,17 @@ impl Document {
     pub fn toggle_line_ending(&mut self) {
         self.line_ending = self.line_ending.toggled();
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn clamped_indent_spaces(&self) -> usize {
+        self.indent_spaces.clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES)
+    }
+
+    pub fn indent_status_label(&self) -> String {
+        match self.indent_style {
+            IndentStyle::Tabs => "Tabs".to_owned(),
+            IndentStyle::Spaces => format!("Spaces: {}", self.clamped_indent_spaces()),
+        }
     }
 
     pub fn needs_autosave(&self) -> bool {
@@ -553,8 +600,8 @@ impl Document {
         self.replace_byte_range(sel, &inserted);
     }
 
-    pub fn indent_selection(&mut self, tab_spaces: usize) {
-        let indent_unit = " ".repeat(tab_spaces.clamp(1, 16));
+    pub fn indent_selection(&mut self, style: IndentStyle, tab_spaces: usize) {
+        let indent_unit = style.indent_unit(tab_spaces);
         let sel = self.selected_range();
         if sel.is_empty() {
             self.replace_byte_range(sel, &indent_unit);
@@ -589,7 +636,7 @@ impl Document {
     }
 
     pub fn unindent_selection(&mut self, tab_spaces: usize) {
-        let step = tab_spaces.clamp(1, 16);
+        let step = tab_spaces.clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES);
         let sel = self.selected_range();
         let (start_line, _) = self.byte_to_line_col(sel.start);
         let (mut end_line, end_col) = self.byte_to_line_col(sel.end);

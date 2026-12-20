@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use oxidepad::editor::{Document, LineEnding, is_default_untitled_title, split_line_for_wrap};
+use oxidepad::editor::{
+    Document, IndentStyle, LineEnding, is_default_untitled_title, split_line_for_wrap,
+};
 
 #[test]
 fn editing_undo_redo_and_dirty_state_roundtrip() {
@@ -49,11 +51,58 @@ fn auto_indent_and_block_indent_unindent() {
     assert_eq!(doc.text(), "    let x = 1;\n    let y = 2;");
 
     doc.select_all();
-    doc.indent_selection(4);
+    doc.indent_selection(IndentStyle::Spaces, 4);
     assert_eq!(doc.text(), "        let x = 1;\n        let y = 2;");
 
     doc.unindent_selection(4);
     assert_eq!(doc.text(), "    let x = 1;\n    let y = 2;");
+}
+
+#[test]
+fn indent_supports_tabs_and_custom_space_widths() {
+    // 0. New and opened documents default to Tabs indentation.
+    let fresh = Document::new_untitled("tab-ind-0", 1);
+    assert_eq!(fresh.indent_style, IndentStyle::Tabs);
+    assert_eq!(fresh.clamped_indent_spaces(), 4);
+    assert_eq!(fresh.indent_status_label(), "Tabs");
+
+    // 1. Single-cursor and multi-line indentation with Tabs.
+    let mut tab_doc = Document::from_raw_text("tab-ind-1", "main.go", None, "alpha\nbeta", "go");
+    assert_eq!(tab_doc.indent_style, IndentStyle::Tabs);
+    tab_doc.set_cursor(0);
+    tab_doc.indent_selection(IndentStyle::Tabs, 4);
+    assert_eq!(tab_doc.text(), "\talpha\nbeta");
+
+    tab_doc.select_all();
+    tab_doc.indent_selection(IndentStyle::Tabs, 4);
+    assert_eq!(tab_doc.text(), "\t\talpha\n\tbeta");
+
+    tab_doc.unindent_selection(4);
+    assert_eq!(tab_doc.text(), "\talpha\nbeta");
+
+    // Auto-indent on Enter preserves tab indentation.
+    tab_doc.go_to_line(1);
+    tab_doc.move_line_end(false);
+    tab_doc.insert_newline_auto_indent();
+    tab_doc.insert_text("gamma");
+    assert_eq!(tab_doc.text(), "\talpha\n\tgamma\nbeta");
+
+    // 2. Single-cursor and multi-line indentation with a custom space width (3 spaces).
+    let mut space_doc =
+        Document::from_raw_text("tab-ind-2", "notes.txt", None, "one\ntwo", "plain");
+    space_doc.indent_style = IndentStyle::Spaces;
+    space_doc.indent_spaces = 3;
+    assert_eq!(space_doc.indent_status_label(), "Spaces: 3");
+    space_doc.set_cursor(0);
+    space_doc.indent_selection(space_doc.indent_style, space_doc.clamped_indent_spaces());
+    assert_eq!(space_doc.text(), "   one\ntwo");
+
+    space_doc.select_all();
+    space_doc.indent_selection(space_doc.indent_style, space_doc.clamped_indent_spaces());
+    assert_eq!(space_doc.text(), "      one\n   two");
+
+    space_doc.unindent_selection(space_doc.clamped_indent_spaces());
+    assert_eq!(space_doc.text(), "   one\ntwo");
 }
 
 #[test]
@@ -194,7 +243,7 @@ fn cached_word_count_selected_char_count_and_marked_range_clearing() {
 
     // Mutating operations must clear active IME marked_range and clamp tab_spaces safely.
     doc.marked_range = Some(0..5);
-    doc.indent_selection(999_999);
+    doc.indent_selection(IndentStyle::Spaces, 999_999);
     assert!(doc.marked_range.is_none());
     assert!(doc.text().starts_with(&" ".repeat(16)));
 

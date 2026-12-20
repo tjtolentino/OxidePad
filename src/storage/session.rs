@@ -8,7 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::editor::{Document, LineEnding};
+use crate::editor::{
+    DEFAULT_INDENT_SPACES, Document, IndentStyle, LineEnding, MAX_INDENT_SPACES, MIN_INDENT_SPACES,
+};
 use crate::syntax::SyntaxRegistry;
 
 pub const MAX_RECENT_FILES: usize = 15;
@@ -50,6 +52,10 @@ fn default_theme_id() -> String {
     "oxide-dark".to_owned()
 }
 
+fn default_tab_spaces() -> usize {
+    DEFAULT_INDENT_SPACES
+}
+
 pub fn default_editor_font_family() -> String {
     if cfg!(target_os = "windows") {
         "Consolas".to_owned()
@@ -71,6 +77,7 @@ pub struct AppSettings {
     pub word_wrap: bool,
     pub show_line_numbers: bool,
     pub font_size: f32,
+    #[serde(default = "default_tab_spaces")]
     pub tab_spaces: usize,
     pub autosave_enabled: bool,
     pub autosave_interval_secs: u64,
@@ -85,7 +92,7 @@ impl Default for AppSettings {
             word_wrap: false,
             show_line_numbers: true,
             font_size: 14.0,
-            tab_spaces: 4,
+            tab_spaces: default_tab_spaces(),
             autosave_enabled: true,
             autosave_interval_secs: 3,
         }
@@ -102,7 +109,7 @@ impl AppSettings {
     }
 
     pub fn clamped_tab_spaces(&self) -> usize {
-        self.tab_spaces.clamp(1, 16)
+        self.tab_spaces.clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES)
     }
 
     pub fn clamped_autosave_interval_secs(&self) -> u64 {
@@ -123,6 +130,10 @@ pub struct TabSessionEntry {
     pub file_path: Option<PathBuf>,
     pub syntax_id: String,
     pub line_ending: LineEnding,
+    #[serde(default)]
+    pub indent_style: IndentStyle,
+    #[serde(default = "default_tab_spaces")]
+    pub indent_spaces: usize,
     pub cursor_offset: usize,
     pub has_unsaved_buffer: bool,
 }
@@ -343,6 +354,8 @@ impl SessionStore {
                 file_path: doc.file_path.clone(),
                 syntax_id: doc.syntax_id.clone(),
                 line_ending: doc.line_ending,
+                indent_style: doc.indent_style,
+                indent_spaces: doc.clamped_indent_spaces(),
                 cursor_offset: doc.cursor_offset(),
                 has_unsaved_buffer: keep_recovery_buffer,
             });
@@ -430,6 +443,10 @@ impl SessionStore {
             );
             doc.disk_fingerprint = disk_fp;
             doc.line_ending = entry.line_ending;
+            doc.indent_style = entry.indent_style;
+            doc.indent_spaces = entry
+                .indent_spaces
+                .clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES);
             doc.set_cursor(entry.cursor_offset);
             if is_recovered_dirty {
                 doc.mark_dirty_recovered();
@@ -549,6 +566,8 @@ fn build_manifest_json(
             file_path: doc.file_path.clone(),
             syntax_id: doc.syntax_id.clone(),
             line_ending: doc.line_ending,
+            indent_style: doc.indent_style,
+            indent_spaces: doc.clamped_indent_spaces(),
             cursor_offset: doc.cursor_offset(),
             has_unsaved_buffer: doc.file_path.is_none() || doc.is_dirty(),
         })

@@ -12,7 +12,8 @@ OxidePad is a fast, minimal, GPU-accelerated tabbed notepad replacement built in
 - **Flexible Tabbed Workspace**: Position tabs on the **Top**, **Left**, or **Right**, scroll overflowing tab bars via mouse wheel or arrow controls with a pinned `+` button and auto-scroll to the active tab, double-click empty tab-bar space to open a new tab, rename untitled scratch tabs inline (double-click, right-click, or `F2`), with recent-file history and closed-tab restoration.
 - **Plugin-Driven Syntax Highlighting**: All language definitions live externally in `plugins\syntax\*.toml` (15 languages included), populate the Save / Save As file-type list and default extension automatically, and can be extended or hot-reloaded without recompiling.
 - **Plugin-Driven Color Themes**: Dark and light schemes load from `plugins\themes\*.toml` (includes Oxide Dark, Oxide Light, Nord, and Paper Light).
-- **Autosave & Session Restore**: Periodically saves open documents, untitled scratch tabs, and workspace preferences (font family, font size, layout, and theme) across restarts.
+- **Autosave & Session Restore**: Periodically saves open documents, untitled scratch tabs, per-tab indentation settings, and workspace preferences (font family, font size, layout, and theme) across restarts.
+- **Per-Tab Indentation**: Defaults to **Tabs**, with the option to switch any tab to **Spaces** (presets or custom `1–16` spaces) from the status bar or `View → Indentation`, remembered independently per tab.
 
 ## Screenshots
 

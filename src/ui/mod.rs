@@ -3,6 +3,7 @@ pub mod close_confirm_modal;
 pub mod context_menu;
 pub mod editor_view;
 pub mod find_bar;
+pub mod indent_popover;
 pub mod menu_bar;
 pub mod mini_input;
 pub mod status_bar;

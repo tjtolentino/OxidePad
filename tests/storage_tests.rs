@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use oxidepad::editor::Document;
+use oxidepad::editor::{Document, IndentStyle};
 use oxidepad::storage::{
     AppSettings, MAX_RECENT_FILES, SessionStore, TabPosition, normalize_startup_untitled,
     record_recent_file,
@@ -16,6 +16,8 @@ fn autosave_persists_scratch_tabs_tab_position_theme_and_recent_files() {
     fs::write(&backed_file, "fn old() {}\n").unwrap();
 
     let mut scratch = Document::new_untitled("tab-1", 1);
+    scratch.indent_style = IndentStyle::Spaces;
+    scratch.indent_spaces = 3;
     scratch.insert_text("scratch note preserved across restart");
 
     let mut file_doc = Document::from_raw_text(
@@ -25,6 +27,7 @@ fn autosave_persists_scratch_tabs_tab_position_theme_and_recent_files() {
         "fn old() {}\n",
         "rust",
     );
+    assert_eq!(file_doc.indent_style, IndentStyle::Tabs);
     file_doc.mark_saved();
     file_doc.select_all();
     file_doc.insert_text("fn updated() {}\n");
@@ -71,7 +74,13 @@ fn autosave_persists_scratch_tabs_tab_position_theme_and_recent_files() {
         restored[0].document.text(),
         "scratch note preserved across restart"
     );
+    assert_eq!(restored[0].document.indent_style, IndentStyle::Spaces);
+    assert_eq!(restored[0].document.clamped_indent_spaces(), 3);
+    assert_eq!(restored[0].document.indent_status_label(), "Spaces: 3");
     assert!(restored[1].document.text().contains("fn updated()"));
+    assert_eq!(restored[1].document.indent_style, IndentStyle::Tabs);
+    assert_eq!(restored[1].document.clamped_indent_spaces(), 4);
+    assert_eq!(restored[1].document.indent_status_label(), "Tabs");
 }
 
 #[test]
@@ -218,6 +227,8 @@ fn session_load_sanitizes_settings_deduplicates_tab_ids_and_enforces_size_limit(
     assert_eq!(manifest.next_untitled_index, 1);
     assert_eq!(restored.len(), 1, "duplicate tab IDs must be dropped");
     assert_eq!(restored[0].document.title, "hello world");
+    assert_eq!(restored[0].document.indent_style, IndentStyle::Tabs);
+    assert_eq!(restored[0].document.clamped_indent_spaces(), 4);
 
     // Verify bounded file reader rejects files above the limit and non-regular paths.
     let big_file = dir.path().join("too_big.txt");

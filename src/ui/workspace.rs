@@ -13,9 +13,11 @@ use crate::actions::{
     FindPreviousAction, NewTab, NextTab, OpenFile, PreviousTab, QuitApp, ReloadPlugins, RenameTab,
     ReopenClosedTab, SaveFile, SaveFileAs, SetTabsLeft, SetTabsRight, SetTabsTop, ShowAbout,
     ShowFind, ShowGoToLine, ShowReplace, ToggleAutosave, ToggleLineNumbers, ToggleWordWrap,
-    ZoomIn, ZoomOut, ZoomReset,
+    UseSpacesIndentation, UseTabsIndentation, ZoomIn, ZoomOut, ZoomReset,
 };
-use crate::editor::{Document, is_default_untitled_title};
+use crate::editor::{
+    Document, IndentStyle, MAX_INDENT_SPACES, MIN_INDENT_SPACES, is_default_untitled_title,
+};
 use crate::storage::{
     AppSettings, MAX_DOCUMENT_FILE_BYTES, SessionStore, TabPosition, file_fingerprint,
     normalize_startup_untitled, read_file_to_string_limited, record_recent_file, write_file_atomic,
@@ -27,6 +29,9 @@ use crate::ui::close_confirm_modal::render_close_confirm_modal;
 use crate::ui::context_menu::{render_editor_context_menu, render_tab_context_menu};
 use crate::ui::editor_view::EditorView;
 use crate::ui::find_bar::{OverlayBarProps, OverlayMode, render_overlay_bar};
+use crate::ui::indent_popover::{
+    IndentPopoverProps, parse_custom_indent_spaces, render_indent_popover,
+};
 use crate::ui::menu_bar::{
     ActiveMenu, ActiveSubmenu, MenuDropdownProps, SubmenuFlyoutProps, render_active_submenu,
     render_menu_bar, render_menu_dropdown,
@@ -78,6 +83,7 @@ pub struct OxideWorkspace {
     replace_input: Entity<MiniTextInput>,
     goto_input: Entity<MiniTextInput>,
     rename_input: Entity<MiniTextInput>,
+    indent_spaces_input: Entity<MiniTextInput>,
     renaming_tab_index: Option<usize>,
     horizontal_tab_scroll: ScrollHandle,
     vertical_tab_scroll: ScrollHandle,
@@ -89,6 +95,8 @@ pub struct OxideWorkspace {
     context_menu_pos: Option<Point<Pixels>>,
     tab_context_menu: Option<(usize, Point<Pixels>)>,
     show_syntax_picker: bool,
+    show_indent_picker: bool,
+    indent_input_error: Option<String>,
     show_about: bool,
     pending_close_doc_id: Option<String>,
     file_dialog_guard: FileDialogGuard,
@@ -194,6 +202,8 @@ impl OxideWorkspace {
                 ws.open_menu = None;
                 ws.open_submenu = None;
                 ws.show_syntax_picker = false;
+                ws.show_indent_picker = false;
+                ws.indent_input_error = None;
                 ws.tab_context_menu = None;
                 ws.context_menu_pos = Some(pos);
             }
@@ -205,6 +215,7 @@ impl OxideWorkspace {
         let replace_input = cx.new(|cx| MiniTextInput::new("Replace with...", palette, cx));
         let goto_input = cx.new(|cx| MiniTextInput::new("Line number...", palette, cx));
         let rename_input = cx.new(|cx| MiniTextInput::new_compact("Tab name...", palette, cx));
+        let indent_spaces_input = cx.new(|cx| MiniTextInput::new_compact("1-16", palette, cx));
 
         let weak_ws = cx.weak_entity();
         find_input.update(cx, |input, _cx| {
@@ -254,6 +265,23 @@ impl OxideWorkspace {
             });
         });
 
+        indent_spaces_input.update(cx, |input, _cx| {
+            let ws_change = weak_ws.clone();
+            input.set_on_change(move |_, _window, cx| {
+                let _ = ws_change.update(cx, |ws, cx| {
+                    if ws.indent_input_error.take().is_some() {
+                        cx.notify();
+                    }
+                });
+            });
+            let ws_submit = weak_ws.clone();
+            input.set_on_submit(move |_, window, cx| {
+                let _ = ws_submit.update(cx, |ws, cx| {
+                    ws.apply_custom_indent_spaces(window, cx);
+                });
+            });
+        });
+
         let rename_fh = rename_input.focus_handle(cx);
         cx.on_blur(&rename_fh, window, |ws, window, cx| {
             if ws.renaming_tab_index.is_some() {
@@ -273,6 +301,7 @@ impl OxideWorkspace {
             replace_input,
             goto_input,
             rename_input,
+            indent_spaces_input,
             renaming_tab_index: None,
             horizontal_tab_scroll: ScrollHandle::new(),
             vertical_tab_scroll: ScrollHandle::new(),
@@ -284,6 +313,8 @@ impl OxideWorkspace {
             context_menu_pos: None,
             tab_context_menu: None,
             show_syntax_picker: false,
+            show_indent_picker: false,
+            indent_input_error: None,
             show_about: false,
             pending_close_doc_id: None,
             file_dialog_guard: FileDialogGuard::default(),
@@ -380,6 +411,8 @@ impl OxideWorkspace {
         } else {
             self.open_menu = Some(target);
             self.show_syntax_picker = false;
+            self.show_indent_picker = false;
+            self.indent_input_error = None;
             self.context_menu_pos = None;
             self.tab_context_menu = None;
         }
@@ -393,6 +426,8 @@ impl OxideWorkspace {
             self.open_submenu = None;
             if menu.is_some() {
                 self.show_syntax_picker = false;
+                self.show_indent_picker = false;
+                self.indent_input_error = None;
                 self.context_menu_pos = None;
                 self.tab_context_menu = None;
             }
@@ -419,6 +454,8 @@ impl OxideWorkspace {
         self.open_menu = None;
         self.open_submenu = None;
         self.show_syntax_picker = false;
+        self.show_indent_picker = false;
+        self.indent_input_error = None;
         self.context_menu_pos = None;
         self.tab_context_menu = Some((index, pos));
         cx.notify();
@@ -428,12 +465,15 @@ impl OxideWorkspace {
         if self.open_menu.is_some()
             || self.open_submenu.is_some()
             || self.show_syntax_picker
+            || self.show_indent_picker
             || self.context_menu_pos.is_some()
             || self.tab_context_menu.is_some()
         {
             self.open_menu = None;
             self.open_submenu = None;
             self.show_syntax_picker = false;
+            self.show_indent_picker = false;
+            self.indent_input_error = None;
             self.context_menu_pos = None;
             self.tab_context_menu = None;
             cx.notify();
@@ -1093,6 +1133,8 @@ impl OxideWorkspace {
             .update(cx, |i, cx| i.set_palette(palette, cx));
         self.rename_input
             .update(cx, |i, cx| i.set_palette(palette, cx));
+        self.indent_spaces_input
+            .update(cx, |i, cx| i.set_palette(palette, cx));
     }
 
     pub fn toggle_word_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1182,10 +1224,121 @@ impl OxideWorkspace {
         if self.show_syntax_picker {
             self.open_menu = None;
             self.open_submenu = None;
+            self.show_indent_picker = false;
+            self.indent_input_error = None;
             self.context_menu_pos = None;
             self.tab_context_menu = None;
         }
         cx.notify();
+    }
+
+    pub fn toggle_indent_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_indent_picker = !self.show_indent_picker;
+        self.indent_input_error = None;
+        if self.show_indent_picker {
+            self.open_menu = None;
+            self.open_submenu = None;
+            self.show_syntax_picker = false;
+            self.context_menu_pos = None;
+            self.tab_context_menu = None;
+            let current_spaces = self.editor.read(cx).active_doc().clamped_indent_spaces();
+            self.indent_spaces_input
+                .update(cx, |input, cx| input.set_text(current_spaces.to_string(), window, cx));
+        } else {
+            self.focus_editor(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn open_custom_indent_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current_spaces = self.editor.update(cx, |ed, cx| {
+            let doc = ed.active_doc_mut();
+            doc.indent_style = IndentStyle::Spaces;
+            let count = doc.clamped_indent_spaces();
+            cx.notify();
+            count
+        });
+        self.open_menu = None;
+        self.open_submenu = None;
+        self.show_syntax_picker = false;
+        self.context_menu_pos = None;
+        self.tab_context_menu = None;
+        self.show_indent_picker = true;
+        self.indent_input_error = None;
+        self.indent_spaces_input
+            .update(cx, |input, cx| input.set_text(current_spaces.to_string(), window, cx));
+        let fh = self.indent_spaces_input.focus_handle(cx);
+        window.focus(&fh, cx);
+        self.run_autosave_pass(false, cx);
+        cx.notify();
+    }
+
+    pub fn set_indent_style(
+        &mut self,
+        style: IndentStyle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let notice = self.editor.update(cx, |ed, cx| {
+            let doc = ed.active_doc_mut();
+            doc.indent_style = style;
+            let spaces = doc.clamped_indent_spaces();
+            cx.notify();
+            format_indent_notice(style, spaces)
+        });
+        self.show_indent_picker = false;
+        self.indent_input_error = None;
+        self.status_notice = notice;
+        self.focus_editor(window, cx);
+        self.run_autosave_pass(true, cx);
+    }
+
+    pub fn select_spaces_in_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (spaces, notice) = self.editor.update(cx, |ed, cx| {
+            let doc = ed.active_doc_mut();
+            doc.indent_style = IndentStyle::Spaces;
+            let count = doc.clamped_indent_spaces();
+            cx.notify();
+            (count, format_indent_notice(IndentStyle::Spaces, count))
+        });
+        self.indent_input_error = None;
+        self.status_notice = notice;
+        self.indent_spaces_input
+            .update(cx, |input, cx| input.set_text(spaces.to_string(), window, cx));
+        let fh = self.indent_spaces_input.focus_handle(cx);
+        window.focus(&fh, cx);
+        self.run_autosave_pass(true, cx);
+        cx.notify();
+    }
+
+    pub fn set_indent_spaces(&mut self, spaces: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let clamped = spaces.clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES);
+        self.editor.update(cx, |ed, cx| {
+            let doc = ed.active_doc_mut();
+            doc.indent_style = IndentStyle::Spaces;
+            doc.indent_spaces = clamped;
+            cx.notify();
+        });
+        self.show_indent_picker = false;
+        self.indent_input_error = None;
+        self.status_notice = format_indent_notice(IndentStyle::Spaces, clamped);
+        self.focus_editor(window, cx);
+        self.run_autosave_pass(true, cx);
+    }
+
+    pub fn apply_custom_indent_spaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.indent_spaces_input.read(cx).text().to_owned();
+        if let Some(count) = parse_custom_indent_spaces(&raw) {
+            self.set_indent_spaces(count, window, cx);
+        } else {
+            self.indent_input_error = Some(format!(
+                "Enter a number between {} and {}",
+                MIN_INDENT_SPACES, MAX_INDENT_SPACES
+            ));
+            let fh = self.indent_spaces_input.focus_handle(cx);
+            window.focus(&fh, cx);
+            cx.notify();
+        }
     }
 
     pub fn select_syntax(&mut self, syntax_id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1365,6 +1518,7 @@ impl OxideWorkspace {
         if self.open_menu.is_some()
             || self.open_submenu.is_some()
             || self.show_syntax_picker
+            || self.show_indent_picker
             || self.context_menu_pos.is_some()
             || self.tab_context_menu.is_some()
         {
@@ -1561,6 +1715,8 @@ impl Render for OxideWorkspace {
             themes,
             resolved_theme_id,
             active_syntax_id,
+            active_indent_style,
+            active_indent_spaces,
             active_tab_is_untitled,
             has_selection,
             has_multiple_lines,
@@ -1594,6 +1750,7 @@ impl Render for OxideWorkspace {
                 total_chars: active.len_chars(),
                 total_words: active.word_count(),
                 line_ending: active.line_ending,
+                indent_label: active.indent_status_label(),
                 zoom_percent,
                 autosave_enabled: ed.settings.autosave_enabled,
                 syntax_name,
@@ -1629,6 +1786,8 @@ impl Render for OxideWorkspace {
                 themes,
                 resolved_theme,
                 active.syntax_id.clone(),
+                active.indent_style,
+                active.clamped_indent_spaces(),
                 active.is_untitled(),
                 active.has_selection(),
                 active.line_count() > 1,
@@ -1661,6 +1820,7 @@ impl Render for OxideWorkspace {
         });
         let has_floating_popover = self.open_menu.is_some()
             || self.show_syntax_picker
+            || self.show_indent_picker
             || self.context_menu_pos.is_some()
             || tab_context_menu_info.is_some();
 
@@ -1722,6 +1882,12 @@ impl Render for OxideWorkspace {
             }))
             .on_action(cx.listener(|ws, _: &ToggleLineNumbers, _window, cx| {
                 ws.toggle_line_numbers(cx);
+            }))
+            .on_action(cx.listener(|ws, _: &UseTabsIndentation, window, cx| {
+                ws.set_indent_style(IndentStyle::Tabs, window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &UseSpacesIndentation, window, cx| {
+                ws.set_indent_style(IndentStyle::Spaces, window, cx);
             }))
             .on_action(cx.listener(|ws, _: &ToggleAutosave, _window, cx| {
                 ws.toggle_autosave(cx);
@@ -1877,6 +2043,8 @@ impl Render for OxideWorkspace {
                         SubmenuFlyoutProps {
                             submenu,
                             settings: &settings,
+                            active_indent_style,
+                            active_indent_spaces,
                             themes: &themes,
                             resolved_theme_id: &resolved_theme_id,
                             recent_files: &self.recent_files,
@@ -1916,12 +2084,34 @@ impl Render for OxideWorkspace {
                     cx,
                 ))
             })
+            .when(self.show_indent_picker, |root| {
+                root.child(render_indent_popover(
+                    IndentPopoverProps {
+                        indent_style: active_indent_style,
+                        indent_spaces: active_indent_spaces,
+                        spaces_input: &self.indent_spaces_input,
+                        error_message: self.indent_input_error.as_deref(),
+                        palette,
+                    },
+                    cx,
+                ))
+            })
             .when(self.show_about, |root| {
                 root.child(render_about_modal(palette, cx))
             })
             .when_some(pending_close_title, |root, title| {
                 root.child(render_close_confirm_modal(&title, palette, cx))
             })
+    }
+}
+
+fn format_indent_notice(style: IndentStyle, spaces: usize) -> String {
+    match style {
+        IndentStyle::Tabs => "Indentation: Tabs".to_owned(),
+        IndentStyle::Spaces => {
+            let unit = if spaces == 1 { "space" } else { "spaces" };
+            format!("Indentation: {} {}", spaces, unit)
+        }
     }
 }
 

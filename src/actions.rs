@@ -19,6 +19,8 @@ actions!(
         CycleTheme,
         ToggleWordWrap,
         ToggleLineNumbers,
+        UseTabsIndentation,
+        UseSpacesIndentation,
         ToggleAutosave,
         ReloadPlugins,
         ZoomIn,

@@ -15,6 +15,7 @@ pub struct StatusSnapshot {
     pub total_chars: usize,
     pub total_words: usize,
     pub line_ending: LineEnding,
+    pub indent_label: String,
     pub zoom_percent: usize,
     pub autosave_enabled: bool,
     pub syntax_name: String,
@@ -89,6 +90,14 @@ pub fn render_status_bar(
                     palette,
                     cx.listener(|ws, _, _window, cx| {
                         ws.reset_zoom(cx);
+                    }),
+                ))
+                .child(status_pill(
+                    "status-indent",
+                    SharedString::from(snap.indent_label.clone()),
+                    palette,
+                    cx.listener(|ws, _, window, cx| {
+                        ws.toggle_indent_picker(window, cx);
                     }),
                 ))
                 .child(status_pill(

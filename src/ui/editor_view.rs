@@ -613,14 +613,17 @@ impl EditorView {
     }
 
     fn on_tab(&mut self, _: &EditorTab, window: &mut Window, cx: &mut Context<Self>) {
-        let spaces = self.settings.clamped_tab_spaces();
-        self.active_doc_mut().indent_selection(spaces);
+        let doc = self.active_doc_mut();
+        let style = doc.indent_style;
+        let spaces = doc.clamped_indent_spaces();
+        doc.indent_selection(style, spaces);
         self.notify_edit(window, cx);
     }
 
     fn on_backtab(&mut self, _: &EditorBacktab, window: &mut Window, cx: &mut Context<Self>) {
-        let spaces = self.settings.clamped_tab_spaces();
-        self.active_doc_mut().unindent_selection(spaces);
+        let doc = self.active_doc_mut();
+        let spaces = doc.clamped_indent_spaces();
+        doc.unindent_selection(spaces);
         self.notify_edit(window, cx);
     }
 
@@ -1170,7 +1173,7 @@ impl Element for EditorCanvasElement {
 
         let approx_char_width = (f32::from(font_size) * 0.6).max(6.0);
         let wrap_cols = ((text_area_width / approx_char_width).floor() as usize).max(16);
-        let tab_spaces = view.settings.clamped_tab_spaces();
+        let tab_spaces = doc.clamped_indent_spaces();
 
         let visible_lines: Vec<String> = (start_line..max_logical_end)
             .map(|idx| doc.line_text(idx))
