@@ -12,8 +12,9 @@ use crate::actions::{
     ClearRecentFiles, CloseActiveTab, CycleTabPosition, CycleTheme, DismissOverlay, FindNextAction,
     FindPreviousAction, NewTab, NextTab, OpenFile, PreviousTab, QuitApp, ReloadPlugins, RenameTab,
     ReopenClosedTab, SaveFile, SaveFileAs, SetTabsLeft, SetTabsRight, SetTabsTop, ShowAbout,
-    ShowFind, ShowGoToLine, ShowReplace, ToggleAutosave, ToggleLineNumbers, ToggleWordWrap,
-    UseSpacesIndentation, UseTabsIndentation, ZoomIn, ZoomOut, ZoomReset,
+    ShowFind, ShowGoToLine, ShowReplace, ToggleAutosave, ToggleCheckUpdatesOnStartup,
+    ToggleLineNumbers, ToggleWordWrap, UseSpacesIndentation, UseTabsIndentation, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 use crate::editor::{
     Document, IndentStyle, MAX_INDENT_SPACES, MIN_INDENT_SPACES, is_default_untitled_title,
@@ -24,7 +25,7 @@ use crate::storage::{
 };
 use crate::syntax::{SyntaxInfo, SyntaxRegistry};
 use crate::theme::{ThemePalette, ThemeRegistry};
-use crate::ui::about_modal::render_about_modal;
+use crate::ui::about_modal::{APP_VERSION, render_about_modal};
 use crate::ui::close_confirm_modal::render_close_confirm_modal;
 use crate::ui::context_menu::{render_editor_context_menu, render_tab_context_menu};
 use crate::ui::editor_view::EditorView;
@@ -42,6 +43,7 @@ use crate::ui::tab_bar::{
     TabScrollState, TabSummary, compute_horizontal_scroll_step, compute_vertical_scroll_step,
     next_scroll_offset, render_horizontal_tabs, render_vertical_tabs,
 };
+use crate::ui::update_modal::{UpdatePromptState, render_update_modal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileDialogKind {
@@ -99,6 +101,7 @@ pub struct OxideWorkspace {
     indent_input_error: Option<String>,
     show_about: bool,
     pending_close_doc_id: Option<String>,
+    update_prompt: Option<UpdatePromptState>,
     file_dialog_guard: FileDialogGuard,
     recent_files: Vec<PathBuf>,
     preferred_fonts: Vec<String>,
@@ -317,6 +320,7 @@ impl OxideWorkspace {
             indent_input_error: None,
             show_about: false,
             pending_close_doc_id: None,
+            update_prompt: None,
             file_dialog_guard: FileDialogGuard::default(),
             recent_files,
             preferred_fonts,
@@ -342,7 +346,44 @@ impl OxideWorkspace {
         workspace.scroll_active_tab_into_view(cx);
         prewarm_file_dialogs();
         workspace.start_autosave_loop(cx);
+        if workspace.editor.read(cx).settings.check_updates_on_startup {
+            workspace.start_startup_update_check(cx);
+        }
         workspace
+    }
+
+    /// Checks GitHub's latest release endpoint strictly once at startup on a background thread.
+    /// Silently ignores network errors or up-to-date installs so startup stays fast and unobtrusive.
+    fn start_startup_update_check(&self, cx: &mut Context<Self>) {
+        static STARTUP_UPDATE_CHECK_ONCE: std::sync::Once = std::sync::Once::new();
+        let mut should_run = false;
+        STARTUP_UPDATE_CHECK_ONCE.call_once(|| {
+            should_run = true;
+        });
+        if !should_run {
+            return;
+        }
+
+        cx.spawn(async move |weak_ws, cx| {
+            let check_result = cx
+                .background_executor()
+                .spawn(async move { crate::updater::check_for_update(APP_VERSION) })
+                .await;
+
+            if let Ok(Some(update_info)) = check_result {
+                cx.update(|cx| {
+                    let _ = weak_ws.update(cx, |ws, cx| {
+                        // Respect the user's setting in case they disabled startup checks while
+                        // the background request was still in flight.
+                        if ws.editor.read(cx).settings.check_updates_on_startup {
+                            ws.update_prompt = Some(UpdatePromptState::Available(update_info));
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        })
+        .detach();
     }
 
     fn start_autosave_loop(&self, cx: &mut Context<Self>) {
@@ -1168,6 +1209,84 @@ impl OxideWorkspace {
         self.run_autosave_pass(true, cx);
     }
 
+    pub fn toggle_check_updates_on_startup(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.editor.update(cx, |ed, cx| {
+            ed.settings.check_updates_on_startup = !ed.settings.check_updates_on_startup;
+            cx.notify();
+            ed.settings.check_updates_on_startup
+        });
+        self.status_notice = if enabled {
+            "Check for updates on startup enabled".to_owned()
+        } else {
+            "Check for updates on startup disabled".to_owned()
+        };
+        self.run_autosave_pass(true, cx);
+    }
+
+    pub fn dismiss_update_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let can_dismiss = self
+            .update_prompt
+            .as_ref()
+            .is_some_and(|state| !state.is_busy());
+        if can_dismiss {
+            self.update_prompt = None;
+            self.focus_editor(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let info = match self.update_prompt.as_ref() {
+            Some(UpdatePromptState::Available(info))
+            | Some(UpdatePromptState::Failed { info, .. }) => info.clone(),
+            _ => return,
+        };
+
+        // Persist open tabs and scratch recovery buffers before downloading/closing.
+        self.run_autosave_pass(false, cx);
+        self.update_prompt = Some(UpdatePromptState::Downloading(info.clone()));
+        self.status_notice = format!("Downloading update v{}...", info.latest_version);
+        cx.notify();
+
+        let info_for_bg = info.clone();
+        cx.spawn_in(window, async move |weak_ws, cx| {
+            let prepared_result = cx
+                .background_executor()
+                .spawn(async move { crate::updater::download_and_prepare_update(&info_for_bg) })
+                .await;
+
+            let _ = weak_ws.update_in(cx, |ws, _window, cx| match prepared_result {
+                Ok(prepared) => {
+                    ws.update_prompt = Some(UpdatePromptState::Installing(info.clone()));
+                    ws.status_notice = format!("Installing update v{}...", info.latest_version);
+                    ws.run_autosave_pass(false, cx);
+                    match prepared.launch_installer() {
+                        Ok(()) => {
+                            cx.quit();
+                        }
+                        Err(err) => {
+                            ws.update_prompt = Some(UpdatePromptState::Failed {
+                                info,
+                                error: err.to_string(),
+                            });
+                            ws.status_notice = "Update failed".to_owned();
+                            cx.notify();
+                        }
+                    }
+                }
+                Err(err) => {
+                    ws.update_prompt = Some(UpdatePromptState::Failed {
+                        info,
+                        error: err.to_string(),
+                    });
+                    ws.status_notice = "Update failed".to_owned();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn toggle_active_line_ending(&mut self, cx: &mut Context<Self>) {
         self.editor.update(cx, |ed, cx| {
             let doc = ed.active_doc_mut();
@@ -1503,6 +1622,10 @@ impl OxideWorkspace {
     }
 
     pub fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_prompt.is_some() {
+            self.dismiss_update_prompt(window, cx);
+            return;
+        }
         if self.pending_close_doc_id.is_some() {
             self.cancel_close_confirmation(window, cx);
             return;
@@ -1892,6 +2015,9 @@ impl Render for OxideWorkspace {
             .on_action(cx.listener(|ws, _: &ToggleAutosave, _window, cx| {
                 ws.toggle_autosave(cx);
             }))
+            .on_action(cx.listener(|ws, _: &ToggleCheckUpdatesOnStartup, _window, cx| {
+                ws.toggle_check_updates_on_startup(cx);
+            }))
             .on_action(cx.listener(|ws, _: &ReloadPlugins, _window, cx| {
                 ws.reload_all_plugins(cx);
             }))
@@ -2101,6 +2227,9 @@ impl Render for OxideWorkspace {
             })
             .when_some(pending_close_title, |root, title| {
                 root.child(render_close_confirm_modal(&title, palette, cx))
+            })
+            .when_some(self.update_prompt.as_ref(), |root, state| {
+                root.child(render_update_modal(state, palette, cx))
             })
     }
 }

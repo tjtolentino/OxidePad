@@ -3,7 +3,7 @@
 mod actions;
 mod ui;
 
-pub use oxidepad::{editor, storage, syntax, theme};
+pub use oxidepad::{editor, storage, syntax, theme, updater};
 
 use std::path::PathBuf;
 
@@ -162,7 +162,14 @@ fn register_system_menus(cx: &mut App) {
             MenuItem::action("Zoom Out", ZoomOut),
             MenuItem::action("Reset Zoom", ZoomReset),
         ]),
-        Menu::new("Help").items([MenuItem::action("About OxidePad", ShowAbout)]),
+        Menu::new("Help").items([
+            MenuItem::action(
+                "Check for Updates on Startup",
+                ToggleCheckUpdatesOnStartup,
+            ),
+            MenuItem::separator(),
+            MenuItem::action("About OxidePad", ShowAbout),
+        ]),
     ]);
 }
 

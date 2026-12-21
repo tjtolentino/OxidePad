@@ -56,6 +56,10 @@ fn default_tab_spaces() -> usize {
     DEFAULT_INDENT_SPACES
 }
 
+fn default_check_updates_on_startup() -> bool {
+    true
+}
+
 pub fn default_editor_font_family() -> String {
     if cfg!(target_os = "windows") {
         "Consolas".to_owned()
@@ -81,6 +85,8 @@ pub struct AppSettings {
     pub tab_spaces: usize,
     pub autosave_enabled: bool,
     pub autosave_interval_secs: u64,
+    #[serde(default = "default_check_updates_on_startup")]
+    pub check_updates_on_startup: bool,
 }
 
 impl Default for AppSettings {
@@ -95,6 +101,7 @@ impl Default for AppSettings {
             tab_spaces: default_tab_spaces(),
             autosave_enabled: true,
             autosave_interval_secs: 3,
+            check_updates_on_startup: true,
         }
     }
 }

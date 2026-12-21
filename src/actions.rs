@@ -22,6 +22,7 @@ actions!(
         UseTabsIndentation,
         UseSpacesIndentation,
         ToggleAutosave,
+        ToggleCheckUpdatesOnStartup,
         ReloadPlugins,
         ZoomIn,
         ZoomOut,

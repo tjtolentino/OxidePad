@@ -14,6 +14,7 @@ OxidePad is a fast, minimal, GPU-accelerated tabbed notepad replacement built in
 - **Plugin-Driven Color Themes**: Dark and light schemes load from `plugins\themes\*.toml` (includes Oxide Dark, Oxide Light, Nord, and Paper Light).
 - **Autosave & Session Restore**: Periodically saves open documents, untitled scratch tabs, per-tab indentation settings, and workspace preferences (font family, font size, layout, and theme) across restarts.
 - **Per-Tab Indentation**: Defaults to **Tabs**, with the option to switch any tab to **Spaces** (presets or custom `1–16` spaces) from the status bar or `View → Indentation`, remembered independently per tab.
+- **Startup Self-Update**: Checks GitHub Releases once at startup for newer versions (can be disabled anytime under `Help → Check for Updates on Startup`), prompts before updating, and safely downloads and extracts the latest release into the same folder as the running app after closing running instances in that folder and autosaving open tabs.
 
 ## Screenshots
 

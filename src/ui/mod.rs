@@ -8,6 +8,7 @@ pub mod menu_bar;
 pub mod mini_input;
 pub mod status_bar;
 pub mod tab_bar;
+pub mod update_modal;
 pub mod workspace;
 
 pub use workspace::OxideWorkspace;

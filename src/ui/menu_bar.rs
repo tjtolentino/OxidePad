@@ -163,7 +163,7 @@ pub fn render_menu_dropdown(
         ActiveMenu::File => (px(34.0), px(244.0)),
         ActiveMenu::Edit => (px(78.0), px(252.0)),
         ActiveMenu::View => (px(124.0), px(228.0)),
-        ActiveMenu::Help => (px(172.0), px(210.0)),
+        ActiveMenu::Help => (px(172.0), px(248.0)),
     };
 
     let items: Vec<AnyElement> = match menu {
@@ -172,7 +172,7 @@ pub fn render_menu_dropdown(
         }
         ActiveMenu::Edit => build_edit_menu_items(palette, cx),
         ActiveMenu::View => build_view_menu_items(settings, open_submenu, palette, cx),
-        ActiveMenu::Help => build_help_menu_items(palette, cx),
+        ActiveMenu::Help => build_help_menu_items(settings, palette, cx),
     };
 
     div()
@@ -530,18 +530,32 @@ fn build_view_menu_items(
 }
 
 fn build_help_menu_items(
+    settings: &AppSettings,
     palette: ThemePalette,
     cx: &mut Context<OxideWorkspace>,
 ) -> Vec<AnyElement> {
-    vec![menu_item(
-        "About OxidePad",
-        Some("F1"),
-        None,
-        palette,
-        cx.listener(|ws, _, _window, cx| {
-            ws.open_about(cx);
-        }),
-    )]
+    vec![
+        menu_item(
+            "Check for Updates on Startup",
+            None,
+            Some(settings.check_updates_on_startup),
+            palette,
+            cx.listener(|ws, _, _window, cx| {
+                ws.close_menus(cx);
+                ws.toggle_check_updates_on_startup(cx);
+            }),
+        ),
+        menu_separator(palette),
+        menu_item(
+            "About OxidePad",
+            Some("F1"),
+            None,
+            palette,
+            cx.listener(|ws, _, _window, cx| {
+                ws.open_about(cx);
+            }),
+        ),
+    ]
 }
 
 pub struct SubmenuFlyoutProps<'a> {
