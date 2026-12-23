@@ -28,40 +28,27 @@ use crate::storage::AppSettings;
 use crate::syntax::{HighlightSpan, SyntaxRegistry, TokenKind};
 use crate::theme::{ThemePalette, ThemeRegistry};
 
+/// One contiguous non-tab piece of a rendered visual row, positioned at its
+/// tab-stop-aligned horizontal offset from `row.text_left`.
 #[derive(Clone)]
-enum TabMapping {
-    Identity(usize),
-    Mapped {
-        doc_to_disp: Vec<usize>,
-        disp_to_doc: Vec<usize>,
-    },
+struct ShapedChunk {
+    /// Byte range relative to the row's `doc_byte_start` (never contains `\t`).
+    rel_doc_range: Range<usize>,
+    /// Horizontal pixel offset from `row.text_left`.
+    x_offset: Pixels,
+    shaped_line: ShapedLine,
 }
 
-impl TabMapping {
-    fn doc_to_disp(&self, rel_doc: usize) -> usize {
-        match self {
-            Self::Identity(len) => rel_doc.min(*len),
-            Self::Mapped { doc_to_disp, .. } => {
-                doc_to_disp[rel_doc.min(doc_to_disp.len().saturating_sub(1))]
-            }
-        }
+/// Advances `current_x` to the next shared tab stop multiple of `tab_stop_px`,
+/// guaranteeing at least `min_advance_px` of separation so subpixel rounding
+/// never collapses or double-jumps a tab stop.
+fn next_tab_stop_px(current_x: f32, tab_stop_px: f32, min_advance_px: f32) -> f32 {
+    if !tab_stop_px.is_finite() || tab_stop_px <= 0.0 {
+        return current_x;
     }
-
-    fn disp_to_doc(&self, disp_idx: usize) -> usize {
-        match self {
-            Self::Identity(len) => disp_idx.min(*len),
-            Self::Mapped { disp_to_doc, .. } => {
-                disp_to_doc[disp_idx.min(disp_to_doc.len().saturating_sub(1))]
-            }
-        }
-    }
-
-    fn doc_byte_len(&self) -> usize {
-        match self {
-            Self::Identity(len) => *len,
-            Self::Mapped { doc_to_disp, .. } => doc_to_disp.len().saturating_sub(1),
-        }
-    }
+    let eps = min_advance_px.clamp(0.0, tab_stop_px * 0.5);
+    let stop_index = ((current_x + eps) / tab_stop_px).floor() + 1.0;
+    stop_index * tab_stop_px
 }
 
 #[derive(Clone)]
@@ -119,25 +106,70 @@ fn compute_url_tooltip_position(
 #[derive(Clone)]
 struct RenderedRowHitbox {
     doc_byte_start: usize,
+    doc_byte_len: usize,
     top: Pixels,
     bottom: Pixels,
     text_left: Pixels,
-    shaped_line: ShapedLine,
-    tab_map: TabMapping,
+    chunks: Vec<ShapedChunk>,
     url_hitboxes: Vec<UrlHitbox>,
 }
 
 impl RenderedRowHitbox {
     fn doc_byte_for_x(&self, x: Pixels) -> usize {
+        if self.chunks.is_empty() {
+            return self.doc_byte_start;
+        }
         let rel_x = (x - self.text_left).max(px(0.0));
-        let disp_idx = self.shaped_line.closest_index_for_x(rel_x);
-        self.doc_byte_start + self.tab_map.disp_to_doc(disp_idx)
+        let idx = self
+            .chunks
+            .partition_point(|c| c.x_offset <= rel_x)
+            .saturating_sub(1);
+        let chunk = &self.chunks[idx];
+        let chunk_end_x = chunk.x_offset + chunk.shaped_line.width();
+
+        if rel_x <= chunk_end_x {
+            let local_x = (rel_x - chunk.x_offset).max(px(0.0));
+            let local_byte = if chunk.rel_doc_range.is_empty() {
+                0
+            } else {
+                chunk.shaped_line.closest_index_for_x(local_x)
+            };
+            return self.doc_byte_start
+                + (chunk.rel_doc_range.start + local_byte).min(chunk.rel_doc_range.end);
+        }
+
+        if let Some(next_chunk) = self.chunks.get(idx + 1) {
+            // Click landed inside the tab gap between `chunk` and `next_chunk`.
+            let midpoint = (chunk_end_x + next_chunk.x_offset) * 0.5;
+            return if rel_x < midpoint {
+                self.doc_byte_start + chunk.rel_doc_range.end
+            } else {
+                self.doc_byte_start + next_chunk.rel_doc_range.start
+            };
+        }
+
+        self.doc_byte_start + chunk.rel_doc_range.end
     }
 
     fn x_for_doc_byte(&self, doc_byte: usize) -> Pixels {
-        let rel = doc_byte.saturating_sub(self.doc_byte_start);
-        let disp_idx = self.tab_map.doc_to_disp(rel);
-        self.text_left + self.shaped_line.x_for_index(disp_idx)
+        if self.chunks.is_empty() {
+            return self.text_left;
+        }
+        let rel = doc_byte
+            .saturating_sub(self.doc_byte_start)
+            .min(self.doc_byte_len);
+        let idx = self
+            .chunks
+            .partition_point(|c| c.rel_doc_range.end < rel)
+            .min(self.chunks.len() - 1);
+        let chunk = &self.chunks[idx];
+        let local = rel.saturating_sub(chunk.rel_doc_range.start);
+        let local_x = if chunk.rel_doc_range.is_empty() {
+            px(0.0)
+        } else {
+            chunk.shaped_line.x_for_index(local)
+        };
+        self.text_left + chunk.x_offset + local_x
     }
 }
 
@@ -1246,7 +1278,7 @@ impl EntityInputHandler for EditorView {
     ) -> Option<Bounds<Pixels>> {
         let utf8 = self.active_doc().utf16_range_to_utf8(&range_utf16);
         for row in &self.last_rows {
-            let row_end = row.doc_byte_start + row.tab_map.doc_byte_len();
+            let row_end = row.doc_byte_start + row.doc_byte_len;
             if utf8.start >= row.doc_byte_start && utf8.start <= row_end {
                 let x1 = row.x_for_doc_byte(utf8.start);
                 let x2 = row.x_for_doc_byte(utf8.end.min(row_end));
@@ -1293,8 +1325,6 @@ struct VisualSegment {
 struct PaintedRow {
     gutter_line: Option<ShapedLine>,
     gutter_pos: Point<Pixels>,
-    code_line: ShapedLine,
-    code_pos: Point<Pixels>,
     active_bg: Option<PaintQuad>,
     find_quads: Vec<PaintQuad>,
     selection_quad: Option<PaintQuad>,
@@ -1396,6 +1426,35 @@ impl Element for EditorCanvasElement {
         let approx_char_width = (f32::from(font_size) * 0.6).max(6.0);
         let wrap_cols = ((text_area_width / approx_char_width).floor() as usize).max(16);
         let tab_spaces = doc.clamped_indent_spaces();
+        // Measure one tab stop once per frame using digit width, which matches cell width
+        // in monospace fonts and provides consistent visual columns in proportional fonts.
+        let tab_sample = "0".repeat(tab_spaces);
+        let tab_sample_run = TextRun {
+            len: tab_sample.len(),
+            font: base_font.clone(),
+            color: palette.syntax.plain.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let measured_tab_w = f32::from(
+            window
+                .text_system()
+                .shape_line(
+                    SharedString::from(tab_sample),
+                    font_size,
+                    &[tab_sample_run],
+                    None,
+                )
+                .width(),
+        );
+        let tab_stop_px = if measured_tab_w.is_finite() && measured_tab_w > 0.0 {
+            measured_tab_w
+        } else {
+            (f32::from(font_size) * 0.6 * tab_spaces as f32).max(1.0)
+        };
+        let cell_px = tab_stop_px / tab_spaces as f32;
+        let min_tab_advance_px = (cell_px * 0.25).max(0.25);
 
         let visible_lines: Vec<String> = (start_line..max_logical_end)
             .map(|idx| doc.line_text(idx))
@@ -1447,7 +1506,6 @@ impl Element for EditorCanvasElement {
 
             let full_line = &visible_lines[seg.line_idx - start_line];
             let raw_slice = &full_line[seg.line_local_range.clone()];
-            let (display_str, tab_map) = expand_tabs_with_mapping(raw_slice, tab_spaces);
 
             let spans_for_line = line_highlights
                 .get(seg.line_idx - start_line)
@@ -1458,42 +1516,67 @@ impl Element for EditorCanvasElement {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
 
-            let seg_url_disp_ranges: Vec<Range<usize>> = urls_for_line
-                .iter()
-                .filter_map(|u| {
-                    if u.range.end <= seg.line_local_range.start
-                        || u.range.start >= seg.line_local_range.end
-                    {
-                        return None;
-                    }
-                    let rel_start =
-                        u.range.start.max(seg.line_local_range.start) - seg.line_local_range.start;
-                    let rel_end =
-                        u.range.end.min(seg.line_local_range.end) - seg.line_local_range.start;
-                    let d_start = tab_map.doc_to_disp(rel_start);
-                    let d_end = tab_map.doc_to_disp(rel_end);
-                    (d_end > d_start).then_some(d_start..d_end)
-                })
-                .collect();
+            let mut chunks = Vec::new();
+            let mut pen_x = 0.0f32;
+            let mut rel_offset = 0usize;
 
-            let runs = build_runs_for_segment(
-                &display_str,
-                &seg.line_local_range,
-                seg.doc_byte_start,
-                &tab_map,
-                spans_for_line,
-                &seg_url_disp_ranges,
-                doc.marked_range.as_ref(),
-                &base_font,
-                &palette,
-            );
+            for (chunk_idx, piece) in raw_slice.split('\t').enumerate() {
+                if chunk_idx > 0 {
+                    pen_x = next_tab_stop_px(pen_x, tab_stop_px, min_tab_advance_px);
+                    rel_offset += 1; // Skip the `\t` byte in `raw_slice`.
+                }
+                let rel_start = rel_offset;
+                let rel_end = rel_start + piece.len();
+                rel_offset = rel_end;
 
-            let code_line = window.text_system().shape_line(
-                SharedString::from(display_str),
-                font_size,
-                &runs,
-                None,
-            );
+                let shaped_line = if piece.is_empty() {
+                    ShapedLine::default()
+                } else {
+                    let chunk_local_range = (seg.line_local_range.start + rel_start)
+                        ..(seg.line_local_range.start + rel_end);
+                    let chunk_doc_start = seg.doc_byte_start + rel_start;
+                    let chunk_url_ranges: Vec<Range<usize>> = urls_for_line
+                        .iter()
+                        .filter_map(|u| {
+                            if u.range.end <= chunk_local_range.start
+                                || u.range.start >= chunk_local_range.end
+                            {
+                                return None;
+                            }
+                            let s = u.range.start.max(chunk_local_range.start)
+                                - chunk_local_range.start;
+                            let e = u.range.end.min(chunk_local_range.end)
+                                - chunk_local_range.start;
+                            (e > s).then_some(s..e)
+                        })
+                        .collect();
+
+                    let runs = build_runs_for_chunk(
+                        piece,
+                        &chunk_local_range,
+                        chunk_doc_start,
+                        spans_for_line,
+                        &chunk_url_ranges,
+                        doc.marked_range.as_ref(),
+                        &base_font,
+                        &palette,
+                    );
+                    window.text_system().shape_line(
+                        SharedString::from(piece.to_owned()),
+                        font_size,
+                        &runs,
+                        None,
+                    )
+                };
+
+                let chunk_x = px(pen_x);
+                pen_x += f32::from(shaped_line.width());
+                chunks.push(ShapedChunk {
+                    rel_doc_range: rel_start..rel_end,
+                    x_offset: chunk_x,
+                    shaped_line,
+                });
+            }
 
             let gutter_line = if view.settings.show_line_numbers && seg.is_first_segment {
                 let num_str = format!("{:>width$}", seg.line_idx + 1, width = digits);
@@ -1534,11 +1617,11 @@ impl Element for EditorCanvasElement {
 
             let mut hitbox = RenderedRowHitbox {
                 doc_byte_start: seg.doc_byte_start,
+                doc_byte_len: raw_slice.len(),
                 top: row_top,
                 bottom: row_bottom,
                 text_left,
-                shaped_line: code_line.clone(),
-                tab_map,
+                chunks,
                 url_hitboxes: Vec::new(),
             };
             hitbox.url_hitboxes = urls_for_line
@@ -1622,8 +1705,6 @@ impl Element for EditorCanvasElement {
             painted_rows.push(PaintedRow {
                 gutter_line,
                 gutter_pos: point(bounds.left() + px(10.0), row_top),
-                code_line,
-                code_pos: point(text_left, row_top),
                 active_bg,
                 find_quads,
                 selection_quad,
@@ -1726,9 +1807,14 @@ impl Element for EditorCanvasElement {
             if let Some(gline) = row.gutter_line.take() {
                 let _ = gline.paint(row.gutter_pos, lh, TextAlign::Left, None, window, cx);
             }
-            let _ = row
-                .code_line
-                .paint(row.code_pos, lh, TextAlign::Left, None, window, cx);
+            for chunk in &row.hitbox.chunks {
+                if !chunk.rel_doc_range.is_empty() {
+                    let pos = point(row.hitbox.text_left + chunk.x_offset, row.hitbox.top);
+                    let _ = chunk
+                        .shaped_line
+                        .paint(pos, lh, TextAlign::Left, None, window, cx);
+                }
+            }
             if is_focused
                 && let Some(cursor_q) = row.cursor_quad.take()
             {
@@ -1889,119 +1975,78 @@ impl Render for EditorView {
     }
 }
 
-fn expand_tabs_with_mapping(raw_slice: &str, tab_spaces: usize) -> (String, TabMapping) {
-    let tab_w = tab_spaces.clamp(1, 16);
-    if !raw_slice.contains('\t') {
-        return (raw_slice.to_owned(), TabMapping::Identity(raw_slice.len()));
-    }
-
-    let mut display = String::with_capacity(raw_slice.len() + 8);
-    let mut doc_to_disp = vec![0usize; raw_slice.len() + 1];
-    let mut disp_to_doc = Vec::with_capacity(raw_slice.len() + 9);
-
-    for (doc_idx, ch) in raw_slice.char_indices() {
-        let disp_start = display.len();
-        if ch == '\t' {
-            doc_to_disp[doc_idx] = disp_start;
-            for s in 0..tab_w {
-                display.push(' ');
-                let mapped_doc = if s * 2 < tab_w { doc_idx } else { doc_idx + 1 };
-                disp_to_doc.push(mapped_doc);
-            }
-        } else {
-            let clen = ch.len_utf8();
-            display.push(ch);
-            for b in 0..clen {
-                doc_to_disp[doc_idx + b] = disp_start + b;
-                disp_to_doc.push(doc_idx);
-            }
-        }
-    }
-    doc_to_disp[raw_slice.len()] = display.len();
-    disp_to_doc.push(raw_slice.len());
-
-    (
-        display,
-        TabMapping::Mapped {
-            doc_to_disp,
-            disp_to_doc,
-        },
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
-fn build_runs_for_segment(
-    display_str: &str,
-    local_range: &Range<usize>,
-    doc_byte_start: usize,
-    tab_map: &TabMapping,
+fn build_runs_for_chunk(
+    chunk_text: &str,
+    chunk_local_range: &Range<usize>,
+    chunk_doc_start: usize,
     line_spans: &[HighlightSpan],
-    url_disp_ranges: &[Range<usize>],
+    url_ranges: &[Range<usize>],
     marked_range: Option<&Range<usize>>,
     font: &gpui::Font,
     palette: &ThemePalette,
 ) -> Vec<TextRun> {
-    if display_str.is_empty() {
+    if chunk_text.is_empty() {
         return Vec::new();
     }
 
-    let seg_len = local_range.end - local_range.start;
-    let marked_disp: Option<Range<usize>> = marked_range.and_then(|mr| {
-        let seg_doc_end = doc_byte_start + seg_len;
-        if mr.end > doc_byte_start && mr.start < seg_doc_end {
-            let r_start = mr.start.saturating_sub(doc_byte_start);
-            let r_end = mr.end.min(seg_doc_end).saturating_sub(doc_byte_start);
-            Some(tab_map.doc_to_disp(r_start)..tab_map.doc_to_disp(r_end))
+    let chunk_len = chunk_text.len();
+    let marked_local: Option<Range<usize>> = marked_range.and_then(|mr| {
+        let chunk_doc_end = chunk_doc_start + chunk_len;
+        if mr.end > chunk_doc_start && mr.start < chunk_doc_end {
+            let r_start = mr.start.saturating_sub(chunk_doc_start);
+            let r_end = mr.end.min(chunk_doc_end).saturating_sub(chunk_doc_start);
+            Some(r_start..r_end)
         } else {
             None
         }
     });
 
     let mut runs: Vec<TextRun> = Vec::new();
-    let mut covered_disp = 0usize;
+    let mut covered = 0usize;
 
     for span in line_spans {
-        if span.range.end <= local_range.start || span.range.start >= local_range.end {
+        if span.range.end <= chunk_local_range.start || span.range.start >= chunk_local_range.end {
             continue;
         }
-        let rel_start = span.range.start.max(local_range.start) - local_range.start;
-        let rel_end = span.range.end.min(local_range.end) - local_range.start;
-        let disp_start = tab_map.doc_to_disp(rel_start).max(covered_disp);
-        let disp_end = tab_map.doc_to_disp(rel_end).max(disp_start);
+        let span_start = (span.range.start.max(chunk_local_range.start) - chunk_local_range.start)
+            .max(covered);
+        let span_end = (span.range.end.min(chunk_local_range.end) - chunk_local_range.start)
+            .max(span_start);
 
-        if disp_start > covered_disp {
+        if span_start > covered {
             push_run_with_overlays(
                 &mut runs,
-                covered_disp..disp_start,
+                covered..span_start,
                 TokenKind::Plain,
-                url_disp_ranges,
-                marked_disp.as_ref(),
+                url_ranges,
+                marked_local.as_ref(),
                 font,
                 palette,
             );
-            covered_disp = disp_start;
+            covered = span_start;
         }
-        if disp_end > disp_start {
+        if span_end > span_start {
             push_run_with_overlays(
                 &mut runs,
-                disp_start..disp_end,
+                span_start..span_end,
                 span.kind,
-                url_disp_ranges,
-                marked_disp.as_ref(),
+                url_ranges,
+                marked_local.as_ref(),
                 font,
                 palette,
             );
-            covered_disp = disp_end;
+            covered = span_end;
         }
     }
 
-    if covered_disp < display_str.len() {
+    if covered < chunk_len {
         push_run_with_overlays(
             &mut runs,
-            covered_disp..display_str.len(),
+            covered..chunk_len,
             TokenKind::Plain,
-            url_disp_ranges,
-            marked_disp.as_ref(),
+            url_ranges,
+            marked_local.as_ref(),
             font,
             palette,
         );
@@ -2100,7 +2145,7 @@ mod tests {
     use super::{
         SCROLLBAR_MIN_THUMB_HEIGHT, SCROLLBAR_TRACK_WIDTH, ScrollbarMetrics,
         URL_TOOLTIP_EDGE_MARGIN_PX, URL_TOOLTIP_ESTIMATED_HEIGHT, URL_TOOLTIP_ESTIMATED_WIDTH,
-        URL_TOOLTIP_GAP_PX, UrlTooltipAnchor, compute_url_tooltip_position,
+        URL_TOOLTIP_GAP_PX, UrlTooltipAnchor, compute_url_tooltip_position, next_tab_stop_px,
     };
 
     #[test]
@@ -2216,6 +2261,47 @@ mod tests {
             compute_url_tooltip_position(right_anchor, 20.0, 60.0, 800.0, 600.0);
         let expected_max_left = 800.0 - URL_TOOLTIP_ESTIMATED_WIDTH - URL_TOOLTIP_EDGE_MARGIN_PX;
         assert!((clamped_left - expected_max_left).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pixel_tab_stops_align_across_lines_for_monospace_proportional_and_drift() {
+        // Monospace 4-space tab stop: cell = 8px, tab_stop = 32px, min_advance = 2px.
+        let cell = 8.0f32;
+        let tab_stop = cell * 4.0;
+        let min_adv = cell * 0.25;
+
+        // 0, 1, 2, and 3 characters before a tab all align to the first stop (32px).
+        for chars in 0..4 {
+            let stop = next_tab_stop_px(chars as f32 * cell, tab_stop, min_adv);
+            assert!((stop - 32.0).abs() < 1e-4, "chars={chars} got {stop}");
+        }
+
+        // Exactly 4 characters (and slight negative/positive subpixel drift) advance to 64px.
+        for x in [31.95f32, 32.0, 32.05, 40.0, 48.0, 56.0] {
+            let stop = next_tab_stop_px(x, tab_stop, min_adv);
+            assert!((stop - 64.0).abs() < 1e-4, "x={x} got {stop}");
+        }
+
+        // Consecutive tabs step cleanly across stops: 0 -> 32 -> 64 -> 96.
+        let t1 = next_tab_stop_px(0.0, tab_stop, min_adv);
+        let t2 = next_tab_stop_px(t1, tab_stop, min_adv);
+        let t3 = next_tab_stop_px(t2, tab_stop, min_adv);
+        assert!((t1 - 32.0).abs() < 1e-4);
+        assert!((t2 - 64.0).abs() < 1e-4);
+        assert!((t3 - 96.0).abs() < 1e-4);
+
+        // Proportional prefixes of varying pixel widths align to the same shared stop.
+        let narrow_prefix = next_tab_stop_px(9.5, tab_stop, min_adv); // e.g. "iii"
+        let wide_prefix = next_tab_stop_px(26.0, tab_stop, min_adv); // e.g. "WW"
+        assert!((narrow_prefix - wide_prefix).abs() < 1e-4);
+        assert!((narrow_prefix - 32.0).abs() < 1e-4);
+
+        // Almost-touching proportional prefix (31px vs 32px stop) jumps to 64px so words never collide.
+        assert!((next_tab_stop_px(31.0, tab_stop, min_adv) - 64.0).abs() < 1e-4);
+
+        // Works for 1-space tab width too (tab_stop = 8px).
+        assert!((next_tab_stop_px(0.0, cell, min_adv) - 8.0).abs() < 1e-4);
+        assert!((next_tab_stop_px(8.0, cell, min_adv) - 16.0).abs() < 1e-4);
     }
 }
 

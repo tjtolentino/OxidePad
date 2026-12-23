@@ -3311,7 +3311,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepad"
-version = "26.12.23"
+version = "26.12.24"
 dependencies = [
  "anyhow",
  "dirs",

@@ -1,6 +1,6 @@
 [package]
 name = "oxidepad"
-version = "26.12.23"
+version = "26.12.24"
 edition = "2024"
 authors = ["tjtolentino"]
 description = "Clean, GPU-accelerated tabbed notepad replacement built with Rust and GPUI"

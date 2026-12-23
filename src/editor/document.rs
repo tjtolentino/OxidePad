@@ -42,6 +42,27 @@ impl IndentStyle {
     }
 }
 
+/// Returns how many spaces are needed from `visual_col` to reach the next tab stop.
+pub fn spaces_to_next_tab_stop(visual_col: usize, tab_width: usize) -> usize {
+    let step = tab_width.clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES);
+    step - (visual_col % step)
+}
+
+/// Advances a 0-based visual column across `text`, expanding each `\t` to the next
+/// multiple of `tab_width` so tab stops align across lines.
+pub fn visual_column_after(text: &str, start_col: usize, tab_width: usize) -> usize {
+    let step = tab_width.clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES);
+    let mut col = start_col;
+    for ch in text.chars() {
+        if ch == '\t' {
+            col += step - (col % step);
+        } else {
+            col += 1;
+        }
+    }
+    col
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum LineEnding {
@@ -491,10 +512,74 @@ impl Document {
         (line_idx, target_char.saturating_sub(line_start_char))
     }
 
-    /// Returns 1-based `(line, column)` for the status bar.
+    /// Returns 0-based `(line_idx, visual_col)` where `\t` expands to the next tab stop.
+    pub fn byte_to_line_visual_col(&self, byte_offset: usize, tab_width: usize) -> (usize, usize) {
+        let clamped = self.clamp_to_char_boundary(byte_offset);
+        let line_idx = self.rope.byte_to_line(clamped);
+        let line_start_char = self.rope.line_to_char(line_idx);
+        let target_char = self.rope.byte_to_char(clamped);
+        let step = tab_width.clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES);
+        let mut col = 0usize;
+        for ch in self.rope.slice(line_start_char..target_char).chars() {
+            if ch == '\t' {
+                col += step - (col % step);
+            } else {
+                col += 1;
+            }
+        }
+        (line_idx, col)
+    }
+
+    /// Returns 1-based `(line, visual_column)` for the status bar, with `\t`
+    /// advancing to the next tab stop.
     pub fn cursor_line_col_1based(&self) -> (usize, usize) {
-        let (line, col) = self.byte_to_line_col(self.head);
+        let (line, col) = self.byte_to_line_visual_col(self.head, self.clamped_indent_spaces());
         (line + 1, col + 1)
+    }
+
+    /// Maps a 0-based `(line_idx, target_visual_col)` to the nearest UTF-8 byte offset
+    /// on that line, accounting for tab-stop expansion.
+    pub fn line_visual_col_to_byte(
+        &self,
+        line_idx: usize,
+        target_visual_col: usize,
+        tab_width: usize,
+    ) -> usize {
+        let clamped_line = line_idx.min(self.line_count().saturating_sub(1));
+        let range = self.line_byte_range(clamped_line);
+        if clamped_line >= self.rope.len_lines() {
+            return range.end;
+        }
+        let step = tab_width.clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES);
+
+        let mut rel_byte = 0usize;
+        let mut col = 0usize;
+        for ch in self.rope.line(clamped_line).chars() {
+            if ch == '\n' {
+                break;
+            }
+            if col >= target_visual_col {
+                return range.start + rel_byte;
+            }
+            let next_col = if ch == '\t' {
+                col + (step - (col % step))
+            } else {
+                col + 1
+            };
+            // Snap to whichever side of a tab stop is closer to the target column.
+            if next_col > target_visual_col {
+                let dist_before = target_visual_col - col;
+                let dist_after = next_col - target_visual_col;
+                return if dist_before <= dist_after {
+                    range.start + rel_byte
+                } else {
+                    range.start + rel_byte + ch.len_utf8()
+                };
+            }
+            col = next_col;
+            rel_byte += ch.len_utf8();
+        }
+        range.end
     }
 
     pub fn line_col_to_byte(&self, line_idx: usize, char_col: usize) -> usize {
@@ -771,12 +856,20 @@ impl Document {
     }
 
     pub fn indent_selection(&mut self, style: IndentStyle, tab_spaces: usize) {
-        let indent_unit = style.indent_unit(tab_spaces);
         let sel = self.selected_range();
         if sel.is_empty() {
-            self.replace_byte_range(sel, &indent_unit);
+            let inserted = match style {
+                IndentStyle::Tabs => "\t".to_owned(),
+                IndentStyle::Spaces => {
+                    let step = tab_spaces.clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES);
+                    let (_, visual_col) = self.byte_to_line_visual_col(sel.start, step);
+                    " ".repeat(spaces_to_next_tab_stop(visual_col, step))
+                }
+            };
+            self.replace_byte_range(sel, &inserted);
             return;
         }
+        let indent_unit = style.indent_unit(tab_spaces);
 
         let (start_line, _) = self.byte_to_line_col(sel.start);
         let (mut end_line, end_col) = self.byte_to_line_col(sel.end);
@@ -1150,11 +1243,12 @@ impl Document {
     }
 
     pub fn move_vertical(&mut self, line_delta: isize, extend: bool) {
-        let (line_idx, col) = self.byte_to_line_col(self.head);
-        let desired_col = self.preferred_column.unwrap_or(col);
+        let tab_width = self.clamped_indent_spaces();
+        let (line_idx, visual_col) = self.byte_to_line_visual_col(self.head, tab_width);
+        let desired_col = self.preferred_column.unwrap_or(visual_col);
         let max_line = self.line_count().saturating_sub(1) as isize;
         let target_line = (line_idx as isize + line_delta).clamp(0, max_line) as usize;
-        let target_byte = self.line_col_to_byte(target_line, desired_col);
+        let target_byte = self.line_visual_col_to_byte(target_line, desired_col, tab_width);
 
         if extend {
             self.head = target_byte;

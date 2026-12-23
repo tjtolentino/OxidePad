@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 use oxidepad::editor::{
     Document, IndentStyle, LineEnding, find_urls_in_line, is_default_untitled_title,
-    next_available_untitled_number, sanitize_openable_url, split_line_for_wrap,
+    next_available_untitled_number, sanitize_openable_url, spaces_to_next_tab_stop,
+    split_line_for_wrap, visual_column_after,
 };
 
 #[test]
@@ -481,5 +482,73 @@ fn auto_close_brackets_places_cursor_between_pair_and_supports_continuous_typing
     let mut paste_doc = Document::new_untitled("tab-ac-5", 1);
     paste_doc.insert_text("(");
     assert_eq!(paste_doc.text(), "(");
+}
+
+#[test]
+fn tab_stops_align_soft_tabs_visual_columns_and_vertical_navigation() {
+    // 1. Visual column expansion and next-stop calculation across prefixes.
+    assert_eq!(spaces_to_next_tab_stop(0, 4), 4);
+    assert_eq!(spaces_to_next_tab_stop(1, 4), 3);
+    assert_eq!(spaces_to_next_tab_stop(2, 4), 2);
+    assert_eq!(spaces_to_next_tab_stop(3, 4), 1);
+    assert_eq!(spaces_to_next_tab_stop(4, 4), 4);
+
+    assert_eq!(visual_column_after("\t", 0, 4), 4);
+    assert_eq!(visual_column_after("a\t", 0, 4), 4);
+    assert_eq!(visual_column_after("ab\t", 0, 4), 4);
+    assert_eq!(visual_column_after("abc\t", 0, 4), 4);
+    assert_eq!(visual_column_after("abcd\t", 0, 4), 8);
+    assert_eq!(visual_column_after("id\t\t", 0, 4), 8);
+
+    // 2. Pressing Tab mid-line in Spaces mode inserts just enough spaces to align across lines.
+    let mut doc = Document::from_raw_text("tab-align-1", "table.txt", None, "a\nab\nabc\nabcd", "plain");
+    doc.indent_style = IndentStyle::Spaces;
+    doc.indent_spaces = 4;
+
+    for line_num in 1..=4 {
+        doc.go_to_line(line_num);
+        doc.move_line_end(false);
+        doc.indent_selection(IndentStyle::Spaces, 4);
+        doc.insert_text("X");
+    }
+    assert_eq!(doc.text(), "a   X\nab  X\nabc X\nabcd    X");
+
+    // Pressing Tab in Spaces mode after a literal '\t' also aligns to the next tab stop.
+    let mut mixed = Document::from_raw_text("tab-align-2", "mixed.txt", None, "\ta", "plain");
+    mixed.move_line_end(false);
+    mixed.indent_selection(IndentStyle::Spaces, 4);
+    assert_eq!(mixed.text(), "\ta   ");
+    assert_eq!(mixed.cursor_line_col_1based(), (1, 9));
+
+    // 3. Status bar column and Up/Down movement stay aligned across lines with tabs and spaces.
+    let mut nav = Document::from_raw_text(
+        "tab-align-3",
+        "aligned.txt",
+        None,
+        "a\t1\nabc\t2\n    3\nid\t\t4",
+        "plain",
+    );
+    nav.indent_spaces = 4;
+
+    // Place cursor right before '1' on line 1 (byte 2 -> visual col 4 -> 1-based Col 5).
+    nav.set_cursor(2);
+    assert_eq!(nav.cursor_line_col_1based(), (1, 5));
+
+    // Moving down onto "abc\t2" lands on '2' (Col 5).
+    nav.move_vertical(1, false);
+    assert_eq!(nav.cursor_line_col_1based(), (2, 5));
+    assert_eq!(nav.slice_bytes(nav.cursor_offset()..(nav.cursor_offset() + 1)), "2");
+
+    // Moving down onto "    3" lands on '3' (Col 5).
+    nav.move_vertical(1, false);
+    assert_eq!(nav.cursor_line_col_1based(), (3, 5));
+    assert_eq!(nav.slice_bytes(nav.cursor_offset()..(nav.cursor_offset() + 1)), "3");
+
+    // Moving down onto "id\t\t4" lands between the two tabs (Col 5), then up returns to '1'.
+    nav.move_vertical(1, false);
+    assert_eq!(nav.cursor_line_col_1based(), (4, 5));
+    nav.move_vertical(-3, false);
+    assert_eq!(nav.cursor_line_col_1based(), (1, 5));
+    assert_eq!(nav.slice_bytes(nav.cursor_offset()..(nav.cursor_offset() + 1)), "1");
 }
 
