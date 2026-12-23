@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::editor::{
     DEFAULT_INDENT_SPACES, Document, IndentStyle, LineEnding, MAX_INDENT_SPACES, MIN_INDENT_SPACES,
+    normalize_line_endings,
 };
 use crate::syntax::SyntaxRegistry;
 
@@ -208,6 +209,14 @@ pub struct RestoredTab {
     pub document: Document,
 }
 
+/// Result of restoring a persisted session, including whether backup manifests,
+/// missing-file snapshots, or orphan recovery buffers were needed after an incident.
+pub struct LoadedSession {
+    pub manifest: SessionManifest,
+    pub tabs: Vec<RestoredTab>,
+    pub recovered_from_incident: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     root_dir: PathBuf,
@@ -249,9 +258,18 @@ impl SessionStore {
         self.root_dir.join("session.json")
     }
 
+    pub fn backup_manifest_path(&self) -> PathBuf {
+        self.root_dir.join("session.json.bak")
+    }
+
     fn buffer_path_for_id(&self, id: &str) -> anyhow::Result<PathBuf> {
         let safe_id = validate_buffer_id(id)?;
         Ok(self.autosave_dir().join(format!("{}.buffer", safe_id)))
+    }
+
+    fn snapshot_path_for_id(&self, id: &str) -> anyhow::Result<PathBuf> {
+        let safe_id = validate_buffer_id(id)?;
+        Ok(self.autosave_dir().join(format!("{}.snapshot", safe_id)))
     }
 
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
@@ -297,10 +315,58 @@ impl SessionStore {
         recent_files: &[PathBuf],
         last_manifest_json: &mut Option<Vec<u8>>,
     ) -> anyhow::Result<usize> {
+        self.persist_session_internal(
+            settings,
+            documents,
+            active_tab_index,
+            next_untitled_index,
+            recent_files,
+            last_manifest_json,
+            true,
+        )
+    }
+
+    /// Flushes private crash-recovery buffers, fallback snapshots, and manifests without
+    /// directly overwriting user files on disk. Safe to call frequently (e.g. 500ms after edits).
+    pub fn perform_recovery_flush_cached(
+        &self,
+        settings: &AppSettings,
+        documents: &mut [Document],
+        active_tab_index: usize,
+        next_untitled_index: usize,
+        recent_files: &[PathBuf],
+        last_manifest_json: &mut Option<Vec<u8>>,
+    ) -> anyhow::Result<usize> {
+        self.persist_session_internal(
+            settings,
+            documents,
+            active_tab_index,
+            next_untitled_index,
+            recent_files,
+            last_manifest_json,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn persist_session_internal(
+        &self,
+        settings: &AppSettings,
+        documents: &mut [Document],
+        active_tab_index: usize,
+        next_untitled_index: usize,
+        recent_files: &[PathBuf],
+        last_manifest_json: &mut Option<Vec<u8>>,
+        allow_direct_file_save: bool,
+    ) -> anyhow::Result<usize> {
         let any_doc_pending = documents.iter().any(|doc| {
-            let needs_direct = settings.autosave_enabled && doc.is_dirty() && doc.file_path.is_some();
+            let needs_direct = allow_direct_file_save
+                && settings.autosave_enabled
+                && doc.is_dirty()
+                && doc.file_path.is_some();
             let needs_recovery = (doc.file_path.is_none() || doc.is_dirty()) && doc.needs_autosave();
-            needs_direct || needs_recovery
+            let needs_snapshot = doc.file_path.is_some() && !doc.is_dirty() && doc.needs_snapshot();
+            needs_direct || needs_recovery || needs_snapshot
         });
 
         if !any_doc_pending && let Some(prev_json) = last_manifest_json.as_ref() {
@@ -325,10 +391,10 @@ impl SessionStore {
             let safe_id = validate_buffer_id(&doc.id)?;
             active_ids.push(safe_id.to_owned());
 
-            // When autosave is enabled and the tab is backed by a file on disk, write directly
-            // using atomic temp-file replacement, unless the file was replaced by a symlink or
-            // modified externally since we loaded/saved it.
-            if settings.autosave_enabled
+            // When direct autosave is enabled and allowed for this pass, atomically update
+            // file-backed tabs on disk unless the file became a symlink or changed externally.
+            if allow_direct_file_save
+                && settings.autosave_enabled
                 && doc.is_dirty()
                 && let Some(path) = doc.file_path.clone()
                 && can_safely_autosave_to_path(&path, doc.disk_fingerprint)
@@ -341,8 +407,8 @@ impl SessionStore {
             }
 
             // Persist a recovery buffer for untitled tabs or file-backed tabs that still have
-            // unsaved edits (e.g. when direct autosave is disabled, target path is read-only,
-            // or the file changed externally).
+            // unsaved edits (e.g. during fast edit flushes, when direct autosave is paused,
+            // when a path is read-only, or when the file changed externally).
             let keep_recovery_buffer = doc.file_path.is_none() || doc.is_dirty();
             if keep_recovery_buffer {
                 let buf_path = self.buffer_path_for_id(&doc.id)?;
@@ -353,6 +419,13 @@ impl SessionStore {
                 }
             } else {
                 let _ = self.remove_recovery_buffer(&doc.id);
+                // Keep a fallback snapshot for clean file-backed tabs so their contents remain
+                // recoverable even if the external file disappears or becomes offline later.
+                let snap_path = self.snapshot_path_for_id(&doc.id)?;
+                if doc.needs_snapshot() || !snap_path.exists() {
+                    write_private_file_atomic(&snap_path, doc.text().as_bytes())?;
+                    doc.mark_snapshotted();
+                }
             }
 
             entries.push(TabSessionEntry {
@@ -368,8 +441,6 @@ impl SessionStore {
             });
         }
 
-        self.prune_stale_buffers(&active_ids);
-
         let manifest = SessionManifest {
             settings: settings.clone(),
             active_tab_index: active_tab_index.min(entries.len().saturating_sub(1)),
@@ -378,10 +449,17 @@ impl SessionStore {
             recent_files: recent_files.to_vec(),
         };
         let json = serde_json::to_vec_pretty(&manifest)?;
-        if last_manifest_json.as_deref() != Some(json.as_slice()) {
+        let backup_missing = !self.backup_manifest_path().exists();
+        if last_manifest_json.as_deref() != Some(json.as_slice()) || backup_missing {
+            // Write primary manifest first, then rotate/update the backup manifest so a crash
+            // mid-write always leaves at least one valid manifest intact.
             write_private_file_atomic(&self.manifest_path(), &json)?;
+            let _ = write_private_file_atomic(&self.backup_manifest_path(), &json);
             *last_manifest_json = Some(json);
         }
+
+        // Prune stale recovery files only after the updated manifest is safely durable on disk.
+        self.prune_stale_buffers(&active_ids);
         Ok(saved_count)
     }
 
@@ -389,8 +467,28 @@ impl SessionStore {
         &self,
         syntax_registry: &SyntaxRegistry,
     ) -> Option<(SessionManifest, Vec<RestoredTab>)> {
-        let raw = read_file_to_string_limited(&self.manifest_path(), MAX_SESSION_FILE_BYTES).ok()?;
-        let mut manifest: SessionManifest = serde_json::from_str(&raw).ok()?;
+        let loaded = self.load_session_with_report(syntax_registry)?;
+        Some((loaded.manifest, loaded.tabs))
+    }
+
+    /// Loads the saved session with full crash-recovery fallbacks:
+    /// 1. Falls back to `session.json.bak` if `session.json` is missing or corrupt.
+    /// 2. Recovers unsaved `.buffer` files even if a crash happened before `session.json` updated.
+    /// 3. Falls back to `.snapshot` if a file-backed tab's disk file is missing or unreadable.
+    /// 4. Recovers any non-empty orphan `.buffer` files in `autosave/` not listed in the manifest.
+    pub fn load_session_with_report(
+        &self,
+        syntax_registry: &SyntaxRegistry,
+    ) -> Option<LoadedSession> {
+        let primary_manifest = self.read_manifest_file(&self.manifest_path());
+        let (mut manifest, manifest_loaded, mut recovered_from_incident) = match primary_manifest {
+            Some(m) => (m, true, false),
+            None => match self.read_manifest_file(&self.backup_manifest_path()) {
+                Some(backup) => (backup, true, true),
+                None => (SessionManifest::default(), false, false),
+            },
+        };
+
         manifest.settings.sanitize();
         if manifest.recent_files.len() > MAX_RECENT_FILES {
             manifest.recent_files.truncate(MAX_RECENT_FILES);
@@ -411,6 +509,10 @@ impl SessionStore {
             let recovery_text = buf_path
                 .as_ref()
                 .and_then(|p| read_file_to_string_limited(p, MAX_DOCUMENT_FILE_BYTES).ok());
+            let snap_path = self.snapshot_path_for_id(&entry.id).ok();
+            let snapshot_text = snap_path
+                .as_ref()
+                .and_then(|p| read_file_to_string_limited(p, MAX_DOCUMENT_FILE_BYTES).ok());
             let mut disk_fp = None;
 
             let (content, is_recovered_dirty) = match (&entry.file_path, recovery_text) {
@@ -418,13 +520,41 @@ impl SessionStore {
                     disk_fp = file_fingerprint(file_path);
                     (buf, true)
                 }
-                (Some(file_path), _) => {
+                (Some(file_path), Some(buf)) => {
+                    // A `.buffer` file exists even though the manifest still said clean: a crash
+                    // likely occurred after writing the buffer and before updating `session.json`.
+                    match read_file_to_string_limited(file_path, MAX_DOCUMENT_FILE_BYTES) {
+                        Ok(disk_text) => {
+                            disk_fp = file_fingerprint(file_path);
+                            if normalize_line_endings(&disk_text) != normalize_line_endings(&buf) {
+                                recovered_from_incident = true;
+                                (buf, true)
+                            } else {
+                                (disk_text, false)
+                            }
+                        }
+                        Err(_) => {
+                            recovered_from_incident = true;
+                            (buf, true)
+                        }
+                    }
+                }
+                (Some(file_path), None) => {
                     match read_file_to_string_limited(file_path, MAX_DOCUMENT_FILE_BYTES) {
                         Ok(disk_text) => {
                             disk_fp = file_fingerprint(file_path);
                             (disk_text, false)
                         }
-                        Err(_) => continue,
+                        Err(_) => {
+                            // Disk file is missing/offline: fall back to the clean snapshot rather
+                            // than dropping the user's open tab and its contents.
+                            if let Some(snap) = snapshot_text {
+                                recovered_from_incident = true;
+                                (snap, true)
+                            } else {
+                                continue;
+                            }
+                        }
                     }
                 }
                 (None, Some(buf)) => {
@@ -459,17 +589,96 @@ impl SessionStore {
                 doc.mark_dirty_recovered();
             } else {
                 doc.mark_saved();
+                if snap_path.as_ref().is_some_and(|p| p.exists()) {
+                    doc.mark_snapshotted();
+                }
             }
             restored.push(RestoredTab { document: doc });
         }
 
-        Some((manifest, restored))
+        // Recover any non-empty orphan `.buffer` files left on disk (for instance when both
+        // manifests were lost/corrupted, or a crash happened right after writing a new tab's buffer).
+        let recovered_orphans = self.recover_orphan_buffers(&mut seen_ids, &mut restored);
+        if recovered_orphans > 0 {
+            recovered_from_incident = true;
+        }
+
+        if !manifest_loaded && restored.is_empty() {
+            return None;
+        }
+
+        Some(LoadedSession {
+            manifest,
+            tabs: restored,
+            recovered_from_incident,
+        })
     }
 
+    fn read_manifest_file(&self, path: &Path) -> Option<SessionManifest> {
+        let raw = read_file_to_string_limited(path, MAX_SESSION_FILE_BYTES).ok()?;
+        serde_json::from_str::<SessionManifest>(&raw).ok()
+    }
+
+    fn recover_orphan_buffers(
+        &self,
+        seen_ids: &mut HashSet<String>,
+        restored: &mut Vec<RestoredTab>,
+    ) -> usize {
+        let Ok(entries) = fs::read_dir(self.autosave_dir()) else {
+            return 0;
+        };
+        let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("buffer") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if validate_buffer_id(stem).is_err() || seen_ids.contains(stem) {
+                continue;
+            }
+            candidates.push((stem.to_owned(), path));
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut recovered_count = 0usize;
+        for (id, path) in candidates {
+            if restored.len() >= MAX_RESTORED_TABS {
+                break;
+            }
+            let Ok(content) = read_file_to_string_limited(&path, MAX_DOCUMENT_FILE_BYTES) else {
+                continue;
+            };
+            if content.is_empty() {
+                continue;
+            }
+            seen_ids.insert(id.clone());
+            recovered_count += 1;
+            let title = format!("Recovered {}", recovered_count);
+            let mut doc = Document::from_raw_text(id, title, None, &content, "plain");
+            doc.mark_dirty_recovered();
+            restored.push(RestoredTab { document: doc });
+        }
+        recovered_count
+    }
+
+    /// Removes the dirty recovery `.buffer` file for `id` (e.g. after a clean save to disk).
     pub fn remove_recovery_buffer(&self, id: &str) -> anyhow::Result<()> {
         let path = self.buffer_path_for_id(id)?;
         if path.exists() {
             let _ = fs::remove_file(path);
+        }
+        Ok(())
+    }
+
+    /// Removes both `.buffer` and `.snapshot` recovery files for a tab that was explicitly closed.
+    pub fn remove_tab_recovery_files(&self, id: &str) -> anyhow::Result<()> {
+        self.remove_recovery_buffer(id)?;
+        let snap_path = self.snapshot_path_for_id(id)?;
+        if snap_path.exists() {
+            let _ = fs::remove_file(snap_path);
         }
         Ok(())
     }
@@ -480,7 +689,8 @@ impl SessionStore {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("buffer") {
+            let ext = path.extension().and_then(|e| e.to_str());
+            if !matches!(ext, Some("buffer" | "snapshot")) {
                 continue;
             }
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -666,7 +876,22 @@ fn write_file_atomic_impl(target: &Path, bytes: &[u8], private_mode: bool) -> an
         return Err(err);
     }
 
-    if let Err(rename_err) = fs::rename(&tmp_path, target) {
+    let mut rename_res = fs::rename(&tmp_path, target);
+    #[cfg(windows)]
+    if let Err(ref err) = rename_res
+        && err.kind() == ErrorKind::PermissionDenied
+    {
+        // Brief retry handles transient Windows antivirus or cloud-sync locks atomically.
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            rename_res = fs::rename(&tmp_path, target);
+            if rename_res.is_ok() {
+                break;
+            }
+        }
+    }
+
+    if let Err(rename_err) = rename_res {
         // Fallback on Windows filesystems/shares (e.g. network or synced folders) that reject
         // atomic overwrite rename, refusing to follow symlinks on fallback.
         let is_symlink = fs::symlink_metadata(target)

@@ -2,7 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use oxidepad::editor::{
-    Document, IndentStyle, LineEnding, is_default_untitled_title, split_line_for_wrap,
+    Document, IndentStyle, LineEnding, find_urls_in_line, is_default_untitled_title,
+    next_available_untitled_number, sanitize_openable_url, split_line_for_wrap,
 };
 
 #[test]
@@ -304,5 +305,181 @@ fn close_confirmation_triggers_only_for_unsaved_content() {
     // 5. Recovered dirty tab also prompts.
     backed.mark_dirty_recovered();
     assert!(backed.needs_close_confirmation());
+}
+
+#[test]
+fn untitled_tab_numbering_starts_at_one_and_reuses_gaps() {
+    // Empty workspace starts at 1.
+    assert_eq!(next_available_untitled_number(&[]), 1);
+
+    // Only file-backed or custom-renamed tabs open -> still starts at 1.
+    let file_doc = Document::from_raw_text(
+        "tab-1",
+        "notes.txt",
+        Some(PathBuf::from("notes.txt")),
+        "hello",
+        "plain",
+    );
+    let mut custom = Document::new_untitled("tab-2", 1);
+    assert!(custom.rename_untitled("scratch"));
+    assert_eq!(next_available_untitled_number(&[file_doc.clone(), custom.clone()]), 1);
+
+    // Untitled 1 exists -> goes up to 2.
+    let u1 = Document::new_untitled("tab-3", 1);
+    assert_eq!(next_available_untitled_number(std::slice::from_ref(&u1)), 2);
+
+    // Untitled 1 and Untitled 2 exist -> goes up to 3.
+    let u2 = Document::new_untitled("tab-4", 2);
+    assert_eq!(next_available_untitled_number(&[u1.clone(), u2.clone()]), 3);
+
+    // Closing Untitled 1 while Untitled 2 stays open -> next untitled starts at 1 again.
+    assert_eq!(next_available_untitled_number(std::slice::from_ref(&u2)), 1);
+
+    // Untitled 1 and Untitled 3 exist -> fills the lowest missing slot (2).
+    let u3 = Document::new_untitled("tab-5", 3);
+    assert_eq!(next_available_untitled_number(&[u1, u3]), 2);
+
+    // Case-insensitive match prevents visually duplicate "untitled 1" vs "Untitled 1".
+    let mut lower_u1 = Document::new_untitled("tab-6", 9);
+    assert!(lower_u1.rename_untitled("untitled 1"));
+    assert_eq!(next_available_untitled_number(&[lower_u1]), 2);
+}
+
+#[test]
+fn url_detection_accepts_valid_web_urls_and_rejects_non_web_schemes() {
+    // Explicit scheme URLs with and without subdomains, query, fragment, and balanced parens.
+    let line = "See https://en.wikipedia.org/wiki/Rust_(programming_language) and (http://example.com:8080/api?a=1&b=2#top).";
+    let spans = find_urls_in_line(line);
+    assert_eq!(spans.len(), 2);
+    assert_eq!(
+        &line[spans[0].range.clone()],
+        "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+    );
+    assert_eq!(
+        spans[0].url,
+        "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+    );
+    assert_eq!(
+        &line[spans[1].range.clone()],
+        "http://example.com:8080/api?a=1&b=2#top"
+    );
+    assert_eq!(spans[1].url, "http://example.com:8080/api?a=1&b=2#top");
+
+    // Optional scheme and optional subdomain (domain + TLD always required).
+    let web_line = "Visit www.rust-lang.org/learn, github.com/tjtolentino/OxidePad, docs.example.co.uk/guide, https://docs.rs/gpui!";
+    let web_spans = find_urls_in_line(web_line);
+    assert_eq!(web_spans.len(), 4);
+    assert_eq!(web_spans[0].url, "https://www.rust-lang.org/learn");
+    assert_eq!(web_spans[1].url, "https://github.com/tjtolentino/OxidePad");
+    assert_eq!(web_spans[2].url, "https://docs.example.co.uk/guide");
+    assert_eq!(web_spans[3].url, "https://docs.rs/gpui");
+
+    // Markdown link syntax strips the surrounding `(` and `)`.
+    let md = "Check [OxidePad](https://github.com/tjtolentino/OxidePad) now.";
+    let md_spans = find_urls_in_line(md);
+    assert_eq!(md_spans.len(), 1);
+    assert_eq!(
+        &md[md_spans[0].range.clone()],
+        "https://github.com/tjtolentino/OxidePad"
+    );
+
+    // Non-web schemes, localhost, IP literals, single-label hosts, bad TLDs, and code filenames must NOT match.
+    let ignored = "file:///C:/Windows/calc.exe ftp://files.example.com mailto:user@example.com javascript:alert(1) main.rs app.py config.toml https:// https://example.com:99999 http://localhost:8080/api localhost:5173/app http://intranet/docs http://127.0.0.1:8080 http://[::1]:3000/status https://example.123 https://-bad.com www.local";
+    assert!(find_urls_in_line(ignored).is_empty());
+
+    // Defense-in-depth sanitizer enforces http:// and https:// with a valid domain + TLD.
+    assert_eq!(
+        sanitize_openable_url("HTTPS://Example.COM/Path").as_deref(),
+        Some("https://Example.COM/Path")
+    );
+    assert!(sanitize_openable_url("file:///etc/passwd").is_none());
+    assert!(sanitize_openable_url("ftp://example.com").is_none());
+    assert!(sanitize_openable_url("mailto:test@example.com").is_none());
+    assert!(sanitize_openable_url("javascript:alert(1)").is_none());
+    assert!(sanitize_openable_url("https://example.com/bad url").is_none());
+    assert!(sanitize_openable_url("http://localhost:8080/api").is_none());
+    assert!(sanitize_openable_url("http://127.0.0.1:8080").is_none());
+    assert!(sanitize_openable_url("http://[::1]:3000/status").is_none());
+    assert!(sanitize_openable_url("https://intranet/docs").is_none());
+}
+
+#[test]
+fn auto_close_brackets_places_cursor_between_pair_and_supports_continuous_typing() {
+    let mut doc = Document::new_untitled("tab-ac-1", 1);
+
+    // Typing `(`, `[`, `{` auto-closes and leaves cursor directly between the delimiters.
+    doc.insert_typed_text("(");
+    assert_eq!(doc.text(), "()");
+    assert_eq!(doc.cursor_offset(), 1);
+    assert!(!doc.has_selection());
+
+    // Continuous typing inserts inside the pair.
+    doc.insert_typed_text("a");
+    doc.insert_typed_text(",");
+    doc.insert_typed_text(" ");
+    doc.insert_typed_text("[");
+    assert_eq!(doc.text(), "(a, [])");
+    assert_eq!(doc.cursor_offset(), 5);
+
+    doc.insert_typed_text("{");
+    assert_eq!(doc.text(), "(a, [{}])");
+    assert_eq!(doc.cursor_offset(), 6);
+
+    doc.insert_typed_text("k");
+    assert_eq!(doc.text(), "(a, [{k}])");
+    assert_eq!(doc.cursor_offset(), 7);
+
+    // Typing matching closing delimiters skips over the already-present closers.
+    doc.insert_typed_text("}");
+    assert_eq!(doc.text(), "(a, [{k}])");
+    assert_eq!(doc.cursor_offset(), 8);
+    doc.insert_typed_text("]");
+    assert_eq!(doc.text(), "(a, [{k}])");
+    assert_eq!(doc.cursor_offset(), 9);
+    doc.insert_typed_text(")");
+    assert_eq!(doc.text(), "(a, [{k}])");
+    assert_eq!(doc.cursor_offset(), 10);
+
+    // Backspace between an empty auto-closed pair deletes both characters in one step.
+    doc.insert_typed_text("{");
+    assert_eq!(doc.text(), "(a, [{k}]){}");
+    assert_eq!(doc.cursor_offset(), 11);
+    assert!(doc.backspace());
+    assert_eq!(doc.text(), "(a, [{k}])");
+    assert_eq!(doc.cursor_offset(), 10);
+
+    // Undo restores the deleted empty pair cleanly.
+    assert!(doc.undo());
+    assert_eq!(doc.text(), "(a, [{k}]){}");
+
+    // Enter between an empty pair expands onto an indented line with closing delimiter below.
+    let mut block_doc = Document::from_raw_text("tab-ac-2", "main.rs", None, "    fn f() ", "rust");
+    block_doc.indent_style = IndentStyle::Spaces;
+    block_doc.indent_spaces = 4;
+    block_doc.move_line_end(false);
+    block_doc.insert_typed_text("{");
+    assert_eq!(block_doc.text(), "    fn f() {}");
+    block_doc.insert_newline_auto_indent();
+    assert_eq!(block_doc.text(), "    fn f() {\n        \n    }");
+    assert_eq!(block_doc.cursor_line_col_1based(), (2, 9));
+
+    // Selection wrapping wraps selected text in the bracket pair.
+    let mut wrap_doc = Document::from_raw_text("tab-ac-3", "notes.txt", None, "hello", "plain");
+    wrap_doc.select_all();
+    wrap_doc.insert_typed_text("(");
+    assert_eq!(wrap_doc.text(), "(hello)");
+    assert_eq!(wrap_doc.selected_text(), "hello");
+
+    // Typing `(` right before an identifier does not insert a spurious `)`.
+    let mut id_doc = Document::from_raw_text("tab-ac-4", "notes.txt", None, "value", "plain");
+    id_doc.set_cursor(0);
+    id_doc.insert_typed_text("(");
+    assert_eq!(id_doc.text(), "(value");
+    assert_eq!(id_doc.cursor_offset(), 1);
+
+    // Literal paste (`insert_text`) never auto-closes brackets.
+    let mut paste_doc = Document::new_untitled("tab-ac-5", 1);
+    paste_doc.insert_text("(");
+    assert_eq!(paste_doc.text(), "(");
 }
 

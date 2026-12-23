@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -101,6 +102,65 @@ pub fn is_default_untitled_title(title: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// Finds the lowest positive untitled number (starting at 1) whose `"Untitled <N>"`
+/// title does not already exist among open `documents`.
+pub fn next_available_untitled_number(documents: &[Document]) -> usize {
+    let mut used = HashSet::with_capacity(documents.len());
+    for doc in documents {
+        if let Some(num) = parse_untitled_number(&doc.display_title()) {
+            used.insert(num);
+        }
+    }
+    let mut candidate = 1usize;
+    while used.contains(&candidate) {
+        candidate = candidate.saturating_add(1);
+    }
+    candidate
+}
+
+fn parse_untitled_number(title: &str) -> Option<usize> {
+    let mut chars = title.chars();
+    for expected in "untitled ".chars() {
+        if !chars.next()?.eq_ignore_ascii_case(&expected) {
+            return None;
+        }
+    }
+    let rest = chars.as_str();
+    if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<usize>().ok().filter(|&n| n >= 1)
+}
+
+fn matching_closing_bracket(open: char) -> Option<char> {
+    match open {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        _ => None,
+    }
+}
+
+fn matching_opening_bracket(close: char) -> Option<char> {
+    match close {
+        ')' => Some('('),
+        ']' => Some('['),
+        '}' => Some('{'),
+        _ => None,
+    }
+}
+
+/// Returns `true` when an opening bracket typed immediately before `next_char`
+/// should automatically insert its closing counterpart.
+fn should_auto_close_before(next_char: Option<char>) -> bool {
+    match next_char {
+        None => true,
+        Some(ch) => {
+            ch.is_whitespace() || matches!(ch, ')' | ']' | '}' | ',' | ';' | ':' | '.' | '"' | '\'')
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
     pub id: String,
@@ -120,6 +180,7 @@ pub struct Document {
     revision: u64,
     saved_revision: u64,
     autosaved_revision: u64,
+    snapshot_revision: Option<u64>,
     cached_word_count: Cell<Option<(u64, usize)>>,
     history: EditHistory,
 }
@@ -144,6 +205,7 @@ impl Document {
             revision: 0,
             saved_revision: 0,
             autosaved_revision: 0,
+            snapshot_revision: None,
             cached_word_count: Cell::new(Some((0, 0))),
             history: EditHistory::default(),
         }
@@ -176,6 +238,7 @@ impl Document {
             revision: 0,
             saved_revision: 0,
             autosaved_revision: 0,
+            snapshot_revision: None,
             cached_word_count: Cell::new(None),
             history: EditHistory::default(),
         }
@@ -333,6 +396,15 @@ impl Document {
 
     pub fn needs_autosave(&self) -> bool {
         self.revision != self.autosaved_revision
+    }
+
+    /// Returns `true` when this document's clean fallback snapshot on disk is absent or stale.
+    pub fn needs_snapshot(&self) -> bool {
+        self.snapshot_revision != Some(self.revision)
+    }
+
+    pub fn mark_snapshotted(&mut self) {
+        self.snapshot_revision = Some(self.revision);
     }
 
     pub fn mark_saved(&mut self) {
@@ -588,6 +660,87 @@ impl Document {
         self.replace_byte_range(target, text);
     }
 
+    /// Inserts directly typed keyboard text, applying auto-close for `()`, `[]`, and `{}`
+    /// (placing the cursor between the pair so the user can keep typing its contents) and
+    /// smart skip-over when typing an already-present closing delimiter.
+    pub fn insert_typed_text(&mut self, text: &str) {
+        let mut chars = text.chars();
+        let single_char = match (chars.next(), chars.next()) {
+            (Some(ch), None) => Some(ch),
+            _ => None,
+        };
+
+        if let Some(ch) = single_char {
+            if let Some(close) = matching_closing_bracket(ch) {
+                let sel = self.selected_range();
+                if !sel.is_empty() {
+                    let selected = self.slice_bytes(sel.clone());
+                    let wrapped = format!("{ch}{selected}{close}");
+                    let inner_start = sel.start + ch.len_utf8();
+                    let inner_end = inner_start + selected.len();
+                    self.replace_byte_range(sel, &wrapped);
+                    self.set_selection(inner_start, inner_end);
+                    return;
+                }
+
+                let next_char = self.char_at_byte(sel.end);
+                if should_auto_close_before(next_char) {
+                    let pair = format!("{ch}{close}");
+                    let between = sel.start + ch.len_utf8();
+                    self.replace_byte_range(sel, &pair);
+                    // Keep cursor between the opening and closing delimiters for continuous typing.
+                    self.set_cursor(between);
+                    return;
+                }
+            } else if let Some(open) = matching_opening_bracket(ch)
+                && !self.has_selection()
+                && self.char_at_byte(self.head) == Some(ch)
+                && self.is_bracket_pair_balanced_on_cursor_line(open, ch)
+            {
+                let next_pos = self.next_char_boundary(self.head);
+                self.set_cursor(next_pos);
+                return;
+            }
+        }
+
+        self.insert_text(text);
+    }
+
+    fn char_at_byte(&self, byte_offset: usize) -> Option<char> {
+        let clamped = self.clamp_to_char_boundary(byte_offset);
+        if clamped >= self.len_bytes() {
+            return None;
+        }
+        let char_idx = self.rope.byte_to_char(clamped);
+        Some(self.rope.char(char_idx))
+    }
+
+    fn char_before_byte(&self, byte_offset: usize) -> Option<char> {
+        let clamped = self.clamp_to_char_boundary(byte_offset);
+        if clamped == 0 {
+            return None;
+        }
+        let char_idx = self.rope.byte_to_char(clamped);
+        Some(self.rope.char(char_idx - 1))
+    }
+
+    /// Returns `true` when the cursor's current line does not have more unclosed opening
+    /// brackets than closing brackets, so typing `close` should skip over the existing closer.
+    fn is_bracket_pair_balanced_on_cursor_line(&self, open: char, close: char) -> bool {
+        let (line_idx, _) = self.byte_to_line_col(self.head);
+        let line = self.line_text(line_idx);
+        let mut opens = 0usize;
+        let mut closes = 0usize;
+        for c in line.chars() {
+            if c == open {
+                opens += 1;
+            } else if c == close {
+                closes += 1;
+            }
+        }
+        opens <= closes
+    }
+
     pub fn insert_newline_auto_indent(&mut self) {
         let sel = self.selected_range();
         let (line_idx, _) = self.byte_to_line_col(sel.start);
@@ -596,6 +749,23 @@ impl Document {
             .chars()
             .take_while(|ch| *ch == ' ' || *ch == '\t')
             .collect();
+
+        // When pressing Enter directly between an empty bracket pair like `{|}`, `(|)`, or `[|]`,
+        // expand onto an indented inner line with the closing bracket aligned below.
+        if sel.is_empty()
+            && let (Some(prev), Some(next)) =
+                (self.char_before_byte(sel.start), self.char_at_byte(sel.end))
+            && matching_closing_bracket(prev) == Some(next)
+        {
+            let indent_unit = self.indent_style.indent_unit(self.clamped_indent_spaces());
+            let inner_prefix = format!("\n{leading_ws}{indent_unit}");
+            let cursor_target = sel.start + inner_prefix.len();
+            let inserted = format!("{inner_prefix}\n{leading_ws}");
+            self.replace_byte_range(sel, &inserted);
+            self.set_cursor(cursor_target);
+            return;
+        }
+
         let inserted = format!("\n{}", leading_ws);
         self.replace_byte_range(sel, &inserted);
     }
@@ -702,6 +872,15 @@ impl Document {
             return false;
         }
         let prev = self.previous_char_boundary(self.head);
+        // Delete both halves of an empty matching bracket pair (`(|)`, `[|]`, `{|}`) in one step.
+        if let (Some(open), Some(close)) =
+            (self.char_before_byte(self.head), self.char_at_byte(self.head))
+            && matching_closing_bracket(open) == Some(close)
+        {
+            let next = self.next_char_boundary(self.head);
+            self.replace_byte_range(prev..next, "");
+            return true;
+        }
         self.replace_byte_range(prev..self.head, "");
         true
     }

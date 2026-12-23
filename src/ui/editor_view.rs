@@ -6,9 +6,10 @@ use std::sync::Arc;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Corners, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
-    InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PaintQuad, Pixels, Point, ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, div, fill, point, prelude::*, px, relative, size,
+    InspectorElementId, LayoutId, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent, ShapedLine, SharedString,
+    Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, point,
+    prelude::*, px, relative, size,
 };
 
 use crate::actions::{
@@ -19,7 +20,10 @@ use crate::actions::{
     EditorSelectHome, EditorSelectLeft, EditorSelectRight, EditorSelectUp, EditorSelectWordLeft,
     EditorSelectWordRight, EditorTab, EditorUndo, EditorUp, EditorWordLeft, EditorWordRight,
 };
-use crate::editor::{Document, split_line_for_wrap};
+use crate::editor::{
+    Document, UrlSpan, find_urls_in_line, next_available_untitled_number, sanitize_openable_url,
+    split_line_for_wrap,
+};
 use crate::storage::AppSettings;
 use crate::syntax::{HighlightSpan, SyntaxRegistry, TokenKind};
 use crate::theme::{ThemePalette, ThemeRegistry};
@@ -61,6 +65,58 @@ impl TabMapping {
 }
 
 #[derive(Clone)]
+struct UrlHitbox {
+    start_x: Pixels,
+    end_x: Pixels,
+    url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct UrlTooltipAnchor {
+    /// Window-space X coordinate where the hovered URL segment begins.
+    anchor_x: f32,
+    /// Window-space top Y of the hovered URL row.
+    row_top: f32,
+    /// Window-space bottom Y of the hovered URL row.
+    row_bottom: f32,
+}
+
+const URL_TOOLTIP_TEXT: &str = "Ctrl+left click to open";
+const URL_TOOLTIP_ESTIMATED_WIDTH: f32 = 152.0;
+const URL_TOOLTIP_ESTIMATED_HEIGHT: f32 = 24.0;
+const URL_TOOLTIP_GAP_PX: f32 = 4.0;
+const URL_TOOLTIP_EDGE_MARGIN_PX: f32 = 6.0;
+
+/// Computes editor-surface-local `(left, top)` coordinates for the URL hover tooltip,
+/// preferring placement directly above the hovered line and flipping below near the top edge.
+fn compute_url_tooltip_position(
+    anchor: UrlTooltipAnchor,
+    bounds_left: f32,
+    bounds_top: f32,
+    surface_width: f32,
+    surface_height: f32,
+) -> (f32, f32) {
+    let local_x = anchor.anchor_x - bounds_left;
+    let max_left =
+        (surface_width - URL_TOOLTIP_ESTIMATED_WIDTH - URL_TOOLTIP_EDGE_MARGIN_PX)
+            .max(URL_TOOLTIP_EDGE_MARGIN_PX);
+    let left = local_x.clamp(URL_TOOLTIP_EDGE_MARGIN_PX, max_left);
+
+    let local_row_top = anchor.row_top - bounds_top;
+    let local_row_bottom = anchor.row_bottom - bounds_top;
+    let top = if local_row_top >= URL_TOOLTIP_ESTIMATED_HEIGHT + URL_TOOLTIP_GAP_PX + 2.0 {
+        local_row_top - URL_TOOLTIP_ESTIMATED_HEIGHT - URL_TOOLTIP_GAP_PX
+    } else {
+        let max_top =
+            (surface_height - URL_TOOLTIP_ESTIMATED_HEIGHT - URL_TOOLTIP_GAP_PX)
+                .max(URL_TOOLTIP_GAP_PX);
+        (local_row_bottom + URL_TOOLTIP_GAP_PX).min(max_top)
+    };
+
+    (left, top)
+}
+
+#[derive(Clone)]
 struct RenderedRowHitbox {
     doc_byte_start: usize,
     top: Pixels,
@@ -68,6 +124,7 @@ struct RenderedRowHitbox {
     text_left: Pixels,
     shaped_line: ShapedLine,
     tab_map: TabMapping,
+    url_hitboxes: Vec<UrlHitbox>,
 }
 
 impl RenderedRowHitbox {
@@ -102,6 +159,15 @@ struct HighlightCache {
     start_line: usize,
     end_line: usize,
     spans: Vec<Vec<HighlightSpan>>,
+}
+
+#[derive(Default)]
+struct UrlCache {
+    doc_id: String,
+    revision: u64,
+    start_line: usize,
+    end_line: usize,
+    spans: Vec<Vec<UrlSpan>>,
 }
 
 const SCROLLBAR_TRACK_WIDTH: f32 = 14.0;
@@ -273,12 +339,17 @@ pub struct EditorView {
     pub pending_context_menu_pos: Option<Point<Pixels>>,
     find_match_cache: RefCell<FindMatchCache>,
     highlight_cache: RefCell<HighlightCache>,
+    url_cache: RefCell<UrlCache>,
     last_bounds: Option<Bounds<Pixels>>,
     last_rows: Vec<RenderedRowHitbox>,
     last_visible_lines: usize,
     last_scrollbar: Option<ScrollbarMetrics>,
     scrollbar_drag: Option<ScrollbarDrag>,
     is_scrollbar_hovered: bool,
+    last_mouse_pos: Option<Point<Pixels>>,
+    ctrl_held: bool,
+    hovered_url_active: bool,
+    hovered_url_tooltip: Option<UrlTooltipAnchor>,
     is_mouse_selecting: bool,
 }
 
@@ -295,8 +366,12 @@ impl EditorView {
         let mut docs = documents;
         let mut counter = next_untitled_counter.max(1);
         if docs.is_empty() {
-            docs.push(Document::new_untitled(format!("tab-{}", counter), counter));
-            counter += 1;
+            let untitled_num = next_available_untitled_number(&docs);
+            docs.push(Document::new_untitled(
+                format!("tab-{}", counter),
+                untitled_num,
+            ));
+            counter = counter.saturating_add(1);
         }
         let clamped_active = active_index.min(docs.len().saturating_sub(1));
 
@@ -315,14 +390,40 @@ impl EditorView {
             pending_context_menu_pos: None,
             find_match_cache: RefCell::new(FindMatchCache::default()),
             highlight_cache: RefCell::new(HighlightCache::default()),
+            url_cache: RefCell::new(UrlCache::default()),
             last_bounds: None,
             last_rows: Vec::new(),
             last_visible_lines: 24,
             last_scrollbar: None,
             scrollbar_drag: None,
             is_scrollbar_hovered: false,
+            last_mouse_pos: None,
+            ctrl_held: false,
+            hovered_url_active: false,
+            hovered_url_tooltip: None,
             is_mouse_selecting: false,
         }
+    }
+
+    /// Allocates a unique internal buffer ID (`tab-<N>`) that does not collide with any
+    /// open tab or recently closed tab waiting to be reopened.
+    pub fn allocate_tab_id(&mut self) -> String {
+        loop {
+            let id = format!("tab-{}", self.next_untitled_counter);
+            self.next_untitled_counter = self.next_untitled_counter.saturating_add(1);
+            let exists = self.documents.iter().any(|d| d.id == id)
+                || self.closed_documents.iter().any(|d| d.id == id);
+            if !exists {
+                return id;
+            }
+        }
+    }
+
+    /// Creates a new untitled tab using the lowest available `"Untitled <N>"` number starting at 1.
+    pub fn new_untitled_document(&mut self) -> Document {
+        let id = self.allocate_tab_id();
+        let untitled_num = next_available_untitled_number(&self.documents);
+        Document::new_untitled(id, untitled_num)
     }
 
     fn ensure_find_cache(&self) {
@@ -391,6 +492,78 @@ impl EditorView {
             }
         }
         Ref::map(self.highlight_cache.borrow(), |c| c.spans.as_slice())
+    }
+
+    fn cached_urls(&self, start_line: usize, end_line: usize) -> Ref<'_, [Vec<UrlSpan>]> {
+        let doc = self.active_doc();
+        {
+            let mut cache = self.url_cache.borrow_mut();
+            let valid = cache.doc_id == doc.id
+                && cache.revision == doc.revision()
+                && cache.start_line == start_line
+                && cache.end_line == end_line;
+            if !valid {
+                cache.doc_id.clone_from(&doc.id);
+                cache.revision = doc.revision();
+                cache.start_line = start_line;
+                cache.end_line = end_line;
+                cache.spans = (start_line..end_line)
+                    .map(|idx| find_urls_in_line(&doc.line_text(idx)))
+                    .collect();
+            }
+        }
+        Ref::map(self.url_cache.borrow(), |c| c.spans.as_slice())
+    }
+
+    /// Returns the detected URL directly under `position` using exact pixel bounds
+    /// so clicking in the gutter or trailing empty space never triggers a link.
+    fn url_at_position(&self, position: Point<Pixels>) -> Option<&str> {
+        self.url_hover_at_position(position).map(|(url, _)| url)
+    }
+
+    /// Returns the detected URL and its tooltip anchor bounds directly under `position`.
+    fn url_hover_at_position(&self, position: Point<Pixels>) -> Option<(&str, UrlTooltipAnchor)> {
+        for row in &self.last_rows {
+            if position.y >= row.top && position.y <= row.bottom {
+                if position.x < row.text_left {
+                    return None;
+                }
+                for hit in &row.url_hitboxes {
+                    if position.x >= hit.start_x && position.x <= hit.end_x {
+                        return Some((
+                            hit.url.as_str(),
+                            UrlTooltipAnchor {
+                                anchor_x: f32::from(hit.start_x),
+                                row_top: f32::from(row.top),
+                                row_bottom: f32::from(row.bottom),
+                            },
+                        ));
+                    }
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    fn sync_hovered_url(&mut self) -> bool {
+        let next_tooltip = if !self.is_scrollbar_hovered
+            && self.scrollbar_drag.is_none()
+            && !self.is_mouse_selecting
+        {
+            self.last_mouse_pos
+                .and_then(|pos| self.url_hover_at_position(pos).map(|(_, anchor)| anchor))
+        } else {
+            None
+        };
+        let next_active = self.ctrl_held && next_tooltip.is_some();
+        if next_active != self.hovered_url_active || next_tooltip != self.hovered_url_tooltip {
+            self.hovered_url_active = next_active;
+            self.hovered_url_tooltip = next_tooltip;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn palette(&self) -> ThemePalette {
@@ -477,12 +650,30 @@ impl EditorView {
                 self.scrollbar_drag = Some(ScrollbarDrag { grab_offset_y });
             }
             self.is_scrollbar_hovered = true;
+            self.hovered_url_active = false;
+            self.hovered_url_tooltip = None;
             cx.notify();
+            return;
+        }
+
+        // Ctrl + Left Click on a detected web URL opens it in the default browser.
+        if event.modifiers.control
+            && !event.modifiers.alt
+            && !event.modifiers.shift
+            && event.click_count == 1
+            && let Some(raw_url) = self.url_at_position(event.position)
+            && let Some(safe_url) = sanitize_openable_url(raw_url)
+        {
+            window.focus(&self.focus_handle, cx);
+            self.is_mouse_selecting = false;
+            cx.open_url(&safe_url);
             return;
         }
 
         window.focus(&self.focus_handle, cx);
         self.is_mouse_selecting = true;
+        self.hovered_url_active = false;
+        self.hovered_url_tooltip = None;
         let offset = self.doc_offset_for_mouse(event.position);
         if event.modifiers.shift {
             self.active_doc_mut().extend_selection_to(offset);
@@ -516,6 +707,8 @@ impl EditorView {
         }
         window.focus(&self.focus_handle, cx);
         self.is_mouse_selecting = false;
+        self.hovered_url_active = false;
+        self.hovered_url_tooltip = None;
         let offset = self.doc_offset_for_mouse(event.position);
         let sel = self.active_doc().selected_range();
         if sel.is_empty() || offset < sel.start || offset > sel.end {
@@ -528,7 +721,9 @@ impl EditorView {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.is_mouse_selecting = false;
-        if self.scrollbar_drag.take().is_some() {
+        let drag_ended = self.scrollbar_drag.take().is_some();
+        let hover_changed = self.sync_hovered_url();
+        if drag_ended || hover_changed {
             cx.notify();
         }
     }
@@ -539,6 +734,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.last_mouse_pos = Some(event.position);
+        self.ctrl_held = event.modifiers.control;
+
         if event.pressed_button != Some(MouseButton::Left) {
             self.is_mouse_selecting = false;
             if self.scrollbar_drag.take().is_some() {
@@ -573,8 +771,27 @@ impl EditorView {
         let hovered = self
             .last_scrollbar
             .is_some_and(|sb| sb.contains_track(event.position));
+        let mut changed = false;
         if hovered != self.is_scrollbar_hovered {
             self.is_scrollbar_hovered = hovered;
+            changed = true;
+        }
+        if self.sync_hovered_url() {
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn on_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ctrl_held = event.modifiers.control;
+        if self.sync_hovered_url() {
             cx.notify();
         }
     }
@@ -973,7 +1190,11 @@ impl EntityInputHandler for EditorView {
             .map(|r| doc.utf16_range_to_utf8(r))
             .or_else(|| doc.marked_range.clone())
             .unwrap_or_else(|| doc.selected_range());
-        doc.replace_byte_range(target, new_text);
+        if doc.marked_range.is_none() && target == doc.selected_range() {
+            doc.insert_typed_text(new_text);
+        } else {
+            doc.replace_byte_range(target, new_text);
+        }
         self.notify_edit(window, cx);
     }
 
@@ -1159,6 +1380,7 @@ impl Element for EditorCanvasElement {
         let max_logical_end = (start_line + visible_capacity + 2).min(total_lines);
 
         let line_highlights = view.cached_highlights(start_line, max_logical_end);
+        let line_urls = view.cached_urls(start_line, max_logical_end);
 
         let selected_range = doc.selected_range();
         let cursor_byte = doc.cursor_offset();
@@ -1231,6 +1453,28 @@ impl Element for EditorCanvasElement {
                 .get(seg.line_idx - start_line)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            let urls_for_line = line_urls
+                .get(seg.line_idx - start_line)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            let seg_url_disp_ranges: Vec<Range<usize>> = urls_for_line
+                .iter()
+                .filter_map(|u| {
+                    if u.range.end <= seg.line_local_range.start
+                        || u.range.start >= seg.line_local_range.end
+                    {
+                        return None;
+                    }
+                    let rel_start =
+                        u.range.start.max(seg.line_local_range.start) - seg.line_local_range.start;
+                    let rel_end =
+                        u.range.end.min(seg.line_local_range.end) - seg.line_local_range.start;
+                    let d_start = tab_map.doc_to_disp(rel_start);
+                    let d_end = tab_map.doc_to_disp(rel_end);
+                    (d_end > d_start).then_some(d_start..d_end)
+                })
+                .collect();
 
             let runs = build_runs_for_segment(
                 &display_str,
@@ -1238,6 +1482,7 @@ impl Element for EditorCanvasElement {
                 seg.doc_byte_start,
                 &tab_map,
                 spans_for_line,
+                &seg_url_disp_ranges,
                 doc.marked_range.as_ref(),
                 &base_font,
                 &palette,
@@ -1287,14 +1532,36 @@ impl Element for EditorCanvasElement {
                 None
             };
 
-            let hitbox = RenderedRowHitbox {
+            let mut hitbox = RenderedRowHitbox {
                 doc_byte_start: seg.doc_byte_start,
                 top: row_top,
                 bottom: row_bottom,
                 text_left,
                 shaped_line: code_line.clone(),
                 tab_map,
+                url_hitboxes: Vec::new(),
             };
+            hitbox.url_hitboxes = urls_for_line
+                .iter()
+                .filter_map(|u| {
+                    if u.range.end <= seg.line_local_range.start
+                        || u.range.start >= seg.line_local_range.end
+                    {
+                        return None;
+                    }
+                    let rel_start =
+                        u.range.start.max(seg.line_local_range.start) - seg.line_local_range.start;
+                    let rel_end =
+                        u.range.end.min(seg.line_local_range.end) - seg.line_local_range.start;
+                    let x1 = hitbox.x_for_doc_byte(seg.doc_byte_start + rel_start);
+                    let x2 = hitbox.x_for_doc_byte(seg.doc_byte_start + rel_end);
+                    (x2 > x1).then(|| UrlHitbox {
+                        start_x: x1,
+                        end_x: x2,
+                        url: u.url.clone(),
+                    })
+                })
+                .collect();
 
             let seg_doc_end = seg.doc_byte_start + raw_slice.len();
 
@@ -1482,7 +1749,7 @@ impl Element for EditorCanvasElement {
 
         let cap = prepaint.visible_line_capacity;
         let sb_metrics = prepaint.scrollbar_metrics;
-        self.editor.update(cx, |editor, _cx| {
+        self.editor.update(cx, |editor, cx| {
             editor.last_bounds = Some(bounds);
             editor.last_rows = hitboxes;
             editor.last_visible_lines = cap;
@@ -1491,23 +1758,43 @@ impl Element for EditorCanvasElement {
                 editor.is_scrollbar_hovered = false;
                 editor.scrollbar_drag = None;
             }
+            // Keep Ctrl+hover link cursor accurate after scrolling or tab switches.
+            if editor.sync_hovered_url() {
+                cx.notify();
+            }
         });
     }
 }
 
 impl Render for EditorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette();
+        let ui_font = window.text_style().font_family;
         let font_size = px(self.settings.clamped_font_size());
         let line_height = self.line_height_px();
         let cursor_style = if self.is_scrollbar_hovered || self.scrollbar_drag.is_some() {
             CursorStyle::Arrow
+        } else if self.hovered_url_active {
+            CursorStyle::PointingHand
         } else {
             CursorStyle::IBeam
         };
+        let url_tooltip_pos =
+            self.hovered_url_tooltip
+                .zip(self.last_bounds)
+                .map(|(anchor, bounds)| {
+                    compute_url_tooltip_position(
+                        anchor,
+                        f32::from(bounds.left()),
+                        f32::from(bounds.top()),
+                        f32::from(bounds.size.width),
+                        f32::from(bounds.size.height),
+                    )
+                });
 
         div()
             .id("oxide-editor-surface")
+            .relative()
             .key_context("EditorView")
             .track_focus(&self.focus_handle(cx))
             .cursor(cursor_style)
@@ -1559,15 +1846,45 @@ impl Render for EditorView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_hover(cx.listener(|ed, hovered, _window, cx| {
-                if !hovered && ed.is_scrollbar_hovered {
+                if !hovered {
+                    ed.last_mouse_pos = None;
+                    let changed = ed.is_scrollbar_hovered
+                        || ed.hovered_url_active
+                        || ed.hovered_url_tooltip.is_some();
                     ed.is_scrollbar_hovered = false;
-                    cx.notify();
+                    ed.hovered_url_active = false;
+                    ed.hovered_url_tooltip = None;
+                    if changed {
+                        cx.notify();
+                    }
                 }
             }))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(EditorCanvasElement {
                 editor: cx.entity(),
+            })
+            .when_some(url_tooltip_pos, |surface, (left, top)| {
+                surface.child(
+                    div()
+                        .id("url-hover-tooltip")
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.elevated_bg)
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .font_family(ui_font.clone())
+                        .text_size(px(11.0))
+                        .line_height(px(16.0))
+                        .text_color(palette.text_primary)
+                        .whitespace_nowrap()
+                        .child(URL_TOOLTIP_TEXT),
+                )
             })
     }
 }
@@ -1619,6 +1936,7 @@ fn build_runs_for_segment(
     doc_byte_start: usize,
     tab_map: &TabMapping,
     line_spans: &[HighlightSpan],
+    url_disp_ranges: &[Range<usize>],
     marked_range: Option<&Range<usize>>,
     font: &gpui::Font,
     palette: &ThemePalette,
@@ -1652,22 +1970,24 @@ fn build_runs_for_segment(
         let disp_end = tab_map.doc_to_disp(rel_end).max(disp_start);
 
         if disp_start > covered_disp {
-            push_run_with_ime(
+            push_run_with_overlays(
                 &mut runs,
                 covered_disp..disp_start,
                 TokenKind::Plain,
-                marked_disp.clone(),
+                url_disp_ranges,
+                marked_disp.as_ref(),
                 font,
                 palette,
             );
             covered_disp = disp_start;
         }
         if disp_end > disp_start {
-            push_run_with_ime(
+            push_run_with_overlays(
                 &mut runs,
                 disp_start..disp_end,
                 span.kind,
-                marked_disp.clone(),
+                url_disp_ranges,
+                marked_disp.as_ref(),
                 font,
                 palette,
             );
@@ -1676,11 +1996,12 @@ fn build_runs_for_segment(
     }
 
     if covered_disp < display_str.len() {
-        push_run_with_ime(
+        push_run_with_overlays(
             &mut runs,
             covered_disp..display_str.len(),
             TokenKind::Plain,
-            marked_disp,
+            url_disp_ranges,
+            marked_disp.as_ref(),
             font,
             palette,
         );
@@ -1689,55 +2010,98 @@ fn build_runs_for_segment(
     runs
 }
 
-fn push_run_with_ime(
+/// Emits one or more `TextRun`s for `disp_range`, splitting cleanly at URL and IME
+/// composition boundaries so detected web URLs render with accent color and underline.
+fn push_run_with_overlays(
     runs: &mut Vec<TextRun>,
     disp_range: Range<usize>,
     kind: TokenKind,
-    marked_disp: Option<Range<usize>>,
+    url_disp_ranges: &[Range<usize>],
+    marked_disp: Option<&Range<usize>>,
     font: &gpui::Font,
     palette: &ThemePalette,
 ) {
     if disp_range.is_empty() {
         return;
     }
-    let color: gpui::Hsla = palette.color_for_token(kind).into();
-    let make_run = |len: usize, underlined: bool| TextRun {
-        len,
-        font: font.clone(),
-        color,
-        background_color: None,
-        underline: underlined.then_some(UnderlineStyle {
-            color: Some(color),
-            thickness: px(1.0),
-            wavy: false,
-        }),
-        strikethrough: None,
-    };
+
+    let base_color: gpui::Hsla = palette.color_for_token(kind).into();
+    let link_color: gpui::Hsla = palette.accent.into();
+
+    let has_marked_overlap =
+        marked_disp.is_some_and(|mr| mr.end > disp_range.start && mr.start < disp_range.end);
+    let has_url_overlap = url_disp_ranges
+        .iter()
+        .any(|ur| ur.end > disp_range.start && ur.start < disp_range.end);
+
+    if !has_marked_overlap && !has_url_overlap {
+        runs.push(TextRun {
+            len: disp_range.len(),
+            font: font.clone(),
+            color: base_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+        return;
+    }
+
+    let mut stops = Vec::with_capacity(8);
+    stops.push(disp_range.start);
+    stops.push(disp_range.end);
 
     if let Some(mr) = marked_disp
         && mr.end > disp_range.start
         && mr.start < disp_range.end
     {
-        let u_start = mr.start.max(disp_range.start);
-        let u_end = mr.end.min(disp_range.end);
-        if u_start > disp_range.start {
-            runs.push(make_run(u_start - disp_range.start, false));
+        stops.push(mr.start.max(disp_range.start));
+        stops.push(mr.end.min(disp_range.end));
+    }
+    for ur in url_disp_ranges {
+        if ur.end > disp_range.start && ur.start < disp_range.end {
+            stops.push(ur.start.max(disp_range.start));
+            stops.push(ur.end.min(disp_range.end));
         }
-        if u_end > u_start {
-            runs.push(make_run(u_end - u_start, true));
-        }
-        if disp_range.end > u_end {
-            runs.push(make_run(disp_range.end - u_end, false));
-        }
-        return;
     }
 
-    runs.push(make_run(disp_range.len(), false));
+    stops.sort_unstable();
+    stops.dedup();
+
+    for window in stops.windows(2) {
+        let seg_start = window[0];
+        let seg_end = window[1];
+        if seg_end <= seg_start {
+            continue;
+        }
+        let is_url = url_disp_ranges
+            .iter()
+            .any(|ur| ur.start <= seg_start && ur.end >= seg_end);
+        let is_marked = marked_disp.is_some_and(|mr| mr.start <= seg_start && mr.end >= seg_end);
+        let color = if is_url { link_color } else { base_color };
+        let underlined = is_url || is_marked;
+
+        runs.push(TextRun {
+            len: seg_end - seg_start,
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: underlined.then_some(UnderlineStyle {
+                color: Some(color),
+                thickness: px(1.0),
+                wavy: false,
+            }),
+            strikethrough: None,
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SCROLLBAR_MIN_THUMB_HEIGHT, SCROLLBAR_TRACK_WIDTH, ScrollbarMetrics};
+    use super::{
+        SCROLLBAR_MIN_THUMB_HEIGHT, SCROLLBAR_TRACK_WIDTH, ScrollbarMetrics,
+        URL_TOOLTIP_EDGE_MARGIN_PX, URL_TOOLTIP_ESTIMATED_HEIGHT, URL_TOOLTIP_ESTIMATED_WIDTH,
+        URL_TOOLTIP_GAP_PX, UrlTooltipAnchor, compute_url_tooltip_position,
+    };
 
     #[test]
     fn scrollbar_hidden_when_content_fits_and_at_top() {
@@ -1815,6 +2179,43 @@ mod tests {
         assert!(sb.travel_range >= 0.0);
         assert!(sb.thumb_height <= 16.0);
         assert_eq!(sb.scroll_offset_for_thumb_top(8.0), 0.0);
+    }
+
+    #[test]
+    fn url_tooltip_places_above_normal_rows_flips_below_top_and_clamps_horizontally() {
+        // Normal interior row places tooltip 4px above the hovered row.
+        let mid_anchor = UrlTooltipAnchor {
+            anchor_x: 120.0,
+            row_top: 200.0,
+            row_bottom: 222.0,
+        };
+        let (left, top) = compute_url_tooltip_position(mid_anchor, 20.0, 60.0, 800.0, 600.0);
+        assert!((left - 100.0).abs() < 1e-3);
+        assert!(
+            (top - (140.0 - URL_TOOLTIP_ESTIMATED_HEIGHT - URL_TOOLTIP_GAP_PX)).abs() < 1e-3
+        );
+
+        // First visible row has insufficient space above, so tooltip flips cleanly below the row.
+        let top_anchor = UrlTooltipAnchor {
+            anchor_x: 24.0,
+            row_top: 68.0,
+            row_bottom: 90.0,
+        };
+        let (top_left, top_y) =
+            compute_url_tooltip_position(top_anchor, 20.0, 60.0, 800.0, 600.0);
+        assert!((top_left - URL_TOOLTIP_EDGE_MARGIN_PX).abs() < 1e-3);
+        assert!((top_y - (30.0 + URL_TOOLTIP_GAP_PX)).abs() < 1e-3);
+
+        // Near right edge clamps horizontally inside the editor surface.
+        let right_anchor = UrlTooltipAnchor {
+            anchor_x: 790.0,
+            row_top: 200.0,
+            row_bottom: 222.0,
+        };
+        let (clamped_left, _) =
+            compute_url_tooltip_position(right_anchor, 20.0, 60.0, 800.0, 600.0);
+        let expected_max_left = 800.0 - URL_TOOLTIP_ESTIMATED_WIDTH - URL_TOOLTIP_EDGE_MARGIN_PX;
+        assert!((clamped_left - expected_max_left).abs() < 1e-3);
     }
 }
 

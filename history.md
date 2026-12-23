@@ -29,3 +29,14 @@
 ## 2026-12-21 21:58:00 +08:00
 
 - Added a startup self-update feature that checks GitHub once when OxidePad opens, asks for confirmation if a newer version is available, saves open tabs, closes running OxidePad windows from the same folder, extracts the update strictly into that same folder, and relaunches automatically; also added a `Check for Updates on Startup` toggle in the Help menu so it can be turned off and remembered across restarts.
+
+## 2026-12-23 18:51:00 +08:00
+
+- Created a SQLite3 project memory database at `assets/memory.db` to store OxidePad's structure, key design decisions, conventions, and work history so future development sessions can quickly look up and update project knowledge.
+
+## 2026-12-23 23:12:04 +08:00
+
+- Improved untitled tab numbering so new scratch tabs start at `Untitled 1` and automatically reuse the lowest available number when earlier untitled tabs are closed.
+- Added clickable web links in the editor: valid web URLs containing a domain and top-level domain (with optional scheme and subdomain) are highlighted and underlined, show a `"Ctrl+left click to open"` tooltip on hover (with a hand cursor while holding `Ctrl`), and open in your default browser on `Ctrl+Click`.
+- Added automatic bracket closing for `()`, `[]`, and `{}` with cursor placement inside the pair, selection wrapping, smart skip-over on closing brackets, single-step empty-pair `Backspace`, and indented `Enter` expansion.
+- Strengthened crash and incident recovery so open tabs and their contents are saved to private recovery storage within ~500ms of edits (and on tab switches, window focus loss, and app exit), protected by a backup session manifest, clean file-backed fallback snapshots for missing/offline files, and automatic orphan buffer recovery on startup.

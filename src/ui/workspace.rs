@@ -108,6 +108,7 @@ pub struct OxideWorkspace {
     other_fonts: Vec<String>,
     session_store: SessionStore,
     last_manifest_json: Option<Vec<u8>>,
+    recovery_flush_scheduled: bool,
     bundled_syntax_dir: PathBuf,
     bundled_themes_dir: PathBuf,
     status_notice: String,
@@ -129,19 +130,26 @@ impl OxideWorkspace {
             &session_store.user_plugins_themes_dir(),
         ));
 
-        let (mut settings, mut docs, mut active_idx, mut next_untitled, mut recent_files) =
-            if let Some((manifest, restored_tabs)) = session_store.load_session(&syntax_registry) {
-                let docs: Vec<Document> = restored_tabs.into_iter().map(|t| t.document).collect();
-                (
-                    manifest.settings,
-                    docs,
-                    manifest.active_tab_index,
-                    manifest.next_untitled_index.max(1),
-                    manifest.recent_files,
-                )
-            } else {
-                (AppSettings::default(), Vec::new(), 0, 1, Vec::new())
-            };
+        let (
+            mut settings,
+            mut docs,
+            mut active_idx,
+            mut next_untitled,
+            mut recent_files,
+            recovered_from_incident,
+        ) = if let Some(loaded) = session_store.load_session_with_report(&syntax_registry) {
+            let docs: Vec<Document> = loaded.tabs.into_iter().map(|t| t.document).collect();
+            (
+                loaded.manifest.settings,
+                docs,
+                loaded.manifest.active_tab_index,
+                loaded.manifest.next_untitled_index.max(1),
+                loaded.manifest.recent_files,
+                loaded.recovered_from_incident,
+            )
+        } else {
+            (AppSettings::default(), Vec::new(), 0, 1, Vec::new(), false)
+        };
 
         if recent_files.is_empty() {
             for doc in &docs {
@@ -155,6 +163,7 @@ impl OxideWorkspace {
             settings.theme_id = resolved_theme;
         }
 
+        let mut opened_cli_files = false;
         for path in cli_files {
             if let Some(existing) = docs
                 .iter()
@@ -162,11 +171,17 @@ impl OxideWorkspace {
             {
                 active_idx = existing;
                 record_recent_file(&mut recent_files, path);
+                opened_cli_files = true;
                 continue;
             }
             if let Ok(raw) = read_file_to_string_limited(&path, MAX_DOCUMENT_FILE_BYTES) {
-                let id = format!("tab-{}", next_untitled);
-                next_untitled = next_untitled.saturating_add(1);
+                let id = loop {
+                    let candidate = format!("tab-{}", next_untitled);
+                    next_untitled = next_untitled.saturating_add(1);
+                    if !docs.iter().any(|d| d.id == candidate) {
+                        break candidate;
+                    }
+                };
                 let title = path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -180,6 +195,7 @@ impl OxideWorkspace {
                 doc.mark_saved();
                 docs.push(doc);
                 active_idx = docs.len() - 1;
+                opened_cli_files = true;
             }
         }
 
@@ -209,6 +225,9 @@ impl OxideWorkspace {
                 ws.indent_input_error = None;
                 ws.tab_context_menu = None;
                 ws.context_menu_pos = Some(pos);
+            }
+            if editor.read(cx).documents.iter().any(|d| d.needs_autosave()) {
+                ws.schedule_recovery_flush(cx);
             }
             cx.notify();
         })
@@ -327,9 +346,14 @@ impl OxideWorkspace {
             other_fonts,
             session_store,
             last_manifest_json: None,
+            recovery_flush_scheduled: false,
             bundled_syntax_dir,
             bundled_themes_dir,
-            status_notice: "Ready".to_owned(),
+            status_notice: if recovered_from_incident {
+                "Recovered tabs after unexpected close".to_owned()
+            } else {
+                "Ready".to_owned()
+            },
         };
 
         let weak_for_close = cx.weak_entity();
@@ -340,8 +364,21 @@ impl OxideWorkspace {
             true
         });
 
-        if did_reset_untitled {
-            workspace.run_autosave_pass(false, cx);
+        // Persist private recovery buffers whenever the window loses focus or the app quits.
+        cx.observe_window_activation(window, |ws, window, cx| {
+            if !window.is_window_active() {
+                ws.run_recovery_flush(cx);
+            }
+        })
+        .detach();
+        cx.on_app_quit(|ws, cx| {
+            ws.run_autosave_pass(false, cx);
+            async {}
+        })
+        .detach();
+
+        if did_reset_untitled || opened_cli_files || recovered_from_incident {
+            workspace.run_recovery_flush(cx);
         }
         workspace.scroll_active_tab_into_view(cx);
         prewarm_file_dialogs();
@@ -415,6 +452,46 @@ impl OxideWorkspace {
             }
         })
         .detach();
+    }
+
+    /// Schedules a throttled recovery flush (~500ms) after edits so unsaved text is
+    /// captured in private crash-recovery buffers well before the periodic autosave interval.
+    fn schedule_recovery_flush(&mut self, cx: &mut Context<Self>) {
+        if self.recovery_flush_scheduled {
+            return;
+        }
+        self.recovery_flush_scheduled = true;
+        cx.spawn(async move |weak_ws, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            cx.update(|cx| {
+                let _ = weak_ws.update(cx, |ws, cx| {
+                    ws.recovery_flush_scheduled = false;
+                    ws.run_recovery_flush(cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Writes private recovery buffers, clean fallback snapshots, and manifests without
+    /// directly overwriting user files on disk.
+    pub fn run_recovery_flush(&mut self, cx: &mut Context<Self>) {
+        let store = self.session_store.clone();
+        let recent = self.recent_files.clone();
+        let mut last_manifest = self.last_manifest_json.take();
+        self.editor.update(cx, |ed, _| {
+            let _ = store.perform_recovery_flush_cached(
+                &ed.settings,
+                &mut ed.documents,
+                ed.active_index,
+                ed.next_untitled_counter,
+                &recent,
+                &mut last_manifest,
+            );
+        });
+        self.last_manifest_json = last_manifest;
     }
 
     pub fn run_autosave_pass(&mut self, force_notice: bool, cx: &mut Context<Self>) {
@@ -594,9 +671,7 @@ impl OxideWorkspace {
     pub fn create_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_rename_tab(window, cx);
         self.editor.update(cx, |ed, cx| {
-            let idx = ed.next_untitled_counter;
-            ed.next_untitled_counter += 1;
-            let doc = Document::new_untitled(format!("tab-{}", idx), idx);
+            let doc = ed.new_untitled_document();
             ed.documents.push(doc);
             ed.active_index = ed.documents.len() - 1;
             cx.notify();
@@ -618,6 +693,7 @@ impl OxideWorkspace {
         self.scroll_active_tab_into_view(cx);
         self.close_menus(cx);
         self.focus_editor(window, cx);
+        self.run_recovery_flush(cx);
     }
 
     pub fn close_tab_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -700,10 +776,8 @@ impl OxideWorkspace {
                 }
             }
             if ed.documents.is_empty() {
-                let n = ed.next_untitled_counter;
-                ed.next_untitled_counter += 1;
-                ed.documents
-                    .push(Document::new_untitled(format!("tab-{}", n), n));
+                let doc = ed.new_untitled_document();
+                ed.documents.push(doc);
                 ed.active_index = 0;
             } else if ed.active_index >= ed.documents.len() {
                 ed.active_index = ed.documents.len() - 1;
@@ -717,7 +791,7 @@ impl OxideWorkspace {
             if self.pending_close_doc_id.as_deref() == Some(id.as_str()) {
                 self.pending_close_doc_id = None;
             }
-            let _ = self.session_store.remove_recovery_buffer(&id);
+            let _ = self.session_store.remove_tab_recovery_files(&id);
         }
         self.scroll_active_tab_into_view(cx);
         self.focus_editor(window, cx);
@@ -757,6 +831,7 @@ impl OxideWorkspace {
         });
         self.scroll_active_tab_into_view(cx);
         self.focus_editor(window, cx);
+        self.run_recovery_flush(cx);
     }
 
     fn scroll_active_tab_into_view(&self, cx: &App) {
@@ -922,8 +997,7 @@ impl OxideWorkspace {
                 && ed.documents[0].is_empty()
                 && is_default_untitled_title(&ed.documents[0].title);
 
-            let id = format!("tab-{}", ed.next_untitled_counter);
-            ed.next_untitled_counter += 1;
+            let id = ed.allocate_tab_id();
             let syntax = ed.syntax_registry.detect_syntax_id(Some(&path));
             let mut doc = Document::from_raw_text(
                 id,

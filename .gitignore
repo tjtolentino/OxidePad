@@ -1,3 +1,7 @@
 /target
 *.autosave.tmp
 /release
+AGENTS.md
+/assets/memory.db
+build-package.ps1
+git-save.cmd

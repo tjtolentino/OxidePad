@@ -275,3 +275,173 @@ fn autosave_skips_direct_overwrite_when_file_changed_externally() {
     assert!(docs[0].is_dirty());
     assert!(store.autosave_dir().join("tab-1.buffer").exists());
 }
+
+#[test]
+fn crash_recovery_falls_back_to_backup_manifest_when_primary_is_corrupted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+
+    let mut scratch = Document::new_untitled("tab-1", 1);
+    scratch.insert_text("important unsaved note before crash");
+    let mut docs = vec![scratch];
+
+    store
+        .perform_autosave(&AppSettings::default(), &mut docs, 0, 2, &[])
+        .unwrap();
+    assert!(store.backup_manifest_path().exists());
+
+    // Simulate power loss truncating/corrupting the primary session.json.
+    fs::write(store.manifest_path(), "{ truncated json").unwrap();
+
+    let reg = SyntaxRegistry::new_plain_only();
+    let loaded = store
+        .load_session_with_report(&reg)
+        .expect("should recover from session.json.bak");
+    assert!(loaded.recovered_from_incident);
+    assert_eq!(loaded.tabs.len(), 1);
+    assert_eq!(
+        loaded.tabs[0].document.text(),
+        "important unsaved note before crash"
+    );
+    assert!(loaded.tabs[0].document.is_dirty());
+}
+
+#[test]
+fn crash_recovery_restores_orphan_buffers_even_when_all_manifests_are_lost() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+
+    let mut doc1 = Document::new_untitled("tab-1", 1);
+    doc1.insert_text("first scratch tab");
+    let mut doc2 = Document::new_untitled("tab-2", 2);
+    doc2.insert_text("second scratch tab");
+    let mut docs = vec![doc1, doc2];
+
+    store
+        .perform_autosave(&AppSettings::default(), &mut docs, 1, 3, &[])
+        .unwrap();
+
+    // Simulate catastrophic loss of both session.json and session.json.bak.
+    fs::remove_file(store.manifest_path()).unwrap();
+    fs::remove_file(store.backup_manifest_path()).unwrap();
+
+    let reg = SyntaxRegistry::new_plain_only();
+    let loaded = store
+        .load_session_with_report(&reg)
+        .expect("orphan buffers must still be recovered");
+    assert!(loaded.recovered_from_incident);
+    assert_eq!(loaded.tabs.len(), 2);
+    assert_eq!(loaded.tabs[0].document.text(), "first scratch tab");
+    assert_eq!(loaded.tabs[1].document.text(), "second scratch tab");
+    assert!(loaded.tabs[0].document.is_dirty());
+    assert!(loaded.tabs[1].document.is_dirty());
+}
+
+#[test]
+fn crash_recovery_recovers_mid_write_buffer_and_deleted_file_snapshot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+
+    let intact_file = dir.path().join("intact.txt");
+    let vanished_file = dir.path().join("vanished.txt");
+    fs::write(&intact_file, "v1 on disk").unwrap();
+    fs::write(&vanished_file, "contents before drive vanished").unwrap();
+
+    let mut doc_intact = Document::from_raw_text(
+        "tab-1",
+        "intact.txt",
+        Some(intact_file.clone()),
+        "v1 on disk",
+        "plain",
+    );
+    doc_intact.disk_fingerprint = oxidepad::storage::file_fingerprint(&intact_file);
+    doc_intact.mark_saved();
+
+    let mut doc_vanished = Document::from_raw_text(
+        "tab-2",
+        "vanished.txt",
+        Some(vanished_file.clone()),
+        "contents before drive vanished",
+        "plain",
+    );
+    doc_vanished.disk_fingerprint = oxidepad::storage::file_fingerprint(&vanished_file);
+    doc_vanished.mark_saved();
+
+    let mut docs = vec![doc_intact, doc_vanished];
+    store
+        .perform_autosave(&AppSettings::default(), &mut docs, 0, 3, &[])
+        .unwrap();
+
+    // 1. Simulate crash after writing tab-1.buffer but BEFORE session.json updated has_unsaved_buffer.
+    fs::write(
+        store.autosave_dir().join("tab-1.buffer"),
+        "v2 unsaved edit before crash",
+    )
+    .unwrap();
+
+    // 2. Simulate vanished.txt disappearing from disk (e.g. unplugged drive or accidental delete).
+    fs::remove_file(&vanished_file).unwrap();
+
+    let reg = SyntaxRegistry::new_plain_only();
+    let loaded = store
+        .load_session_with_report(&reg)
+        .expect("session should recover both tabs");
+    assert!(loaded.recovered_from_incident);
+    assert_eq!(loaded.tabs.len(), 2);
+
+    assert_eq!(
+        loaded.tabs[0].document.text(),
+        "v2 unsaved edit before crash"
+    );
+    assert!(loaded.tabs[0].document.is_dirty());
+
+    assert_eq!(
+        loaded.tabs[1].document.text(),
+        "contents before drive vanished"
+    );
+    assert_eq!(
+        loaded.tabs[1].document.file_path.as_deref(),
+        Some(vanished_file.as_path())
+    );
+    assert!(loaded.tabs[1].document.is_dirty());
+}
+
+#[test]
+fn recovery_flush_preserves_unsaved_edits_without_overwriting_disk_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+    let target = dir.path().join("notes.txt");
+    fs::write(&target, "saved version").unwrap();
+
+    let mut doc = Document::from_raw_text(
+        "tab-1",
+        "notes.txt",
+        Some(target.clone()),
+        "saved version",
+        "plain",
+    );
+    doc.disk_fingerprint = oxidepad::storage::file_fingerprint(&target);
+    doc.mark_saved();
+    doc.insert_text(" + draft");
+
+    let mut docs = vec![doc];
+    let mut cache = None;
+    let written = store
+        .perform_recovery_flush_cached(&AppSettings::default(), &mut docs, 0, 2, &[], &mut cache)
+        .unwrap();
+    assert_eq!(written, 1);
+
+    // User file on disk stays untouched during fast recovery flush, while buffer + manifest persist.
+    assert_eq!(fs::read_to_string(&target).unwrap(), "saved version");
+    assert!(docs[0].is_dirty());
+    assert!(store.autosave_dir().join("tab-1.buffer").exists());
+    assert!(store.manifest_path().exists());
+    assert!(store.backup_manifest_path().exists());
+
+    // Simulating crash + restart recovers the draft edits cleanly.
+    let reg = SyntaxRegistry::new_plain_only();
+    let loaded = store.load_session_with_report(&reg).unwrap();
+    assert_eq!(loaded.tabs.len(), 1);
+    assert_eq!(loaded.tabs[0].document.text(), " + draftsaved version");
+    assert!(loaded.tabs[0].document.is_dirty());
+}

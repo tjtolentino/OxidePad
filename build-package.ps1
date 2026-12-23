@@ -159,8 +159,8 @@ try {
 
     # Step 1: Match Cargo.toml version to today's date (YY.MM.DD; omitting leading zeros on
     # single-digit months/days because Cargo enforces SemVer numeric identifier rules).
-    $expectedVersion = $now.ToString("yy.M.d")
-    $null = Sync-CargoVersion -CargoTomlPath $cargoTomlPath -ExpectedVersion $expectedVersion
+    # $expectedVersion = $now.ToString("yy.M.d")
+    # $null = Sync-CargoVersion -CargoTomlPath $cargoTomlPath -ExpectedVersion $expectedVersion
 
     # Steps 2 & 3: Build release binary and stop immediately with notification on errors.
     $buildExitCode = Invoke-ReleaseBuild -WorkingDirectory $resolvedRoot
