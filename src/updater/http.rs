@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 pub const MAX_RELEASE_JSON_BYTES: u64 = 1024 * 1024;
+pub const MAX_CHECKSUM_BYTES: u64 = 64 * 1024;
 pub const MAX_UPDATE_ZIP_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Fetches a GitHub HTTPS endpoint into memory, enforcing a strict byte limit.
@@ -22,6 +23,20 @@ pub fn fetch_github_json(url: &str, user_agent: &str) -> Result<Vec<u8>> {
         &mut buf,
     )?;
     Ok(buf)
+}
+
+/// Fetches a small UTF-8 text file (such as `oxidepad.exe.sha256`) from a trusted GitHub HTTPS URL.
+pub fn fetch_github_text(url: &str, user_agent: &str) -> Result<String> {
+    let mut buf = Vec::new();
+    https_get_to_writer(
+        url,
+        user_agent,
+        &[("Accept", "text/plain")],
+        MAX_CHECKSUM_BYTES,
+        15_000,
+        &mut buf,
+    )?;
+    String::from_utf8(buf).context("downloaded GitHub text file is not valid UTF-8")
 }
 
 /// Streams a GitHub release asset directly to `dest_path`, enforcing a strict byte limit.

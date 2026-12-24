@@ -8,9 +8,38 @@ $ErrorActionPreference = "Stop"
 
 <#
 .SYNOPSIS
-    Updates Cargo.toml version to today's date, builds a release binary, and packages
-    oxidepad.exe plus target/release/plugins into release/oxidepad_<YYMMDD><a-z>.zip.
+    Builds release binaries (oxidepad.exe and UpdateOxidePad.exe), packages them with
+    target/release/plugins into release/oxidepad_<YYMMDD><a-z>.zip, and updates README.md
+    and oxidepad.exe.sha256 with the latest oxidepad.exe SHA-256 checksum and version.
 #>
+
+function Get-CargoVersion {
+    param(
+        [Parameter(Mandatory)]
+        [string]$CargoTomlPath
+    )
+
+    if (-not (Test-Path -LiteralPath $CargoTomlPath -PathType Leaf)) {
+        throw "Cargo.toml not found at '$CargoTomlPath'."
+    }
+
+    $lines = [System.IO.File]::ReadAllText($CargoTomlPath) -split "\r?\n"
+    $inPackageSection = $false
+
+    foreach ($line in $lines) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^\[([A-Za-z0-9_.-]+)\]\s*(#.*)?$') {
+            $inPackageSection = ($Matches[1] -eq 'package')
+            continue
+        }
+
+        if ($inPackageSection -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+            return $Matches[1]
+        }
+    }
+
+    throw "Could not find a 'version' field under [package] in '$CargoTomlPath'."
+}
 
 function Sync-CargoVersion {
     param(
@@ -132,10 +161,14 @@ function New-ReleaseArchive {
     )
 
     $exePath = Join-Path -Path $ReleaseBuildDir -ChildPath "oxidepad.exe"
+    $updaterExePath = Join-Path -Path $ReleaseBuildDir -ChildPath "UpdateOxidePad.exe"
     $pluginsPath = Join-Path -Path $ReleaseBuildDir -ChildPath "plugins"
 
     if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
         throw "Expected release executable not found at '$exePath'."
+    }
+    if (-not (Test-Path -LiteralPath $updaterExePath -PathType Leaf)) {
+        throw "Expected updater executable not found at '$updaterExePath'."
     }
     if (-not (Test-Path -LiteralPath $pluginsPath -PathType Container)) {
         throw "Expected plugins directory not found at '$pluginsPath'."
@@ -146,13 +179,91 @@ function New-ReleaseArchive {
     }
 
     $zipPath = Resolve-OutputZipPath -OutputDir $OutputDir -DateStamp $DateStamp
-    Compress-Archive -LiteralPath @($exePath, $pluginsPath) -DestinationPath $zipPath -CompressionLevel Optimal
+    Compress-Archive -LiteralPath @($exePath, $updaterExePath, $pluginsPath) -DestinationPath $zipPath -CompressionLevel Optimal
     return $zipPath
+}
+
+function Write-ChecksumFile {
+    param(
+        [Parameter(Mandatory)]
+        [string]$ChecksumFilePath,
+
+        [Parameter(Mandatory)]
+        [string]$Version,
+
+        [Parameter(Mandatory)]
+        [string]$Sha256
+    )
+
+    $content = @(
+        "# OxidePad SHA-256 Checksum"
+        "# Version: $Version"
+        "$Sha256  oxidepad.exe"
+        ""
+    ) -join "`n"
+
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::WriteAllText($ChecksumFilePath, $content, $utf8NoBom)
+}
+
+function Update-ReadmeChecksum {
+    param(
+        [Parameter(Mandatory)]
+        [string]$ReadmePath,
+
+        [Parameter(Mandatory)]
+        [string]$ExePath,
+
+        [Parameter(Mandatory)]
+        [string]$Version
+    )
+
+    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+        throw "Expected release executable not found at '$ExePath'."
+    }
+    if (-not (Test-Path -LiteralPath $ReadmePath -PathType Leaf)) {
+        throw "README.md not found at '$ReadmePath'."
+    }
+
+    $sha256 = (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash.ToUpperInvariant()
+
+    $startMarker = "<!-- LATEST_SHA256_START -->"
+    $endMarker = "<!-- LATEST_SHA256_END -->"
+
+    $rawContent = [System.IO.File]::ReadAllText($ReadmePath)
+    $newline = if ($rawContent.Contains("`r`n")) { "`r`n" } else { "`n" }
+
+    $startIndex = $rawContent.IndexOf($startMarker, [System.StringComparison]::Ordinal)
+    $endIndex = $rawContent.IndexOf($endMarker, [System.StringComparison]::Ordinal)
+    if ($startIndex -lt 0 -or $endIndex -lt 0 -or $endIndex -le $startIndex) {
+        throw "Could not find '$startMarker' / '$endMarker' markers in '$ReadmePath'."
+    }
+
+    $replacementLines = @(
+        $startMarker
+        "- **Version:** ``$Version``"
+        "- **File:** ``oxidepad.exe``"
+        "- **SHA-256:** ``$sha256``"
+        $endMarker
+    )
+    $replacementBlock = $replacementLines -join $newline
+
+    $before = $rawContent.Substring(0, $startIndex)
+    $after = $rawContent.Substring($endIndex + $endMarker.Length)
+    $updatedContent = $before + $replacementBlock + $after
+
+    # Write UTF-8 without BOM so Git and Markdown renderers handle the file cleanly.
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::WriteAllText($ReadmePath, $updatedContent, $utf8NoBom)
+
+    return $sha256
 }
 
 try {
     $resolvedRoot = (Resolve-Path -LiteralPath $ProjectRoot).Path
     $cargoTomlPath = Join-Path -Path $resolvedRoot -ChildPath "Cargo.toml"
+    $readmePath = Join-Path -Path $resolvedRoot -ChildPath "README.md"
+    $checksumFilePath = Join-Path -Path $resolvedRoot -ChildPath "oxidepad.exe.sha256"
     $releaseBuildDir = Join-Path -Path $resolvedRoot -ChildPath "target\release"
     $outputDir = Join-Path -Path $resolvedRoot -ChildPath "release"
     $now = Get-Date
@@ -161,8 +272,9 @@ try {
     # single-digit months/days because Cargo enforces SemVer numeric identifier rules).
     # $expectedVersion = $now.ToString("yy.M.d")
     # $null = Sync-CargoVersion -CargoTomlPath $cargoTomlPath -ExpectedVersion $expectedVersion
+    $appVersion = Get-CargoVersion -CargoTomlPath $cargoTomlPath
 
-    # Steps 2 & 3: Build release binary and stop immediately with notification on errors.
+    # Steps 2 & 3: Build release binaries (oxidepad.exe + UpdateOxidePad.exe) and stop on errors.
     $buildExitCode = Invoke-ReleaseBuild -WorkingDirectory $resolvedRoot
     if ($buildExitCode -ne 0) {
         Write-Host ""
@@ -171,11 +283,20 @@ try {
         exit $buildExitCode
     }
 
-    # Step 4: Zip oxidepad.exe and plugins (with all contents) into release/oxidepad_YYMMDD<a-z>.zip.
+    # Step 4: Zip oxidepad.exe, UpdateOxidePad.exe, and plugins into release/oxidepad_YYMMDD<a-z>.zip.
     $zipDateStamp = $now.ToString("yyMMdd")
     $zipPath = New-ReleaseArchive -ReleaseBuildDir $releaseBuildDir -OutputDir $outputDir -DateStamp $zipDateStamp
+
+    # Step 5: Capture the SHA-256 hash of the newly built oxidepad.exe and update README.md + oxidepad.exe.sha256.
+    $exePath = Join-Path -Path $releaseBuildDir -ChildPath "oxidepad.exe"
+    $exeSha256 = Update-ReadmeChecksum -ReadmePath $readmePath -ExePath $exePath -Version $appVersion
+    Write-ChecksumFile -ChecksumFilePath $checksumFilePath -Version $appVersion -Sha256 $exeSha256
+
     Write-Host ""
     Write-Host "Successfully packaged release archive: $zipPath" -ForegroundColor Green
+    Write-Host "oxidepad.exe (v$appVersion) SHA-256: $exeSha256" -ForegroundColor Cyan
+    Write-Host "Updated latest SHA-256 checksum in: $readmePath" -ForegroundColor Green
+    Write-Host "Updated checksum manifest: $checksumFilePath" -ForegroundColor Green
 }
 catch {
     Write-Host ""

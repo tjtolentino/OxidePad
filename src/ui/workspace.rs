@@ -527,6 +527,9 @@ impl OxideWorkspace {
             return;
         }
 
+        // Remove any leftover `UpdateOxidePad.exe.old` renamed aside during a previous update.
+        crate::updater::cleanup_old_updater_binary();
+
         cx.spawn(async move |weak_ws, cx| {
             let check_result = cx
                 .background_executor()
@@ -2123,50 +2126,70 @@ impl OxideWorkspace {
             _ => return,
         };
 
-        // Persist open tabs and scratch recovery buffers before downloading/closing.
+        // Persist open tabs and scratch recovery buffers before handing off to UpdateOxidePad.exe.
         self.run_autosave_pass(false, cx);
-        self.update_prompt = Some(UpdatePromptState::Downloading(info.clone()));
-        self.set_status_notice(format!("Downloading update v{}...", info.latest_version));
-        cx.notify();
+        let notes_dest = self.session_store.pending_update_notes_path();
+        match crate::updater::launch_external_updater(APP_VERSION, Some(notes_dest.as_path())) {
+            Ok(mut child) => {
+                self.update_prompt = Some(UpdatePromptState::Installing(info.clone()));
+                self.set_status_notice(format!(
+                    "Updating to v{} via {}...",
+                    info.latest_version,
+                    crate::updater::UPDATER_EXE_NAME
+                ));
+                cx.notify();
 
-        let info_for_bg = info.clone();
-        cx.spawn_in(window, async move |weak_ws, cx| {
-            let prepared_result = cx
-                .background_executor()
-                .spawn(async move { crate::updater::download_and_prepare_update(&info_for_bg) })
-                .await;
+                // Monitor the updater process so if it aborts before closing OxidePad (e.g.
+                // offline or checksum mismatch), the modal reports the error instead of hanging.
+                cx.spawn_in(window, async move |weak_ws, cx| {
+                    let exit_result = cx
+                        .background_executor()
+                        .spawn(async move { child.wait() })
+                        .await;
 
-            let _ = weak_ws.update_in(cx, |ws, _window, cx| match prepared_result {
-                Ok(prepared) => {
-                    ws.update_prompt = Some(UpdatePromptState::Installing(info.clone()));
-                    ws.set_status_notice(format!("Installing update v{}...", info.latest_version));
-                    ws.prepare_for_app_close(cx);
-                    let notes_dest = ws.session_store.pending_update_notes_path();
-                    match prepared.launch_installer(Some(notes_dest.as_path())) {
-                        Ok(()) => {
-                            cx.quit();
-                        }
-                        Err(err) => {
-                            ws.update_prompt = Some(UpdatePromptState::Failed {
-                                info,
-                                error: err.to_string(),
-                            });
-                            ws.set_status_notice("Update failed");
-                            cx.notify();
-                        }
-                    }
-                }
-                Err(err) => {
-                    ws.update_prompt = Some(UpdatePromptState::Failed {
-                        info,
-                        error: err.to_string(),
+                    let _ = weak_ws.update_in(cx, |ws, _window, cx| {
+                        let error_msg = match exit_result {
+                            Ok(status) if status.success() => {
+                                format!(
+                                    "{} exited without applying an update. See {} for details.",
+                                    crate::updater::UPDATER_EXE_NAME,
+                                    crate::updater::UPDATER_LOG_FILE_NAME
+                                )
+                            }
+                            Ok(status) => {
+                                format!(
+                                    "{} failed (exit code {:?}). See {} for details.",
+                                    crate::updater::UPDATER_EXE_NAME,
+                                    status.code(),
+                                    crate::updater::UPDATER_LOG_FILE_NAME
+                                )
+                            }
+                            Err(err) => {
+                                format!(
+                                    "Failed waiting for {}: {err}",
+                                    crate::updater::UPDATER_EXE_NAME
+                                )
+                            }
+                        };
+                        ws.update_prompt = Some(UpdatePromptState::Failed {
+                            info,
+                            error: error_msg,
+                        });
+                        ws.set_status_notice("Update failed");
+                        cx.notify();
                     });
-                    ws.set_status_notice("Update failed");
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.update_prompt = Some(UpdatePromptState::Failed {
+                    info,
+                    error: err.to_string(),
+                });
+                self.set_status_notice("Update failed");
+                cx.notify();
+            }
+        }
     }
 
     pub fn toggle_active_line_ending(&mut self, cx: &mut Context<Self>) {

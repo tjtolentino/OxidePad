@@ -1,12 +1,23 @@
+pub mod checksum;
 pub mod http;
 pub mod installer;
+pub mod runner;
 pub mod version;
+pub mod zip_extract;
 
 use anyhow::Result;
 
+pub use checksum::{
+    ExpectedChecksum, GITHUB_CHECKSUM_FILE_URL, compute_file_sha256, format_sha256_manifest,
+    normalize_sha256_hex, parse_sha256_manifest, verify_file_sha256,
+};
 pub use installer::{
-    PreparedUpdate, WINDOWS_UPDATE_SCRIPT, is_safe_archive_entry_path,
+    cleanup_old_updater_binary, is_safe_archive_entry_path, launch_external_updater,
     resolve_current_install_target, validate_update_zip, verify_dir_writable,
+};
+pub use runner::{
+    DEFAULT_MAIN_EXE_NAME, GitHubUpdateSource, UPDATER_EXE_NAME, UPDATER_LOG_FILE_NAME,
+    UPDATER_OLD_EXE_NAME, UpdateConfig, UpdateRunOutcome, UpdateSource, run_update_workflow,
 };
 pub use version::{
     GITHUB_RELEASES_FALLBACK_URL, LATEST_RELEASE_API_URL, ParsedHttpsUrl, ParsedVersion,
@@ -14,6 +25,7 @@ pub use version::{
     is_newer_version, normalize_display_version, parse_release_update, parse_version,
     validate_https_github_url,
 };
+pub use zip_extract::{ExtractedArchive, extract_update_zip};
 
 fn build_user_agent(current_version: &str) -> String {
     format!("OxidePad/{}", normalize_display_version(current_version))
@@ -34,32 +46,4 @@ pub fn check_for_update(current_version: &str) -> Result<Option<UpdateInfo>> {
         UpdateCheckOutcome::UpdateAvailable(info) => Ok(Some(info)),
         _ => Ok(None),
     }
-}
-
-/// Verifies the running app's directory is writable, downloads the release `.zip` into a temporary
-/// staging folder, validates its structure and paths, stages the release notes, and returns a
-/// `PreparedUpdate` ready to extract strictly into the same directory after OxidePad closes.
-pub fn download_and_prepare_update(info: &UpdateInfo) -> Result<PreparedUpdate> {
-    let (install_dir, exe_name) = resolve_current_install_target()?;
-    verify_dir_writable(&install_dir)?;
-
-    let staging_dir = installer::create_staging_dir()?;
-    let zip_path = staging_dir.join("update.zip");
-    let notes_path = staging_dir.join("release_notes.md");
-    let prepared = PreparedUpdate::new(
-        staging_dir,
-        zip_path.clone(),
-        install_dir,
-        exe_name.clone(),
-        Some(notes_path.clone()),
-    );
-
-    let user_agent = build_user_agent(&info.current_version);
-    http::download_github_asset(&info.download_url, &user_agent, &zip_path)?;
-    validate_update_zip(&zip_path, &exe_name)?;
-
-    let formatted_notes = format_release_notes_tab(info);
-    std::fs::write(&notes_path, formatted_notes)?;
-
-    Ok(prepared)
 }

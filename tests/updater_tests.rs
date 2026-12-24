@@ -1,13 +1,20 @@
 use std::fs;
+use std::io::Write;
 use std::path::Path;
+
+use flate2::Compression;
+use flate2::write::DeflateEncoder;
 
 use oxidepad::editor::Document;
 use oxidepad::storage::{AppSettings, SessionStore};
 use oxidepad::syntax::SyntaxRegistry;
 use oxidepad::updater::{
-    LATEST_RELEASE_API_URL, UpdateCheckOutcome, WINDOWS_UPDATE_SCRIPT, evaluate_release_update,
-    format_release_notes_tab, is_newer_version, is_safe_archive_entry_path, parse_release_update,
-    parse_version, validate_https_github_url, validate_update_zip, verify_dir_writable,
+    LATEST_RELEASE_API_URL, UPDATER_EXE_NAME, UPDATER_LOG_FILE_NAME, UPDATER_OLD_EXE_NAME,
+    UpdateCheckOutcome, UpdateConfig, UpdateRunOutcome, UpdateSource, compute_file_sha256,
+    evaluate_release_update, extract_update_zip, format_release_notes_tab, format_sha256_manifest,
+    is_newer_version, is_safe_archive_entry_path, parse_release_update, parse_sha256_manifest,
+    parse_version, run_update_workflow, validate_https_github_url, validate_update_zip,
+    verify_dir_writable, verify_file_sha256,
 };
 
 /// Minimal IEEE CRC-32 for building valid uncompressed (STORE) ZIP archives in tests
@@ -441,84 +448,274 @@ fn check_updates_on_startup_setting_defaults_true_and_persists() {
     assert!(!manifest.settings.check_updates_on_startup);
 }
 
-#[cfg(target_os = "windows")]
+/// Builds a valid DEFLATE-compressed ZIP archive containing `(entry_name, bytes)` pairs.
+fn build_deflated_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central_dir = Vec::new();
+
+    for &(name, content) in entries {
+        let name_bytes = name.as_bytes();
+        let crc = crc32_ieee(content);
+        let uncompressed_size = content.len() as u32;
+
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(content).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let compressed_size = compressed.len() as u32;
+        let local_offset = out.len() as u32;
+
+        // Local file header (PK\x03\x04)
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes()); // DEFLATE (8)
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&compressed_size.to_le_bytes());
+        out.extend_from_slice(&uncompressed_size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&compressed);
+
+        // Central directory entry (PK\x01\x02)
+        central_dir.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central_dir.extend_from_slice(&20u16.to_le_bytes());
+        central_dir.extend_from_slice(&20u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&8u16.to_le_bytes()); // DEFLATE (8)
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&crc.to_le_bytes());
+        central_dir.extend_from_slice(&compressed_size.to_le_bytes());
+        central_dir.extend_from_slice(&uncompressed_size.to_le_bytes());
+        central_dir.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u32.to_le_bytes());
+        central_dir.extend_from_slice(&local_offset.to_le_bytes());
+        central_dir.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = central_dir.len() as u32;
+    let count = entries.len() as u16;
+    out.extend_from_slice(&central_dir);
+
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+
+    out
+}
+
+struct MockUpdateSource {
+    release_json: Vec<u8>,
+    checksum_text: String,
+    zip_bytes: Vec<u8>,
+}
+
+impl UpdateSource for MockUpdateSource {
+    fn fetch_release_json(&self, _url: &str, _user_agent: &str) -> anyhow::Result<Vec<u8>> {
+        Ok(self.release_json.clone())
+    }
+
+    fn fetch_checksum_text(&self, _url: &str, _user_agent: &str) -> anyhow::Result<String> {
+        Ok(self.checksum_text.clone())
+    }
+
+    fn download_zip(&self, _url: &str, _user_agent: &str, dest_path: &Path) -> anyhow::Result<u64> {
+        fs::write(dest_path, &self.zip_bytes)?;
+        Ok(self.zip_bytes.len() as u64)
+    }
+}
+
 #[test]
-fn windows_update_script_extracts_strictly_into_install_dir_and_blocks_traversal() {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
+fn sha256_manifest_parsing_formatting_and_file_verification() {
+    let dir = tempfile::tempdir().expect("tempdir");
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    // Verify FIPS 180-4 NIST standard test vectors (empty, "abc", and 56-byte boundary).
+    let empty_file = dir.path().join("empty.bin");
+    fs::write(&empty_file, b"").unwrap();
+    assert_eq!(
+        compute_file_sha256(&empty_file).unwrap(),
+        "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+    );
 
-    let root = tempfile::tempdir().expect("tempdir");
-    let install_dir = root.path().join("app_folder");
-    let staging_dir = root.path().join("staging_ok");
-    let app_data_dir = root.path().join("app_data");
-    let notes_dest = app_data_dir.join("pending_update_notes.md");
-    fs::create_dir_all(install_dir.join("plugins/syntax")).unwrap();
-    fs::create_dir_all(&staging_dir).unwrap();
+    let abc_file = dir.path().join("abc.bin");
+    fs::write(&abc_file, b"abc").unwrap();
+    assert_eq!(
+        compute_file_sha256(&abc_file).unwrap(),
+        "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+    );
 
-    // Seed existing install files that should be replaced.
-    fs::write(install_dir.join("oxidepad.exe"), b"old-binary-v1").unwrap();
-    fs::write(install_dir.join("plugins/syntax/rust.toml"), b"old-rust").unwrap();
-
-    let zip_path = staging_dir.join("update.zip");
+    let boundary_file = dir.path().join("boundary.bin");
     fs::write(
-        &zip_path,
-        build_stored_zip(&[
-            ("oxidepad.exe", b"new-binary-v2"),
-            ("plugins/syntax/rust.toml", b"new-rust"),
-            ("plugins/themes/new-theme.toml", b"id = \"new\""),
+        &boundary_file,
+        b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+    )
+    .unwrap();
+    assert_eq!(
+        compute_file_sha256(&boundary_file).unwrap(),
+        "248D6A61D20638B8E5C026930C3E6039A33CE45964FF2167F6ECEDD419DB06C1"
+    );
+
+    let sample = dir.path().join("oxidepad.exe");
+    fs::write(&sample, b"hello oxidepad").unwrap();
+
+    let computed = compute_file_sha256(&sample).unwrap();
+    assert_eq!(computed.len(), 64);
+
+    let (ok, actual) = verify_file_sha256(&sample, &computed.to_ascii_lowercase()).unwrap();
+    assert!(ok);
+    assert_eq!(actual, computed);
+
+    let wrong = "0".repeat(64);
+    let (ok_wrong, _) = verify_file_sha256(&sample, &wrong).unwrap();
+    assert!(!ok_wrong);
+
+    // Canonical format round-trips cleanly.
+    let manifest = format_sha256_manifest("v26.12.24", "oxidepad.exe", &computed).unwrap();
+    let parsed = parse_sha256_manifest(&manifest).unwrap();
+    assert_eq!(parsed.version.as_deref(), Some("26.12.24"));
+    assert_eq!(parsed.filename.as_deref(), Some("oxidepad.exe"));
+    assert_eq!(parsed.sha256, computed);
+
+    // Key-value format and bare hash are also accepted.
+    let kv = format!("version=26.12.25\nsha256={}\nfile=oxidepad.exe\n", computed.to_ascii_lowercase());
+    let parsed_kv = parse_sha256_manifest(&kv).unwrap();
+    assert_eq!(parsed_kv.version.as_deref(), Some("26.12.25"));
+    assert_eq!(parsed_kv.sha256, computed);
+
+    let parsed_bare = parse_sha256_manifest(&computed).unwrap();
+    assert_eq!(parsed_bare.version, None);
+    assert_eq!(parsed_bare.sha256, computed);
+
+    assert!(parse_sha256_manifest("not-a-valid-hash").is_err());
+}
+
+#[test]
+fn zip_extraction_supports_stored_and_deflate_and_blocks_traversal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Deflate-compressed archive with a single wrapper folder.
+    let deflated_zip = dir.path().join("deflated.zip");
+    let exe_bytes = b"oxidepad-binary-payload-repeated-repeated-repeated";
+    let plugin_bytes = b"id = \"rust\"\nname = \"Rust\"\n";
+    fs::write(
+        &deflated_zip,
+        build_deflated_zip(&[
+            ("oxidepad-v26.12.25/oxidepad.exe", exe_bytes),
+            ("oxidepad-v26.12.25/plugins/syntax/rust.toml", plugin_bytes),
         ]),
     )
     .unwrap();
 
-    let notes_source = staging_dir.join("release_notes.md");
-    fs::write(&notes_source, "# OxidePad v26.12.24\n\n- Fixed updater\n").unwrap();
-
-    let script_path = staging_dir.join("apply_update.ps1");
-    fs::write(&script_path, WINDOWS_UPDATE_SCRIPT).unwrap();
-
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-        ])
-        .arg(&script_path)
-        .arg("-CurrentPid")
-        .arg("0")
-        .arg("-ZipPath")
-        .arg(&zip_path)
-        .arg("-InstallDir")
-        .arg(&install_dir)
-        .arg("-ExeName")
-        .arg("oxidepad.exe")
-        .arg("-StagingDir")
-        .arg(&staging_dir)
-        .arg("-ReleaseNotesSource")
-        .arg(&notes_source)
-        .arg("-ReleaseNotesDest")
-        .arg(&notes_dest)
-        .arg("-SkipRelaunch")
-        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
-        .output()
-        .expect("powershell.exe should run");
-
-    assert!(
-        output.status.success(),
-        "update helper failed: stdout={}, stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    let extract_dir = dir.path().join("out_deflate");
+    let extracted = extract_update_zip(&deflated_zip, &extract_dir, "oxidepad.exe")
+        .expect("deflated archive should extract");
+    assert_eq!(
+        fs::read(extracted.payload_root.join("oxidepad.exe")).unwrap(),
+        exe_bytes
+    );
+    assert_eq!(
+        fs::read(extracted.payload_root.join("plugins/syntax/rust.toml")).unwrap(),
+        plugin_bytes
     );
 
+    // 2. Malicious Zip Slip traversal archive is rejected without writing outside dest_dir.
+    let bad_zip = dir.path().join("bad.zip");
+    fs::write(
+        &bad_zip,
+        build_stored_zip(&[
+            ("oxidepad.exe", b"tampered"),
+            ("../outside_escape.txt", b"nope"),
+        ]),
+    )
+    .unwrap();
+    assert!(extract_update_zip(&bad_zip, &dir.path().join("out_bad"), "oxidepad.exe").is_err());
+    assert!(!dir.path().join("outside_escape.txt").exists());
+}
+
+#[test]
+fn update_workflow_verifies_hash_replaces_files_logs_and_cleans_up() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let install_dir = root.path().join("app_folder");
+    let app_data_dir = root.path().join("app_data");
+    let notes_dest = app_data_dir.join("pending_update_notes.md");
+    fs::create_dir_all(install_dir.join("plugins/syntax")).unwrap();
+
+    // Seed old installation files (including an existing UpdateOxidePad.exe).
+    fs::write(install_dir.join("oxidepad.exe"), b"old-binary-v1").unwrap();
+    fs::write(install_dir.join(UPDATER_EXE_NAME), b"old-updater-v1").unwrap();
+    fs::write(install_dir.join("plugins/syntax/rust.toml"), b"old-rust").unwrap();
+
+    let new_exe_bytes = b"new-verified-oxidepad-binary-v2";
+    let temp_hash_file = root.path().join("new_exe_for_hash.bin");
+    fs::write(&temp_hash_file, new_exe_bytes).unwrap();
+    let expected_hash = compute_file_sha256(&temp_hash_file).unwrap();
+
+    let checksum_manifest =
+        format_sha256_manifest("26.12.25", "oxidepad.exe", &expected_hash).unwrap();
+    let release_json = br###"{
+        "tag_name": "v26.12.25",
+        "name": "OxidePad v26.12.25",
+        "html_url": "https://github.com/tjtolentino/OxidePad/releases/tag/v26.12.25",
+        "published_at": "2026-12-25T00:00:00Z",
+        "body": "## Changes\n- Standalone updater with SHA-256 verification",
+        "draft": false,
+        "prerelease": false,
+        "assets": [{
+            "name": "oxidepad_261225a.zip",
+            "browser_download_url": "https://github.com/tjtolentino/OxidePad/releases/download/v26.12.25/oxidepad_261225a.zip",
+            "size": 12345
+        }]
+    }"###
+    .to_vec();
+
+    let zip_bytes = build_deflated_zip(&[
+        ("oxidepad.exe", new_exe_bytes),
+        (UPDATER_EXE_NAME, b"new-updater-v2"),
+        ("plugins/syntax/rust.toml", b"new-rust"),
+        ("plugins/themes/new-theme.toml", b"id = \"new\""),
+    ]);
+
+    let source = MockUpdateSource {
+        release_json,
+        checksum_text: checksum_manifest,
+        zip_bytes,
+    };
+
+    let mut config = UpdateConfig::new(install_dir.clone(), "26.12.24".to_owned());
+    config.release_notes_dest = Some(notes_dest.clone());
+    config.skip_relaunch = true;
+
+    let outcome = run_update_workflow(&config, &source).expect("update workflow should succeed");
+    assert_eq!(
+        outcome,
+        UpdateRunOutcome::Updated {
+            from_version: "26.12.24".to_owned(),
+            to_version: "26.12.25".to_owned(),
+            verified_sha256: expected_hash.clone(),
+        }
+    );
+
+    // Binary, updater, and plugins were updated cleanly.
     assert_eq!(
         fs::read(install_dir.join("oxidepad.exe")).unwrap(),
-        b"new-binary-v2"
+        new_exe_bytes
+    );
+    assert_eq!(
+        fs::read(install_dir.join(UPDATER_EXE_NAME)).unwrap(),
+        b"new-updater-v2"
     );
     assert_eq!(
         fs::read(install_dir.join("plugins/syntax/rust.toml")).unwrap(),
@@ -528,67 +725,128 @@ fn windows_update_script_extracts_strictly_into_install_dir_and_blocks_traversal
         fs::read(install_dir.join("plugins/themes/new-theme.toml")).unwrap(),
         b"id = \"new\""
     );
-    assert!(!install_dir.join("oxidepad.exe.update_bak").exists());
-    assert_eq!(
-        fs::read_to_string(&notes_dest).unwrap(),
-        "# OxidePad v26.12.24\n\n- Fixed updater\n"
-    );
-    assert!(!staging_dir.exists(), "explicit StagingDir should be cleaned up");
 
-    // Now verify that a malicious zip attempting to write outside `install_dir` is rejected,
-    // does not deliver pending release notes, and does not delete an un-staged zip's folder.
-    let bad_dir = root.path().join("external_zip_dir");
-    fs::create_dir_all(&bad_dir).unwrap();
-    let bad_zip = bad_dir.join("update.zip");
-    fs::write(
-        &bad_zip,
-        build_stored_zip(&[
-            ("oxidepad.exe", b"tampered"),
-            ("../outside_escape.txt", b"nope"),
-        ]),
-    )
-    .unwrap();
-    let bad_notes_src = bad_dir.join("release_notes.md");
-    fs::write(&bad_notes_src, "should not be delivered").unwrap();
-    let bad_notes_dest = app_data_dir.join("should_not_exist.md");
-    let bad_script = bad_dir.join("apply_update.ps1");
-    fs::write(&bad_script, WINDOWS_UPDATE_SCRIPT).unwrap();
+    // Backup & stale updater files were cleaned up.
+    assert!(!install_dir.join("oxidepad.exe.bak").exists());
+    assert!(!install_dir.join(UPDATER_OLD_EXE_NAME).exists());
 
-    let bad_output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        ])
-        .arg(&bad_script)
-        .arg("-CurrentPid")
-        .arg("0")
-        .arg("-ZipPath")
-        .arg(&bad_zip)
-        .arg("-InstallDir")
-        .arg(&install_dir)
-        .arg("-ExeName")
-        .arg("oxidepad.exe")
-        .arg("-ReleaseNotesSource")
-        .arg(&bad_notes_src)
-        .arg("-ReleaseNotesDest")
-        .arg(&bad_notes_dest)
-        .arg("-SkipRelaunch")
-        .output()
-        .expect("powershell.exe should run");
+    // Release notes were delivered.
+    let notes = fs::read_to_string(&notes_dest).unwrap();
+    assert!(notes.contains("# OxidePad v26.12.25"));
+    assert!(notes.contains("Standalone updater with SHA-256 verification"));
 
-    assert!(!bad_output.status.success());
-    assert!(!Path::new(&root.path().join("outside_escape.txt")).exists());
-    assert!(!bad_notes_dest.exists());
-    assert!(
-        bad_dir.exists(),
-        "parent folder of -ZipPath must remain intact when -StagingDir is not passed"
-    );
-    // Original valid binary remains intact.
+    // UpdateOxidePad.log recorded all steps including SHA-256 verification and cleanup.
+    let log_content = fs::read_to_string(install_dir.join(UPDATER_LOG_FILE_NAME)).unwrap();
+    assert!(log_content.contains("Step 1/8"));
+    assert!(log_content.contains("Step 7/8"));
+    assert!(log_content.contains("SHA-256 verification PASSED"));
+    assert!(log_content.contains(&expected_hash));
+    assert!(log_content.contains("Step 8/8: Performing post-update cleanup"));
+    assert!(log_content.contains("Update completed successfully"));
+}
+
+#[test]
+fn update_workflow_restores_old_binary_on_hash_mismatch() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let install_dir = root.path().join("app_folder");
+    let notes_dest = root.path().join("app_data/pending_update_notes.md");
+    fs::create_dir_all(&install_dir).unwrap();
+
+    let original_exe_bytes = b"trusted-original-oxidepad-v1";
+    fs::write(install_dir.join("oxidepad.exe"), original_exe_bytes).unwrap();
+
+    // Checksum manifest expects a different hash than the tampered exe inside the zip.
+    let expected_hash = "A".repeat(64);
+    let checksum_manifest =
+        format_sha256_manifest("26.12.25", "oxidepad.exe", &expected_hash).unwrap();
+    let release_json = br#"{
+        "tag_name": "v26.12.25",
+        "html_url": "https://github.com/tjtolentino/OxidePad/releases/tag/v26.12.25",
+        "assets": [{
+            "name": "oxidepad_261225a.zip",
+            "browser_download_url": "https://github.com/tjtolentino/OxidePad/releases/download/v26.12.25/oxidepad_261225a.zip"
+        }]
+    }"#
+    .to_vec();
+
+    let zip_bytes = build_deflated_zip(&[("oxidepad.exe", b"tampered-binary-v2")]);
+    let source = MockUpdateSource {
+        release_json,
+        checksum_text: checksum_manifest,
+        zip_bytes,
+    };
+
+    let mut config = UpdateConfig::new(install_dir.clone(), "26.12.24".to_owned());
+    config.release_notes_dest = Some(notes_dest.clone());
+    config.skip_relaunch = true;
+
+    let err = run_update_workflow(&config, &source)
+        .expect_err("hash mismatch must fail and trigger rollback");
+    assert!(err.to_string().contains("SHA-256 mismatch"));
+
+    // Original binary was restored intact, backup was moved back, and notes were NOT delivered.
     assert_eq!(
         fs::read(install_dir.join("oxidepad.exe")).unwrap(),
-        b"new-binary-v2"
+        original_exe_bytes
+    );
+    assert!(!install_dir.join("oxidepad.exe.bak").exists());
+    assert!(!notes_dest.exists());
+
+    // UpdateOxidePad.log recorded the mismatch and rollback.
+    let log_content = fs::read_to_string(install_dir.join(UPDATER_LOG_FILE_NAME)).unwrap();
+    assert!(log_content.contains("SHA-256 verification FAILED"));
+    assert!(log_content.contains("Restored previous executable"));
+}
+
+#[test]
+fn update_workflow_skips_when_up_to_date_and_rejects_checksum_version_mismatch() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let install_dir = root.path().join("app_folder");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::write(install_dir.join("oxidepad.exe"), b"current-exe").unwrap();
+
+    // 1. Already up to date -> skips without touching binary.
+    let up_to_date_source = MockUpdateSource {
+        release_json: br#"{
+            "tag_name": "v26.12.24",
+            "assets": [{
+                "name": "oxidepad_261224a.zip",
+                "browser_download_url": "https://github.com/tjtolentino/OxidePad/releases/download/v26.12.24/oxidepad_261224a.zip"
+            }]
+        }"#
+        .to_vec(),
+        checksum_text: String::new(),
+        zip_bytes: Vec::new(),
+    };
+
+    let mut config = UpdateConfig::new(install_dir.clone(), "26.12.24".to_owned());
+    config.skip_relaunch = true;
+
+    let outcome = run_update_workflow(&config, &up_to_date_source).unwrap();
+    assert!(matches!(outcome, UpdateRunOutcome::Skipped { .. }));
+    assert_eq!(
+        fs::read(install_dir.join("oxidepad.exe")).unwrap(),
+        b"current-exe"
+    );
+
+    // 2. Version mismatch between release (26.12.25) and oxidepad.exe.sha256 (26.12.24) aborts safely.
+    let stale_checksum_source = MockUpdateSource {
+        release_json: br#"{
+            "tag_name": "v26.12.25",
+            "assets": [{
+                "name": "oxidepad_261225a.zip",
+                "browser_download_url": "https://github.com/tjtolentino/OxidePad/releases/download/v26.12.25/oxidepad_261225a.zip"
+            }]
+        }"#
+        .to_vec(),
+        checksum_text: format_sha256_manifest("26.12.24", "oxidepad.exe", &"B".repeat(64)).unwrap(),
+        zip_bytes: Vec::new(),
+    };
+    let err = run_update_workflow(&config, &stale_checksum_source)
+        .expect_err("stale checksum version should abort before downloading");
+    assert!(err.to_string().contains("version mismatch"));
+    assert_eq!(
+        fs::read(install_dir.join("oxidepad.exe")).unwrap(),
+        b"current-exe"
     );
 }

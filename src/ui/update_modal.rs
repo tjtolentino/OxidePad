@@ -14,7 +14,6 @@ pub const UPDATE_MODAL_NOTICE: &str = "Installing this update will close any run
 #[derive(Debug, Clone)]
 pub enum UpdatePromptState {
     Available(UpdateInfo),
-    Downloading(UpdateInfo),
     Installing(UpdateInfo),
     Failed { info: UpdateInfo, error: String },
 }
@@ -23,14 +22,13 @@ impl UpdatePromptState {
     pub fn info(&self) -> &UpdateInfo {
         match self {
             Self::Available(info)
-            | Self::Downloading(info)
             | Self::Installing(info)
             | Self::Failed { info, .. } => info,
         }
     }
 
     pub fn is_busy(&self) -> bool {
-        matches!(self, Self::Downloading(_) | Self::Installing(_))
+        matches!(self, Self::Installing(_))
     }
 }
 
@@ -68,12 +66,10 @@ pub fn render_update_modal(
 
     let status_banner: Option<(SharedString, bool)> = match state {
         UpdatePromptState::Available(_) => None,
-        UpdatePromptState::Downloading(info) => Some((
-            SharedString::from(format!("Downloading {}...", info.asset_name)),
-            false,
-        )),
         UpdatePromptState::Installing(_) => Some((
-            SharedString::from("Closing OxidePad and extracting update..."),
+            SharedString::from(
+                "UpdateOxidePad is verifying, downloading, and installing the update...",
+            ),
             false,
         )),
         UpdatePromptState::Failed { error, .. } => {

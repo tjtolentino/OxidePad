@@ -6,9 +6,19 @@ authors = ["tjtolentino"]
 description = "Clean, GPU-accelerated tabbed notepad replacement built with Rust and GPUI"
 license = "MIT"
 
+[[bin]]
+name = "oxidepad"
+path = "src/main.rs"
+
+[[bin]]
+name = "UpdateOxidePad"
+path = "src/bin/update_oxidepad.rs"
+
 [dependencies]
 anyhow = "1.0"
+crc32fast = "1.5"
 dirs = "6.0"
+flate2 = "1.1"
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 regex = "1.11"

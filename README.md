@@ -30,3 +30,31 @@ OxidePad is a fast, minimal, GPU-accelerated tabbed notepad replacement built in
 ![OxidePad in Paper Light theme with Shell syntax highlighting](assets/screenshots/screenshot-paper-oxidepad.jpg)
 
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/F8U82CAG6F)
+
+## Windows SmartScreen Warning
+
+> [!WARNING]
+> OxidePad releases are currently **unsigned**. When launching `oxidepad.exe` for the first time, Windows Defender SmartScreen may show a **"Windows protected your PC"** warning with *"Unknown publisher"*. This is expected for unsigned open-source binaries and does not mean the file is malicious.
+
+### How to Safely Proceed
+
+1. **Verify the SHA-256 checksum (recommended)** — After extracting the release archive, open PowerShell in the extracted folder and compare the hash against the official value listed below:
+   ```powershell
+   Get-FileHash .\oxidepad.exe -Algorithm SHA256
+   ```
+2. **Option A: Unblock the archive before extracting (prevents the prompt)**
+   - Right-click the downloaded `oxidepad_*.zip` file and select **Properties**.
+   - At the bottom of the **General** tab, check **Unblock** and click **OK**.
+   - Extract the archive and run `oxidepad.exe`.
+3. **Option B: Run from the SmartScreen prompt**
+   - Double-click `oxidepad.exe`.
+   - When the **"Windows protected your PC"** dialog appears, click **More info**.
+   - Confirm the SHA-256 hash matches below, then click **Run anyway**.
+
+### Latest Release Checksum
+
+<!-- LATEST_SHA256_START -->
+- **Version:** `26.12.24`
+- **File:** `oxidepad.exe`
+- **SHA-256:** `F95E023D0E23AFCD4D72C1A51B7998B9FE502C8AE78D7EEA5AB1A868483684A9`
+<!-- LATEST_SHA256_END -->

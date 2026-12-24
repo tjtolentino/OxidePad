@@ -3314,7 +3314,9 @@ name = "oxidepad"
 version = "26.12.24"
 dependencies = [
  "anyhow",
+ "crc32fast",
  "dirs",
+ "flate2",
  "gpui",
  "gpui_platform",
  "regex",

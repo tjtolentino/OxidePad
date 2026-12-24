@@ -96,6 +96,10 @@ fn compile_windows_icon(out_dir: &Path) {
             "windres failed compiling assets/oxidepad.rc"
         );
         println!("cargo:rustc-link-arg-bin=oxidepad={}", out_obj.display());
+        println!(
+            "cargo:rustc-link-arg-bin=UpdateOxidePad={}",
+            out_obj.display()
+        );
     } else if target_env == "msvc" {
         let out_res = out_dir.join("oxidepad_icon.res");
         if let Ok(status) = Command::new("rc.exe")
@@ -106,6 +110,10 @@ fn compile_windows_icon(out_dir: &Path) {
             && status.success()
         {
             println!("cargo:rustc-link-arg-bin=oxidepad={}", out_res.display());
+            println!(
+                "cargo:rustc-link-arg-bin=UpdateOxidePad={}",
+                out_res.display()
+            );
         }
     }
 }
