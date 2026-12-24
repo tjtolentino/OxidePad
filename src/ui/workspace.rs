@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,16 +13,18 @@ use crate::actions::{
     ClearRecentFiles, CloseActiveTab, CycleTabPosition, CycleTheme, DismissOverlay, FindNextAction,
     FindPreviousAction, NewTab, NextTab, OpenFile, PreviousTab, QuitApp, ReloadPlugins, RenameTab,
     ReopenClosedTab, SaveFile, SaveFileAs, SetTabsLeft, SetTabsRight, SetTabsTop, ShowAbout,
-    ShowFind, ShowGoToLine, ShowReplace, ToggleAutosave, ToggleCheckUpdatesOnStartup,
-    ToggleLineNumbers, ToggleWordWrap, UseSpacesIndentation, UseTabsIndentation, ZoomIn, ZoomOut,
-    ZoomReset,
+    ShowFind, ShowGoToLine, ShowReplace, ToggleAutoReloadChangedFiles, ToggleAutosave,
+    ToggleCheckUpdatesOnStartup, ToggleLineNumbers, ToggleWordWrap, UseSpacesIndentation,
+    UseTabsIndentation, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::editor::{
     Document, IndentStyle, MAX_INDENT_SPACES, MIN_INDENT_SPACES, is_default_untitled_title,
 };
 use crate::storage::{
-    AppSettings, MAX_DOCUMENT_FILE_BYTES, SessionStore, TabPosition, file_fingerprint,
-    normalize_startup_untitled, read_file_to_string_limited, record_recent_file, write_file_atomic,
+    AppSettings, ExternalFileChange, FileFingerprint, MAX_DOCUMENT_FILE_BYTES, SessionStore,
+    StatusLog, TabPosition, file_fingerprint, inspect_external_file_change,
+    normalize_startup_untitled, paths_match, read_file_to_string_limited, record_recent_file,
+    write_file_atomic,
 };
 use crate::syntax::{SyntaxInfo, SyntaxRegistry};
 use crate::theme::{ThemePalette, ThemeRegistry};
@@ -44,12 +47,21 @@ use crate::ui::tab_bar::{
     next_scroll_offset, render_horizontal_tabs, render_vertical_tabs,
 };
 use crate::ui::update_modal::{UpdatePromptState, render_update_modal};
+use crate::updater::UpdateCheckOutcome;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileDialogKind {
     Open,
     Save,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExternalNoticeState {
+    Modified(FileFingerprint),
+    Missing,
+}
+
+const EXTERNAL_CHANGE_POLL_INTERVAL_SECS: u64 = 2;
 
 /// Ensures only one native modal file dialog (Open or Save) can be active at a time.
 #[derive(Debug, Default)]
@@ -111,6 +123,9 @@ pub struct OxideWorkspace {
     recovery_flush_scheduled: bool,
     bundled_syntax_dir: PathBuf,
     bundled_themes_dir: PathBuf,
+    status_log: StatusLog,
+    external_change_notices: HashMap<String, ExternalNoticeState>,
+    external_check_in_flight: bool,
     status_notice: String,
 }
 
@@ -200,6 +215,23 @@ impl OxideWorkspace {
         }
 
         let did_reset_untitled = normalize_startup_untitled(&mut docs, &mut next_untitled);
+
+        // If a self-update just completed, display the GitHub release notes in a new "New Updates" tab.
+        let mut opened_update_notes = false;
+        if let Some(update_notes) = session_store.take_pending_update_notes() {
+            let id = loop {
+                let candidate = format!("tab-{}", next_untitled);
+                next_untitled = next_untitled.saturating_add(1);
+                if !docs.iter().any(|d| d.id == candidate) {
+                    break candidate;
+                }
+            };
+            let syntax = syntax_registry.detect_syntax_id(Some(Path::new("New Updates.md")));
+            let doc = Document::from_raw_text(id, "New Updates", None, &update_notes, syntax);
+            docs.push(doc);
+            active_idx = docs.len() - 1;
+            opened_update_notes = true;
+        }
 
         let palette = theme_registry.get_or_fallback(&settings.theme_id);
         let (preferred_fonts, other_fonts) = discover_editor_fonts(cx);
@@ -349,12 +381,20 @@ impl OxideWorkspace {
             recovery_flush_scheduled: false,
             bundled_syntax_dir,
             bundled_themes_dir,
-            status_notice: if recovered_from_incident {
-                "Recovered tabs after unexpected close".to_owned()
-            } else {
-                "Ready".to_owned()
-            },
+            status_log: StatusLog::with_default_path(),
+            external_change_notices: HashMap::new(),
+            external_check_in_flight: false,
+            status_notice: String::new(),
         };
+
+        let initial_notice = if recovered_from_incident {
+            "Recovered tabs after unexpected close"
+        } else if opened_update_notes {
+            "Updated successfully"
+        } else {
+            "Ready"
+        };
+        workspace.set_status_notice(initial_notice);
 
         let weak_for_close = cx.weak_entity();
         window.on_window_should_close(cx, move |_window, cx| {
@@ -364,9 +404,11 @@ impl OxideWorkspace {
             true
         });
 
-        // Persist private recovery buffers whenever the window loses focus or the app quits.
+        // Persist private recovery buffers on blur, and check for external disk changes on focus.
         cx.observe_window_activation(window, |ws, window, cx| {
-            if !window.is_window_active() {
+            if window.is_window_active() {
+                ws.check_external_file_changes(cx);
+            } else {
                 ws.run_recovery_flush(cx);
             }
         })
@@ -377,20 +419,43 @@ impl OxideWorkspace {
         })
         .detach();
 
-        if did_reset_untitled || opened_cli_files || recovered_from_incident {
+        if did_reset_untitled || opened_cli_files || recovered_from_incident || opened_update_notes
+        {
             workspace.run_recovery_flush(cx);
         }
         workspace.scroll_active_tab_into_view(cx);
         prewarm_file_dialogs();
         workspace.start_autosave_loop(cx);
+        workspace.start_external_change_watch_loop(cx);
         if workspace.editor.read(cx).settings.check_updates_on_startup {
             workspace.start_startup_update_check(cx);
         }
         workspace
     }
 
+    /// Updates the status bar notice (without timestamp) and appends a timestamped entry
+    /// to `<exe_dir>/oxidepad.log` (capped at the latest 100 messages).
+    fn set_status_notice(&mut self, message: impl Into<String>) {
+        let text = message.into();
+        let _ = self.status_log.record(&text);
+        self.status_notice = text;
+    }
+
+    /// Opens the status message log file (`oxidepad.log`) inside OxidePad when the user
+    /// clicks the status notice area in the status bar.
+    pub fn open_status_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = self.status_log.ensure_exists() {
+            self.set_status_notice(format!("Open log failed: {err}"));
+            cx.notify();
+            return;
+        }
+        let log_path = self.status_log.path().to_path_buf();
+        self.open_path_internal(log_path, true, window, cx);
+    }
+
     /// Checks GitHub's latest release endpoint strictly once at startup on a background thread.
-    /// Silently ignores network errors or up-to-date installs so startup stays fast and unobtrusive.
+    /// Opens the update modal when a newer package is available and reports descriptive status
+    /// feedback in the status bar without overwriting recovery or post-update notices.
     fn start_startup_update_check(&self, cx: &mut Context<Self>) {
         static STARTUP_UPDATE_CHECK_ONCE: std::sync::Once = std::sync::Once::new();
         let mut should_run = false;
@@ -404,21 +469,56 @@ impl OxideWorkspace {
         cx.spawn(async move |weak_ws, cx| {
             let check_result = cx
                 .background_executor()
-                .spawn(async move { crate::updater::check_for_update(APP_VERSION) })
+                .spawn(async move { crate::updater::check_for_update_detailed(APP_VERSION) })
                 .await;
 
-            if let Ok(Some(update_info)) = check_result {
-                cx.update(|cx| {
-                    let _ = weak_ws.update(cx, |ws, cx| {
-                        // Respect the user's setting in case they disabled startup checks while
-                        // the background request was still in flight.
-                        if ws.editor.read(cx).settings.check_updates_on_startup {
+            cx.update(|cx| {
+                let _ = weak_ws.update(cx, |ws, cx| {
+                    // Respect the user's setting in case they disabled startup checks while
+                    // the background request was still in flight.
+                    if !ws.editor.read(cx).settings.check_updates_on_startup {
+                        return;
+                    }
+                    match check_result {
+                        Ok(UpdateCheckOutcome::UpdateAvailable(update_info)) => {
+                            ws.set_status_notice(format!(
+                                "Update v{} available",
+                                update_info.latest_version
+                            ));
                             ws.update_prompt = Some(UpdatePromptState::Available(update_info));
                             cx.notify();
                         }
-                    });
+                        Ok(UpdateCheckOutcome::UpToDate { latest_version }) => {
+                            if ws.status_notice == "Ready" {
+                                let msg = if latest_version == APP_VERSION {
+                                    format!("Up to date (v{APP_VERSION})")
+                                } else {
+                                    format!(
+                                        "Up to date (v{APP_VERSION}; latest: v{latest_version})"
+                                    )
+                                };
+                                ws.set_status_notice(msg);
+                                cx.notify();
+                            }
+                        }
+                        Ok(UpdateCheckOutcome::MissingReleaseAsset { latest_version, .. }) => {
+                            if ws.status_notice == "Ready" {
+                                ws.set_status_notice(format!(
+                                    "Release v{latest_version} found on GitHub, but no .zip asset is attached"
+                                ));
+                                cx.notify();
+                            }
+                        }
+                        Ok(UpdateCheckOutcome::Unavailable) => {}
+                        Err(err) => {
+                            if ws.status_notice == "Ready" {
+                                ws.set_status_notice(format!("Update check failed: {err}"));
+                                cx.notify();
+                            }
+                        }
+                    }
                 });
-            }
+            });
         })
         .detach();
     }
@@ -450,6 +550,215 @@ impl OxideWorkspace {
                     break;
                 }
             }
+        })
+        .detach();
+    }
+
+    /// Periodically polls open file-backed tabs on a background thread for external changes.
+    fn start_external_change_watch_loop(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak_ws, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(EXTERNAL_CHANGE_POLL_INTERVAL_SECS))
+                    .await;
+                let keep_running = cx.update(|cx| {
+                    weak_ws
+                        .update(cx, |ws, cx| {
+                            ws.check_external_file_changes(cx);
+                        })
+                        .is_ok()
+                });
+                if !keep_running {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Checks open file-backed tabs for external disk modifications or removals on a
+    /// background thread. Reloads clean tabs when `auto_reload_changed_files` is enabled,
+    /// preserves unsaved edits, and informs the user via the status notice.
+    pub fn check_external_file_changes(&mut self, cx: &mut Context<Self>) {
+        if self.external_check_in_flight {
+            return;
+        }
+
+        let log_path = self.status_log.path().to_path_buf();
+        let (auto_reload, snapshots) = {
+            let ed = self.editor.read(cx);
+            let auto_reload = ed.settings.auto_reload_changed_files;
+            let snaps: Vec<(String, PathBuf, Option<FileFingerprint>, bool, bool)> = ed
+                .documents
+                .iter()
+                .filter_map(|doc| {
+                    let path = doc.file_path.clone()?;
+                    doc.disk_fingerprint?;
+                    let is_status_log = paths_match(&path, &log_path);
+                    Some((
+                        doc.id.clone(),
+                        path,
+                        doc.disk_fingerprint,
+                        doc.is_dirty(),
+                        is_status_log,
+                    ))
+                })
+                .collect();
+            (auto_reload, snaps)
+        };
+
+        if snapshots.is_empty() {
+            return;
+        }
+
+        self.external_check_in_flight = true;
+        cx.spawn(async move |weak_ws, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    snapshots
+                        .into_iter()
+                        .map(|(doc_id, path, expected_fp, is_dirty, is_status_log)| {
+                            let should_read = auto_reload && !is_dirty;
+                            let change =
+                                inspect_external_file_change(&path, expected_fp, should_read);
+                            (doc_id, path, expected_fp, is_status_log, change)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+
+            cx.update(|cx| {
+                let _ = weak_ws.update(cx, |ws, cx| {
+                    ws.external_check_in_flight = false;
+                    let auto_reload_now = ws.editor.read(cx).settings.auto_reload_changed_files;
+                    let mut reloaded_names: Vec<String> = Vec::new();
+                    let mut changed_names: Vec<String> = Vec::new();
+                    let mut dirty_changed_names: Vec<String> = Vec::new();
+                    let mut missing_names: Vec<String> = Vec::new();
+                    let mut first_read_error: Option<String> = None;
+                    let mut editor_changed = false;
+
+                    ws.editor.update(cx, |ed, cx| {
+                        for (doc_id, path, expected_fp, is_status_log, change) in results {
+                            let Some(doc) = ed.documents.iter_mut().find(|d| d.id == doc_id) else {
+                                ws.external_change_notices.remove(&doc_id);
+                                continue;
+                            };
+                            let same_path = doc
+                                .file_path
+                                .as_deref()
+                                .is_some_and(|p| paths_match(p, &path));
+                            if !same_path || doc.disk_fingerprint != expected_fp {
+                                continue;
+                            }
+
+                            let display_name = doc.display_title();
+                            match change {
+                                ExternalFileChange::Unchanged => {
+                                    ws.external_change_notices.remove(&doc_id);
+                                }
+                                ExternalFileChange::Missing => {
+                                    if is_status_log {
+                                        continue;
+                                    }
+                                    if ws.external_change_notices.get(&doc_id)
+                                        != Some(&ExternalNoticeState::Missing)
+                                    {
+                                        ws.external_change_notices
+                                            .insert(doc_id, ExternalNoticeState::Missing);
+                                        missing_names.push(display_name);
+                                    }
+                                }
+                                ExternalFileChange::Modified {
+                                    fingerprint,
+                                    reloaded_text,
+                                    read_error,
+                                } => {
+                                    if let Some(raw) = reloaded_text
+                                        && auto_reload_now
+                                        && !doc.is_dirty()
+                                    {
+                                        doc.reload_from_raw_text(&raw, Some(fingerprint));
+                                        ws.external_change_notices.remove(&doc_id);
+                                        editor_changed = true;
+                                        // Avoid logging a status notice when silently refreshing
+                                        // `oxidepad.log` itself, which would trigger a reload loop.
+                                        if !is_status_log {
+                                            reloaded_names.push(display_name);
+                                        }
+                                        continue;
+                                    }
+
+                                    if is_status_log {
+                                        continue;
+                                    }
+
+                                    let notice_state = ExternalNoticeState::Modified(fingerprint);
+                                    if ws.external_change_notices.get(&doc_id)
+                                        == Some(&notice_state)
+                                    {
+                                        continue;
+                                    }
+                                    ws.external_change_notices.insert(doc_id, notice_state);
+
+                                    if let Some(err) = read_error {
+                                        if first_read_error.is_none() {
+                                            first_read_error = Some(format!(
+                                                "Reload failed for {display_name}: {err}"
+                                            ));
+                                        }
+                                    } else if doc.is_dirty() && auto_reload_now {
+                                        dirty_changed_names.push(display_name);
+                                    } else {
+                                        changed_names.push(display_name);
+                                    }
+                                }
+                            }
+                        }
+                        if editor_changed {
+                            cx.notify();
+                        }
+                    });
+
+                    let notice = if let Some(err_msg) = first_read_error {
+                        Some(err_msg)
+                    } else if !reloaded_names.is_empty() {
+                        Some(format_external_change_summary(
+                            &reloaded_names,
+                            "Reloaded",
+                            "changed on disk",
+                        ))
+                    } else if !dirty_changed_names.is_empty() {
+                        Some(format_external_change_summary(
+                            &dirty_changed_names,
+                            "External change detected in",
+                            "unsaved edits kept",
+                        ))
+                    } else if !changed_names.is_empty() {
+                        Some(format_external_change_summary(
+                            &changed_names,
+                            "Changed on disk:",
+                            "",
+                        ))
+                    } else if !missing_names.is_empty() {
+                        Some(format_external_change_summary(
+                            &missing_names,
+                            "Moved or deleted on disk:",
+                            "",
+                        ))
+                    } else {
+                        None
+                    };
+
+                    if let Some(msg) = notice {
+                        ws.set_status_notice(msg);
+                        cx.notify();
+                    } else if editor_changed {
+                        cx.notify();
+                    }
+                });
+            });
         })
         .detach();
     }
@@ -516,7 +825,7 @@ impl OxideWorkspace {
         });
         self.last_manifest_json = last_manifest;
         if saved_count > 0 {
-            self.status_notice = "Autosaved".to_owned();
+            self.set_status_notice("Autosaved");
             cx.notify();
         } else if force_notice {
             cx.notify();
@@ -652,7 +961,7 @@ impl OxideWorkspace {
         });
 
         if let Some(title) = renamed_to {
-            self.status_notice = format!("Renamed tab to {}", title);
+            self.set_status_notice(format!("Renamed tab to {}", title));
             self.run_autosave_pass(false, cx);
         }
         if self.rename_input.focus_handle(cx).is_focused(window) {
@@ -694,6 +1003,7 @@ impl OxideWorkspace {
         self.close_menus(cx);
         self.focus_editor(window, cx);
         self.run_recovery_flush(cx);
+        self.check_external_file_changes(cx);
     }
 
     pub fn close_tab_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -791,6 +1101,7 @@ impl OxideWorkspace {
             if self.pending_close_doc_id.as_deref() == Some(id.as_str()) {
                 self.pending_close_doc_id = None;
             }
+            self.external_change_notices.remove(&id);
             let _ = self.session_store.remove_tab_recovery_files(&id);
         }
         self.scroll_active_tab_into_view(cx);
@@ -809,7 +1120,7 @@ impl OxideWorkspace {
             }
         });
         if let Some(title) = reopened_title {
-            self.status_notice = format!("Reopened {}", title);
+            self.set_status_notice(format!("Reopened {}", title));
             self.scroll_active_tab_into_view(cx);
             self.focus_editor(window, cx);
             self.run_autosave_pass(false, cx);
@@ -958,35 +1269,73 @@ impl OxideWorkspace {
         }
 
         if !opened_any && skipped_dirs > 0 {
-            self.status_notice = "Cannot open folder — drop one or more text files".to_owned();
+            self.set_status_notice("Cannot open folder — drop one or more text files");
             cx.notify();
         }
     }
 
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_path_internal(path, false, window, cx);
+    }
+
+    fn open_path_internal(
+        &mut self,
+        path: PathBuf,
+        force_reload_if_clean: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let display_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Untitled")
+            .to_owned();
+        let is_status_log = paths_match(&path, self.status_log.path());
+
+        // When opening the status log itself, record the open notice before reading so the
+        // loaded tab includes the latest entry and matches the file's disk fingerprint.
+        if is_status_log {
+            self.set_status_notice(format!("Opened {display_name}"));
+        }
+
         let raw = match read_file_to_string_limited(&path, MAX_DOCUMENT_FILE_BYTES) {
             Ok(text) => text,
             Err(err) => {
-                self.status_notice = format!("Open failed: {}", err);
+                self.set_status_notice(format!("Open failed: {err}"));
                 cx.notify();
                 return;
             }
         };
         let fp = file_fingerprint(&path);
 
-        let display_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("Untitled")
-            .to_owned();
+        let mut notice_override: Option<String> = None;
+        let mut cleared_notice_doc_id: Option<String> = None;
 
         self.editor.update(cx, |ed, cx| {
-            if let Some(existing) = ed
-                .documents
-                .iter()
-                .position(|d| d.file_path.as_deref() == Some(path.as_path()))
-            {
+            let auto_reload = ed.settings.auto_reload_changed_files;
+            if let Some(existing) = ed.documents.iter().position(|d| {
+                d.file_path
+                    .as_deref()
+                    .is_some_and(|p| paths_match(p, &path))
+            }) {
                 ed.active_index = existing;
+                let doc = &mut ed.documents[existing];
+                let changed_on_disk = doc.disk_fingerprint.is_some() && doc.disk_fingerprint != fp;
+                if changed_on_disk {
+                    if !doc.is_dirty() && (auto_reload || force_reload_if_clean) {
+                        doc.reload_from_raw_text(&raw, fp);
+                        cleared_notice_doc_id = Some(doc.id.clone());
+                        if !is_status_log {
+                            notice_override =
+                                Some(format!("Reloaded {display_name} (changed on disk)"));
+                        }
+                    } else if doc.is_dirty() {
+                        notice_override =
+                            Some(format!("{display_name} changed on disk (unsaved edits kept)"));
+                    } else if !is_status_log {
+                        notice_override = Some(format!("Changed on disk: {display_name}"));
+                    }
+                }
                 cx.notify();
                 return;
             }
@@ -1019,8 +1368,15 @@ impl OxideWorkspace {
             cx.notify();
         });
 
+        if let Some(doc_id) = cleared_notice_doc_id {
+            self.external_change_notices.remove(&doc_id);
+        }
         record_recent_file(&mut self.recent_files, path);
-        self.status_notice = format!("Opened {}", display_name);
+        if let Some(msg) = notice_override {
+            self.set_status_notice(msg);
+        } else if !is_status_log {
+            self.set_status_notice(format!("Opened {display_name}"));
+        }
         self.scroll_active_tab_into_view(cx);
         self.focus_editor(window, cx);
         self.run_autosave_pass(false, cx);
@@ -1028,7 +1384,7 @@ impl OxideWorkspace {
 
     pub fn clear_recent_files(&mut self, cx: &mut Context<Self>) {
         self.recent_files.clear();
-        self.status_notice = "Cleared recent file history".to_owned();
+        self.set_status_notice("Cleared recent file history");
         self.run_autosave_pass(true, cx);
     }
 
@@ -1175,13 +1531,14 @@ impl OxideWorkspace {
             Ok(Some((doc_id, name))) => {
                 record_recent_file(&mut self.recent_files, path);
                 let _ = self.session_store.remove_recovery_buffer(&doc_id);
-                self.status_notice = format!("Saved {}", name);
+                self.external_change_notices.remove(&doc_id);
+                self.set_status_notice(format!("Saved {}", name));
                 self.run_autosave_pass(true, cx);
                 true
             }
             Ok(None) => false,
             Err(err) => {
-                self.status_notice = format!("Save failed: {}", err);
+                self.set_status_notice(format!("Save failed: {}", err));
                 cx.notify();
                 false
             }
@@ -1198,7 +1555,7 @@ impl OxideWorkspace {
             ed.settings.tab_position = position;
             cx.notify();
         });
-        self.status_notice = format!("Tabs moved to {}", position.label());
+        self.set_status_notice(format!("Tabs moved to {}", position.label()));
         self.scroll_active_tab_into_view(cx);
         self.focus_editor(window, cx);
         self.run_autosave_pass(true, cx);
@@ -1226,7 +1583,7 @@ impl OxideWorkspace {
             (ed.palette(), name)
         });
         self.sync_input_palettes(new_palette, cx);
-        self.status_notice = format!("Theme: {}", theme_name);
+        self.set_status_notice(format!("Theme: {}", theme_name));
         self.focus_editor(window, cx);
         self.run_autosave_pass(true, cx);
     }
@@ -1275,12 +1632,34 @@ impl OxideWorkspace {
             cx.notify();
             ed.settings.autosave_enabled
         });
-        self.status_notice = if enabled {
-            "Autosave enabled".to_owned()
+        self.set_status_notice(if enabled {
+            "Autosave enabled"
         } else {
-            "Autosave paused".to_owned()
-        };
+            "Autosave paused"
+        });
         self.run_autosave_pass(true, cx);
+    }
+
+    pub fn toggle_auto_reload_changed_files(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let enabled = self.editor.update(cx, |ed, cx| {
+            ed.settings.auto_reload_changed_files = !ed.settings.auto_reload_changed_files;
+            cx.notify();
+            ed.settings.auto_reload_changed_files
+        });
+        self.set_status_notice(if enabled {
+            "Auto-reload changed files enabled"
+        } else {
+            "Auto-reload changed files disabled"
+        });
+        self.focus_editor(window, cx);
+        self.run_autosave_pass(true, cx);
+        if enabled {
+            self.check_external_file_changes(cx);
+        }
     }
 
     pub fn toggle_check_updates_on_startup(&mut self, cx: &mut Context<Self>) {
@@ -1289,11 +1668,11 @@ impl OxideWorkspace {
             cx.notify();
             ed.settings.check_updates_on_startup
         });
-        self.status_notice = if enabled {
-            "Check for updates on startup enabled".to_owned()
+        self.set_status_notice(if enabled {
+            "Check for updates on startup enabled"
         } else {
-            "Check for updates on startup disabled".to_owned()
-        };
+            "Check for updates on startup disabled"
+        });
         self.run_autosave_pass(true, cx);
     }
 
@@ -1319,7 +1698,7 @@ impl OxideWorkspace {
         // Persist open tabs and scratch recovery buffers before downloading/closing.
         self.run_autosave_pass(false, cx);
         self.update_prompt = Some(UpdatePromptState::Downloading(info.clone()));
-        self.status_notice = format!("Downloading update v{}...", info.latest_version);
+        self.set_status_notice(format!("Downloading update v{}...", info.latest_version));
         cx.notify();
 
         let info_for_bg = info.clone();
@@ -1332,9 +1711,10 @@ impl OxideWorkspace {
             let _ = weak_ws.update_in(cx, |ws, _window, cx| match prepared_result {
                 Ok(prepared) => {
                     ws.update_prompt = Some(UpdatePromptState::Installing(info.clone()));
-                    ws.status_notice = format!("Installing update v{}...", info.latest_version);
+                    ws.set_status_notice(format!("Installing update v{}...", info.latest_version));
                     ws.run_autosave_pass(false, cx);
-                    match prepared.launch_installer() {
+                    let notes_dest = ws.session_store.pending_update_notes_path();
+                    match prepared.launch_installer(Some(notes_dest.as_path())) {
                         Ok(()) => {
                             cx.quit();
                         }
@@ -1343,7 +1723,7 @@ impl OxideWorkspace {
                                 info,
                                 error: err.to_string(),
                             });
-                            ws.status_notice = "Update failed".to_owned();
+                            ws.set_status_notice("Update failed");
                             cx.notify();
                         }
                     }
@@ -1353,7 +1733,7 @@ impl OxideWorkspace {
                         info,
                         error: err.to_string(),
                     });
-                    ws.status_notice = "Update failed".to_owned();
+                    ws.set_status_notice("Update failed");
                     cx.notify();
                 }
             });
@@ -1384,7 +1764,7 @@ impl OxideWorkspace {
             ed.settings.font_size = clamped;
             cx.notify();
         });
-        self.status_notice = format!("Font size: {} pt", clamped.round() as u32);
+        self.set_status_notice(format!("Font size: {} pt", clamped.round() as u32));
         self.focus_editor(window, cx);
         self.run_autosave_pass(true, cx);
     }
@@ -1399,7 +1779,7 @@ impl OxideWorkspace {
             ed.settings.font_family = family.clone();
             cx.notify();
         });
-        self.status_notice = format!("Font: {}", family);
+        self.set_status_notice(format!("Font: {}", family));
         self.focus_editor(window, cx);
         self.run_autosave_pass(true, cx);
     }
@@ -1481,7 +1861,7 @@ impl OxideWorkspace {
         });
         self.show_indent_picker = false;
         self.indent_input_error = None;
-        self.status_notice = notice;
+        self.set_status_notice(notice);
         self.focus_editor(window, cx);
         self.run_autosave_pass(true, cx);
     }
@@ -1495,7 +1875,7 @@ impl OxideWorkspace {
             (count, format_indent_notice(IndentStyle::Spaces, count))
         });
         self.indent_input_error = None;
-        self.status_notice = notice;
+        self.set_status_notice(notice);
         self.indent_spaces_input
             .update(cx, |input, cx| input.set_text(spaces.to_string(), window, cx));
         let fh = self.indent_spaces_input.focus_handle(cx);
@@ -1514,7 +1894,7 @@ impl OxideWorkspace {
         });
         self.show_indent_picker = false;
         self.indent_input_error = None;
-        self.status_notice = format_indent_notice(IndentStyle::Spaces, clamped);
+        self.set_status_notice(format_indent_notice(IndentStyle::Spaces, clamped));
         self.focus_editor(window, cx);
         self.run_autosave_pass(true, cx);
     }
@@ -1571,7 +1951,7 @@ impl OxideWorkspace {
             ed.palette()
         });
         self.sync_input_palettes(new_palette, cx);
-        self.status_notice = format!("Loaded {} syntaxes, {} themes", syn_count, theme_count);
+        self.set_status_notice(format!("Loaded {} syntaxes, {} themes", syn_count, theme_count));
         cx.notify();
     }
 
@@ -1652,7 +2032,7 @@ impl OxideWorkspace {
         let count = self
             .editor
             .update(cx, |ed, cx| ed.trigger_trim_whitespace(window, cx));
-        self.status_notice = format!("Trimmed trailing whitespace on {} lines", count);
+        self.set_status_notice(format!("Trimmed trailing whitespace on {} lines", count));
         self.focus_editor(window, cx);
         cx.notify();
     }
@@ -1788,7 +2168,7 @@ impl OxideWorkspace {
             cx.notify();
             count
         });
-        self.status_notice = format!("Replaced {} occurrences", replaced);
+        self.set_status_notice(format!("Replaced {} occurrences", replaced));
         cx.notify();
     }
 
@@ -2089,6 +2469,9 @@ impl Render for OxideWorkspace {
             .on_action(cx.listener(|ws, _: &ToggleAutosave, _window, cx| {
                 ws.toggle_autosave(cx);
             }))
+            .on_action(cx.listener(|ws, _: &ToggleAutoReloadChangedFiles, window, cx| {
+                ws.toggle_auto_reload_changed_files(window, cx);
+            }))
             .on_action(cx.listener(|ws, _: &ToggleCheckUpdatesOnStartup, _window, cx| {
                 ws.toggle_check_updates_on_startup(cx);
             }))
@@ -2385,6 +2768,19 @@ fn discover_editor_fonts(cx: &App) -> (Vec<String>, Vec<String>) {
     }
 
     (preferred, other)
+}
+
+fn format_external_change_summary(names: &[String], prefix: &str, detail: &str) -> String {
+    let target = if names.len() == 1 {
+        names[0].clone()
+    } else {
+        format!("{} files", names.len())
+    };
+    if detail.is_empty() {
+        format!("{prefix} {target}")
+    } else {
+        format!("{prefix} {target} ({detail})")
+    }
 }
 
 fn locate_bundled_plugin_subdir(sub: &str) -> PathBuf {

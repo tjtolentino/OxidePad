@@ -61,6 +61,10 @@ fn default_check_updates_on_startup() -> bool {
     true
 }
 
+fn default_auto_reload_changed_files() -> bool {
+    true
+}
+
 pub fn default_editor_font_family() -> String {
     if cfg!(target_os = "windows") {
         "Consolas".to_owned()
@@ -88,6 +92,8 @@ pub struct AppSettings {
     pub autosave_interval_secs: u64,
     #[serde(default = "default_check_updates_on_startup")]
     pub check_updates_on_startup: bool,
+    #[serde(default = "default_auto_reload_changed_files")]
+    pub auto_reload_changed_files: bool,
 }
 
 impl Default for AppSettings {
@@ -103,6 +109,7 @@ impl Default for AppSettings {
             autosave_enabled: true,
             autosave_interval_secs: 3,
             check_updates_on_startup: true,
+            auto_reload_changed_files: true,
         }
     }
 }
@@ -196,7 +203,7 @@ pub fn normalize_startup_untitled(
     false
 }
 
-fn paths_match(a: &Path, b: &Path) -> bool {
+pub fn paths_match(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
         a.to_string_lossy()
             .eq_ignore_ascii_case(&b.to_string_lossy())
@@ -260,6 +267,22 @@ impl SessionStore {
 
     pub fn backup_manifest_path(&self) -> PathBuf {
         self.root_dir.join("session.json.bak")
+    }
+
+    pub fn pending_update_notes_path(&self) -> PathBuf {
+        self.root_dir.join("pending_update_notes.md")
+    }
+
+    /// Reads and deletes any release notes left by a completed self-update so the `"New Updates"`
+    /// tab opens once on relaunch.
+    pub fn take_pending_update_notes(&self) -> Option<String> {
+        let path = self.pending_update_notes_path();
+        if !path.is_file() {
+            return None;
+        }
+        let content = read_file_to_string_limited(&path, MAX_SESSION_FILE_BYTES).ok();
+        let _ = fs::remove_file(&path);
+        content.filter(|text| !text.trim().is_empty())
     }
 
     fn buffer_path_for_id(&self, id: &str) -> anyhow::Result<PathBuf> {
@@ -742,10 +765,81 @@ pub fn read_file_to_string_limited(path: &Path, max_bytes: u64) -> anyhow::Resul
     String::from_utf8(bytes).with_context(|| format!("'{}' is not valid UTF-8", path.display()))
 }
 
+pub type FileFingerprint = (u64, Option<SystemTime>);
+
+/// Result of checking whether a regular file on disk changed relative to an open tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalFileChange {
+    Unchanged,
+    Modified {
+        fingerprint: FileFingerprint,
+        reloaded_text: Option<String>,
+        read_error: Option<String>,
+    },
+    Missing,
+}
+
 /// Captures `(len, mtime)` for a regular file to detect external edits before autosaving.
-pub fn file_fingerprint(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+pub fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
     let meta = fs::metadata(path).ok()?;
     meta.is_file().then(|| (meta.len(), meta.modified().ok()))
+}
+
+/// Checks whether `path` changed or disappeared on disk compared to `expected_fp`.
+/// Refuses symlinks and optionally reads the updated text when `should_read_if_changed` is true.
+pub fn inspect_external_file_change(
+    path: &Path,
+    expected_fp: Option<FileFingerprint>,
+    should_read_if_changed: bool,
+) -> ExternalFileChange {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return if expected_fp.is_some() {
+                ExternalFileChange::Missing
+            } else {
+                ExternalFileChange::Unchanged
+            };
+        }
+        Err(_) => return ExternalFileChange::Unchanged,
+    };
+
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return ExternalFileChange::Unchanged;
+    }
+
+    let current_fp = (meta.len(), meta.modified().ok());
+    let Some(expected) = expected_fp else {
+        return ExternalFileChange::Unchanged;
+    };
+    if current_fp == expected {
+        return ExternalFileChange::Unchanged;
+    }
+
+    if !should_read_if_changed {
+        return ExternalFileChange::Modified {
+            fingerprint: current_fp,
+            reloaded_text: None,
+            read_error: None,
+        };
+    }
+
+    match read_file_to_string_limited(path, MAX_DOCUMENT_FILE_BYTES) {
+        Ok(text) => {
+            // Re-capture fingerprint after reading so subsequent checks align with what was loaded.
+            let post_read_fp = file_fingerprint(path).unwrap_or(current_fp);
+            ExternalFileChange::Modified {
+                fingerprint: post_read_fp,
+                reloaded_text: Some(text),
+                read_error: None,
+            }
+        }
+        Err(err) => ExternalFileChange::Modified {
+            fingerprint: current_fp,
+            reloaded_text: None,
+            read_error: Some(err.to_string()),
+        },
+    }
 }
 
 fn can_safely_autosave_to_path(

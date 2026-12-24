@@ -384,24 +384,50 @@ fn url_detection_accepts_valid_web_urls_and_rejects_non_web_schemes() {
         "https://github.com/tjtolentino/OxidePad"
     );
 
-    // Non-web schemes, localhost, IP literals, single-label hosts, bad TLDs, and code filenames must NOT match.
-    let ignored = "file:///C:/Windows/calc.exe ftp://files.example.com mailto:user@example.com javascript:alert(1) main.rs app.py config.toml https:// https://example.com:99999 http://localhost:8080/api localhost:5173/app http://intranet/docs http://127.0.0.1:8080 http://[::1]:3000/status https://example.123 https://-bad.com www.local";
+    // Local development, intranet, and IP literal URLs (with explicit scheme or bare localhost:port).
+    let local_line = "Dev: http://localhost:5173, https://localhost/api, localhost:5173/app, http://intranet/docs, http://127.0.0.1:8080, http://[::1]:3000/status.";
+    let local_spans = find_urls_in_line(local_line);
+    assert_eq!(local_spans.len(), 6);
+    assert_eq!(local_spans[0].url, "http://localhost:5173");
+    assert_eq!(local_spans[1].url, "https://localhost/api");
+    assert_eq!(local_spans[2].url, "http://localhost:5173/app");
+    assert_eq!(local_spans[3].url, "http://intranet/docs");
+    assert_eq!(local_spans[4].url, "http://127.0.0.1:8080");
+    assert_eq!(local_spans[5].url, "http://[::1]:3000/status");
+
+    // Non-web schemes, bare localhost without port, invalid ports/hosts, bad TLDs, and code filenames must NOT match.
+    let ignored = "file:///C:/Windows/calc.exe ftp://files.example.com postgres://localhost:5432 mailto:user@example.com javascript:alert(1) main.rs app.py config.toml localhost https:// https://example.com:99999 http://localhost:0 http://localhost:+5173 http://2130706433 http://999.0.0.1:8080 http://[::1]:99999 https://example.123 https://-bad.com www.local";
     assert!(find_urls_in_line(ignored).is_empty());
 
-    // Defense-in-depth sanitizer enforces http:// and https:// with a valid domain + TLD.
+    // Defense-in-depth sanitizer enforces http:// and https:// with a valid host (domain, single-label, or IP).
     assert_eq!(
         sanitize_openable_url("HTTPS://Example.COM/Path").as_deref(),
         Some("https://Example.COM/Path")
+    );
+    assert_eq!(
+        sanitize_openable_url("http://localhost:5173").as_deref(),
+        Some("http://localhost:5173")
+    );
+    assert_eq!(
+        sanitize_openable_url("http://127.0.0.1:8080").as_deref(),
+        Some("http://127.0.0.1:8080")
+    );
+    assert_eq!(
+        sanitize_openable_url("http://[::1]:3000/status").as_deref(),
+        Some("http://[::1]:3000/status")
+    );
+    assert_eq!(
+        sanitize_openable_url("https://intranet/docs").as_deref(),
+        Some("https://intranet/docs")
     );
     assert!(sanitize_openable_url("file:///etc/passwd").is_none());
     assert!(sanitize_openable_url("ftp://example.com").is_none());
     assert!(sanitize_openable_url("mailto:test@example.com").is_none());
     assert!(sanitize_openable_url("javascript:alert(1)").is_none());
     assert!(sanitize_openable_url("https://example.com/bad url").is_none());
-    assert!(sanitize_openable_url("http://localhost:8080/api").is_none());
-    assert!(sanitize_openable_url("http://127.0.0.1:8080").is_none());
-    assert!(sanitize_openable_url("http://[::1]:3000/status").is_none());
-    assert!(sanitize_openable_url("https://intranet/docs").is_none());
+    assert!(sanitize_openable_url("http://localhost:0").is_none());
+    assert!(sanitize_openable_url("http://2130706433").is_none());
+    assert!(sanitize_openable_url("http://[::1]extra").is_none());
 }
 
 #[test]
@@ -550,5 +576,34 @@ fn tab_stops_align_soft_tabs_visual_columns_and_vertical_navigation() {
     nav.move_vertical(-3, false);
     assert_eq!(nav.cursor_line_col_1based(), (1, 5));
     assert_eq!(nav.slice_bytes(nav.cursor_offset()..(nav.cursor_offset() + 1)), "1");
+}
+
+#[test]
+fn reload_from_raw_text_updates_content_clamps_cursor_and_clears_dirty_state() {
+    let mut doc = Document::from_raw_text(
+        "tab-reload-1",
+        "notes.txt",
+        Some(std::path::PathBuf::from("notes.txt")),
+        "line 1\nline 2\nline 3\nline 4\nline 5",
+        "plain",
+    );
+    doc.indent_style = IndentStyle::Spaces;
+    doc.indent_spaces = 2;
+    doc.scroll_offset_lines = 4.0;
+    doc.set_cursor(doc.len_bytes());
+    let prev_rev = doc.revision();
+
+    // Reload with shorter CRLF text containing multibyte UTF-8 characters.
+    doc.reload_from_raw_text("hi 😀\r\n", Some((8, None)));
+
+    assert_eq!(doc.text(), "hi 😀\n");
+    assert_eq!(doc.line_ending, LineEnding::CrLf);
+    assert_eq!(doc.indent_style, IndentStyle::Spaces);
+    assert_eq!(doc.indent_spaces, 2);
+    assert_eq!(doc.cursor_offset(), doc.len_bytes());
+    assert!(doc.scroll_offset_lines <= 1.0);
+    assert_ne!(doc.revision(), prev_rev);
+    assert!(!doc.is_dirty());
+    assert_eq!(doc.disk_fingerprint, Some((8, None)));
 }
 

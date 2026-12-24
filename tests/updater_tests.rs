@@ -5,9 +5,9 @@ use oxidepad::editor::Document;
 use oxidepad::storage::{AppSettings, SessionStore};
 use oxidepad::syntax::SyntaxRegistry;
 use oxidepad::updater::{
-    LATEST_RELEASE_API_URL, WINDOWS_UPDATE_SCRIPT, is_newer_version, is_safe_archive_entry_path,
-    parse_release_update, parse_version, validate_https_github_url, validate_update_zip,
-    verify_dir_writable,
+    LATEST_RELEASE_API_URL, UpdateCheckOutcome, WINDOWS_UPDATE_SCRIPT, evaluate_release_update,
+    format_release_notes_tab, is_newer_version, is_safe_archive_entry_path, parse_release_update,
+    parse_version, validate_https_github_url, validate_update_zip, verify_dir_writable,
 };
 
 /// Minimal IEEE CRC-32 for building valid uncompressed (STORE) ZIP archives in tests
@@ -212,6 +212,139 @@ fn parse_release_update_selects_windows_zip_and_ignores_drafts_or_older() {
 }
 
 #[test]
+fn evaluate_release_update_reports_missing_assets_and_flexible_versions() {
+    // Release tagged `latest` with numeric title `26.12.24` but no uploaded zip assets.
+    let missing_asset_payload = br#"{
+        "tag_name": "latest",
+        "name": "26.12.24",
+        "html_url": "https://github.com/tjtolentino/OxidePad/releases/tag/latest",
+        "draft": false,
+        "prerelease": false,
+        "assets": []
+    }"#;
+    assert_eq!(
+        evaluate_release_update(missing_asset_payload, "26.12.21").unwrap(),
+        UpdateCheckOutcome::MissingReleaseAsset {
+            latest_version: "26.12.24".to_owned(),
+            release_url: "https://github.com/tjtolentino/OxidePad/releases/tag/latest".to_owned(),
+        }
+    );
+    assert_eq!(
+        evaluate_release_update(missing_asset_payload, "26.12.24").unwrap(),
+        UpdateCheckOutcome::UpToDate {
+            latest_version: "26.12.24".to_owned(),
+        }
+    );
+
+    // Release tagged `latest` with a descriptive title containing the version token.
+    let descriptive_title_payload = br#"{
+        "tag_name": "latest",
+        "name": "OxidePad v26.12.24",
+        "html_url": "https://github.com/tjtolentino/OxidePad/releases/tag/latest",
+        "draft": false,
+        "prerelease": false,
+        "assets": [{
+            "name": "oxidepad_261224a.zip",
+            "browser_download_url": "https://github.com/tjtolentino/OxidePad/releases/download/latest/oxidepad_261224a.zip",
+            "size": 5474714
+        }]
+    }"#;
+    match evaluate_release_update(descriptive_title_payload, "26.12.23").unwrap() {
+        UpdateCheckOutcome::UpdateAvailable(info) => {
+            assert_eq!(info.latest_version, "26.12.24");
+            assert_eq!(info.asset_name, "oxidepad_261224a.zip");
+        }
+        other => panic!("expected UpdateAvailable, got {other:?}"),
+    }
+
+    // Release tagged `latest` with a non-version title falls back to the zip filename date
+    // without triggering an infinite same-day update loop from the `a-z` package suffix.
+    let zip_fallback_payload = br#"{
+        "tag_name": "latest",
+        "name": "Latest Build",
+        "html_url": "https://github.com/tjtolentino/OxidePad/releases/tag/latest",
+        "draft": false,
+        "prerelease": false,
+        "assets": [{
+            "name": "oxidepad_261224a.zip",
+            "browser_download_url": "https://github.com/tjtolentino/OxidePad/releases/download/latest/oxidepad_261224a.zip",
+            "size": 5474714
+        }]
+    }"#;
+    match evaluate_release_update(zip_fallback_payload, "26.12.23").unwrap() {
+        UpdateCheckOutcome::UpdateAvailable(info) => {
+            assert_eq!(info.latest_version, "26.12.24");
+        }
+        other => panic!("expected UpdateAvailable, got {other:?}"),
+    }
+    assert_eq!(
+        evaluate_release_update(zip_fallback_payload, "26.12.24").unwrap(),
+        UpdateCheckOutcome::UpToDate {
+            latest_version: "26.12.24".to_owned(),
+        }
+    );
+
+    // Release notes body & published_at are parsed and formatted for the "New Updates" tab,
+    // and null/empty bodies produce a clear fallback message.
+    let notes_payload = br###"{
+        "tag_name": "latest",
+        "name": "26.12.24",
+        "html_url": "https://github.com/tjtolentino/OxidePad/releases/tag/latest",
+        "published_at": "2026-12-23T16:10:09Z",
+        "body": "## Fixes\r\n- Better recovery\r\n\r\n## Features\r\n- Aligned tabs",
+        "assets": [{
+            "name": "oxidepad_261224a.zip",
+            "browser_download_url": "https://github.com/tjtolentino/OxidePad/releases/download/latest/oxidepad_261224a.zip",
+            "size": 5474714
+        }]
+    }"###;
+    let info = parse_release_update(notes_payload, "26.12.23")
+        .unwrap()
+        .expect("update should be found");
+    assert_eq!(info.published_at.as_deref(), Some("2026-12-23T16:10:09Z"));
+    let formatted = format_release_notes_tab(&info);
+    assert!(formatted.contains("# OxidePad v26.12.24"));
+    assert!(formatted.contains("Updated from v26.12.23 to v26.12.24"));
+    assert!(formatted.contains("Published: 2026-12-23T16:10:09Z"));
+    assert!(formatted.contains("## Fixes\n- Better recovery"));
+
+    let null_body_payload = br#"{
+        "tag_name": "v26.12.24",
+        "body": null,
+        "assets": [{
+            "name": "oxidepad_261224a.zip",
+            "browser_download_url": "https://github.com/tjtolentino/OxidePad/releases/download/v26.12.24/oxidepad_261224a.zip"
+        }]
+    }"#;
+    let null_info = parse_release_update(null_body_payload, "26.12.23")
+        .unwrap()
+        .expect("null body release should still parse");
+    assert!(format_release_notes_tab(&null_info).contains("No release notes were provided"));
+}
+
+#[test]
+fn pending_update_notes_are_consumed_once_from_session_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+    assert_eq!(store.take_pending_update_notes(), None);
+
+    fs::create_dir_all(store.root_dir()).unwrap();
+    fs::write(
+        store.pending_update_notes_path(),
+        "# OxidePad v26.12.24\n\n- Fixed updater\n",
+    )
+    .unwrap();
+
+    let first = store.take_pending_update_notes();
+    assert_eq!(
+        first.as_deref(),
+        Some("# OxidePad v26.12.24\n\n- Fixed updater\n")
+    );
+    assert!(!store.pending_update_notes_path().exists());
+    assert_eq!(store.take_pending_update_notes(), None);
+}
+
+#[test]
 fn zip_validation_accepts_valid_archives_and_rejects_traversal_or_missing_exe() {
     assert!(is_safe_archive_entry_path("oxidepad.exe"));
     assert!(is_safe_archive_entry_path("plugins/syntax/rust.toml"));
@@ -311,11 +444,17 @@ fn check_updates_on_startup_setting_defaults_true_and_persists() {
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_update_script_extracts_strictly_into_install_dir_and_blocks_traversal() {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     let root = tempfile::tempdir().expect("tempdir");
     let install_dir = root.path().join("app_folder");
     let staging_dir = root.path().join("staging_ok");
+    let app_data_dir = root.path().join("app_data");
+    let notes_dest = app_data_dir.join("pending_update_notes.md");
     fs::create_dir_all(install_dir.join("plugins/syntax")).unwrap();
     fs::create_dir_all(&staging_dir).unwrap();
 
@@ -334,6 +473,9 @@ fn windows_update_script_extracts_strictly_into_install_dir_and_blocks_traversal
     )
     .unwrap();
 
+    let notes_source = staging_dir.join("release_notes.md");
+    fs::write(&notes_source, "# OxidePad v26.12.24\n\n- Fixed updater\n").unwrap();
+
     let script_path = staging_dir.join("apply_update.ps1");
     fs::write(&script_path, WINDOWS_UPDATE_SCRIPT).unwrap();
 
@@ -343,6 +485,8 @@ fn windows_update_script_extracts_strictly_into_install_dir_and_blocks_traversal
             "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
+            "-WindowStyle",
+            "Hidden",
             "-File",
         ])
         .arg(&script_path)
@@ -354,7 +498,14 @@ fn windows_update_script_extracts_strictly_into_install_dir_and_blocks_traversal
         .arg(&install_dir)
         .arg("-ExeName")
         .arg("oxidepad.exe")
+        .arg("-StagingDir")
+        .arg(&staging_dir)
+        .arg("-ReleaseNotesSource")
+        .arg(&notes_source)
+        .arg("-ReleaseNotesDest")
+        .arg(&notes_dest)
         .arg("-SkipRelaunch")
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .output()
         .expect("powershell.exe should run");
 
@@ -378,11 +529,17 @@ fn windows_update_script_extracts_strictly_into_install_dir_and_blocks_traversal
         b"id = \"new\""
     );
     assert!(!install_dir.join("oxidepad.exe.update_bak").exists());
+    assert_eq!(
+        fs::read_to_string(&notes_dest).unwrap(),
+        "# OxidePad v26.12.24\n\n- Fixed updater\n"
+    );
+    assert!(!staging_dir.exists(), "explicit StagingDir should be cleaned up");
 
-    // Now verify that a malicious zip attempting to write outside `install_dir` is rejected.
-    let bad_staging = root.path().join("staging_bad");
-    fs::create_dir_all(&bad_staging).unwrap();
-    let bad_zip = bad_staging.join("update.zip");
+    // Now verify that a malicious zip attempting to write outside `install_dir` is rejected,
+    // does not deliver pending release notes, and does not delete an un-staged zip's folder.
+    let bad_dir = root.path().join("external_zip_dir");
+    fs::create_dir_all(&bad_dir).unwrap();
+    let bad_zip = bad_dir.join("update.zip");
     fs::write(
         &bad_zip,
         build_stored_zip(&[
@@ -391,7 +548,10 @@ fn windows_update_script_extracts_strictly_into_install_dir_and_blocks_traversal
         ]),
     )
     .unwrap();
-    let bad_script = bad_staging.join("apply_update.ps1");
+    let bad_notes_src = bad_dir.join("release_notes.md");
+    fs::write(&bad_notes_src, "should not be delivered").unwrap();
+    let bad_notes_dest = app_data_dir.join("should_not_exist.md");
+    let bad_script = bad_dir.join("apply_update.ps1");
     fs::write(&bad_script, WINDOWS_UPDATE_SCRIPT).unwrap();
 
     let bad_output = Command::new("powershell.exe")
@@ -411,12 +571,21 @@ fn windows_update_script_extracts_strictly_into_install_dir_and_blocks_traversal
         .arg(&install_dir)
         .arg("-ExeName")
         .arg("oxidepad.exe")
+        .arg("-ReleaseNotesSource")
+        .arg(&bad_notes_src)
+        .arg("-ReleaseNotesDest")
+        .arg(&bad_notes_dest)
         .arg("-SkipRelaunch")
         .output()
         .expect("powershell.exe should run");
 
     assert!(!bad_output.status.success());
     assert!(!Path::new(&root.path().join("outside_escape.txt")).exists());
+    assert!(!bad_notes_dest.exists());
+    assert!(
+        bad_dir.exists(),
+        "parent folder of -ZipPath must remain intact when -StagingDir is not passed"
+    );
     // Original valid binary remains intact.
     assert_eq!(
         fs::read(install_dir.join("oxidepad.exe")).unwrap(),

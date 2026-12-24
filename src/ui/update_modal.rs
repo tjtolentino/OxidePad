@@ -341,6 +341,8 @@ mod tests {
                 "https://github.com/tjtolentino/OxidePad/releases/download/v26.12.21/oxidepad_261221a.zip"
                     .to_owned(),
             asset_size: Some(3 * 1024 * 1024),
+            published_at: None,
+            release_notes: String::new(),
         };
         assert_eq!(
             format_package_summary(&info),

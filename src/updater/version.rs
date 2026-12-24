@@ -18,6 +18,24 @@ pub struct UpdateInfo {
     pub asset_name: String,
     pub download_url: String,
     pub asset_size: Option<u64>,
+    pub published_at: Option<String>,
+    pub release_notes: String,
+}
+
+/// Detailed outcome of evaluating GitHub's latest release metadata against `current_version`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckOutcome {
+    /// A newer release with a downloadable `.zip` package is ready to install.
+    UpdateAvailable(UpdateInfo),
+    /// The running binary is already at or ahead of the latest published release.
+    UpToDate { latest_version: String },
+    /// A newer release exists on GitHub, but no downloadable `.zip` asset is attached.
+    MissingReleaseAsset {
+        latest_version: String,
+        release_url: String,
+    },
+    /// The latest release is a draft/prerelease or does not contain a recognizable version.
+    Unavailable,
 }
 
 /// A validated HTTPS URL pointing to a trusted GitHub host.
@@ -256,6 +274,10 @@ struct GitHubRelease {
     #[serde(default)]
     prerelease: bool,
     #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
     assets: Vec<GitHubAsset>,
 }
 
@@ -267,36 +289,40 @@ struct GitHubAsset {
     size: Option<u64>,
 }
 
-/// Parses GitHub's `/releases/latest` JSON payload and returns `Some(UpdateInfo)` if a newer,
-/// non-draft, non-prerelease version with a valid `.zip` release asset is available.
-pub fn parse_release_update(json_bytes: &[u8], current_version: &str) -> Result<Option<UpdateInfo>> {
+/// Evaluates GitHub's `/releases/latest` JSON payload against `current_version` and returns a
+/// detailed outcome (update available, already up to date, missing `.zip` asset, or unavailable).
+pub fn evaluate_release_update(
+    json_bytes: &[u8],
+    current_version: &str,
+) -> Result<UpdateCheckOutcome> {
     let release: GitHubRelease =
         serde_json::from_slice(json_bytes).context("failed to parse GitHub release JSON")?;
 
     if release.draft || release.prerelease {
-        return Ok(None);
+        return Ok(UpdateCheckOutcome::Unavailable);
     }
 
-    let raw_candidate = if parse_version(&release.tag_name).is_some() {
-        release.tag_name.as_str()
-    } else if parse_version(&release.name).is_some() {
-        release.name.as_str()
-    } else {
-        return Ok(None);
+    let selected_asset = select_release_zip_asset(&release.assets);
+    let Some(raw_candidate) = resolve_release_version(&release, selected_asset) else {
+        return Ok(UpdateCheckOutcome::Unavailable);
     };
 
-    if !is_newer_version(current_version, raw_candidate) {
-        return Ok(None);
+    let latest_version = normalize_display_version(&raw_candidate);
+    if !is_newer_version(current_version, &raw_candidate) {
+        return Ok(UpdateCheckOutcome::UpToDate { latest_version });
     }
-
-    let Some(asset) = select_release_zip_asset(&release.assets) else {
-        return Ok(None);
-    };
 
     let release_url = if validate_https_github_url(&release.html_url).is_ok() {
         release.html_url.trim().to_owned()
     } else {
         GITHUB_RELEASES_FALLBACK_URL.to_owned()
+    };
+
+    let Some(asset) = selected_asset else {
+        return Ok(UpdateCheckOutcome::MissingReleaseAsset {
+            latest_version,
+            release_url,
+        });
     };
 
     let tag_name = if release.tag_name.trim().is_empty() {
@@ -305,15 +331,135 @@ pub fn parse_release_update(json_bytes: &[u8], current_version: &str) -> Result<
         release.tag_name.trim().to_owned()
     };
 
-    Ok(Some(UpdateInfo {
+    let published_at = release
+        .published_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let release_notes = release
+        .body
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+
+    Ok(UpdateCheckOutcome::UpdateAvailable(UpdateInfo {
         current_version: normalize_display_version(current_version),
-        latest_version: normalize_display_version(raw_candidate),
+        latest_version,
         tag_name,
         release_url,
         asset_name: asset.name.clone(),
         download_url: asset.browser_download_url.clone(),
         asset_size: asset.size,
+        published_at,
+        release_notes,
     }))
+}
+
+/// Formats GitHub release metadata and notes into a readable Markdown document shown in the
+/// `"New Updates"` tab right after OxidePad finishes updating and relaunches.
+pub fn format_release_notes_tab(info: &UpdateInfo) -> String {
+    let mut out = format!("# OxidePad v{}\n\n", info.latest_version);
+    out.push_str(&format!(
+        "Updated from v{} to v{}\n",
+        info.current_version, info.latest_version
+    ));
+    if let Some(published) = info.published_at.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("Published: {published}\n"));
+    }
+    out.push_str(&format!("Release: {}\n", info.release_url));
+    out.push_str(&format!("Package: {}\n", info.asset_name));
+    out.push('\n');
+
+    let body = info.release_notes.trim();
+    if body.is_empty() {
+        out.push_str("No release notes were provided for this release.\n");
+    } else {
+        out.push_str(body);
+        out.push('\n');
+    }
+    out
+}
+
+/// Parses GitHub's `/releases/latest` JSON payload and returns `Some(UpdateInfo)` if a newer,
+/// non-draft, non-prerelease version with a valid `.zip` release asset is available.
+pub fn parse_release_update(json_bytes: &[u8], current_version: &str) -> Result<Option<UpdateInfo>> {
+    match evaluate_release_update(json_bytes, current_version)? {
+        UpdateCheckOutcome::UpdateAvailable(info) => Ok(Some(info)),
+        _ => Ok(None),
+    }
+}
+
+/// Resolves the release version string in priority order:
+/// 1. Exact `tag_name` (e.g. `"v26.12.24"`),
+/// 2. Exact `name` (e.g. `"26.12.24"`),
+/// 3. A version token inside a descriptive release title (e.g. `"OxidePad v26.12.24"`),
+/// 4. A version token inside the `.zip` asset filename (e.g. `"oxidepad_261224a.zip"`).
+fn resolve_release_version(
+    release: &GitHubRelease,
+    selected_asset: Option<&GitHubAsset>,
+) -> Option<String> {
+    if parse_version(&release.tag_name).is_some() {
+        return Some(release.tag_name.trim().to_owned());
+    }
+    if parse_version(&release.name).is_some() {
+        return Some(release.name.trim().to_owned());
+    }
+    if let Some(from_title) = extract_version_from_title(&release.name) {
+        return Some(from_title);
+    }
+    selected_asset.and_then(|asset| extract_version_from_zip_name(&asset.name))
+}
+
+fn extract_version_from_title(title: &str) -> Option<String> {
+    for raw_token in title.split(|c: char| {
+        c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':' | '/')
+    }) {
+        let token = raw_token.trim_matches(|c: char| matches!(c, '-' | '_' | '.'));
+        if parse_version(token).is_some() {
+            return Some(token.to_owned());
+        }
+    }
+    None
+}
+
+/// Extracts a version string from a `.zip` package filename such as
+/// `oxidepad-v26.12.24-windows-x86_64.zip` or `oxidepad_261224a.zip`.
+///
+/// For compact `YYMMDD<a-z>` package names created by `build-package.ps1`, the daily `a`–`z`
+/// collision suffix is intentionally stripped and formatted as `YY.MM.DD` because `Cargo.toml`
+/// SemVer cannot carry a trailing letter (`26.12.24a`)—keeping it would trigger an infinite
+/// update loop on the same day's release.
+fn extract_version_from_zip_name(filename: &str) -> Option<String> {
+    let stem = filename
+        .trim()
+        .strip_suffix(".zip")
+        .or_else(|| filename.trim().strip_suffix(".ZIP"))
+        .unwrap_or(filename.trim());
+
+    for token in stem.split(['-', '_', ' ']) {
+        if token.is_empty() {
+            continue;
+        }
+        // Prefer explicit dotted versions like `v26.12.24` or `26.12.24`.
+        if token.contains('.') && parse_version(token).is_some() {
+            return Some(token.to_owned());
+        }
+        // Compact `YYMMDD` or `YYMMDD<a-z>` date stamps.
+        let (digits, _) = match split_trailing_ascii_letter(token) {
+            Some((d, ch)) => (d, Some(ch)),
+            None => (token, None),
+        };
+        if digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let yy = digits[0..2].parse::<u64>().ok()?;
+            let mm = digits[2..4].parse::<u64>().ok()?;
+            let dd = digits[4..6].parse::<u64>().ok()?;
+            return Some(format!("{yy}.{mm}.{dd}"));
+        }
+    }
+    None
 }
 
 /// Chooses the best `.zip` asset from a GitHub release, preferring Windows x86_64 OxidePad archives

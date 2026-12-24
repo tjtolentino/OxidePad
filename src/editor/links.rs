@@ -1,3 +1,4 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -30,6 +31,9 @@ static URL_CANDIDATE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
         (?:
             # Explicit web scheme URLs: http:// or https://
             https?://[^\s<>"'`\\]+
+            |
+            # Bare localhost with explicit port (e.g. localhost:5173, localhost:3000/api)
+            localhost:[0-9]{1,5}(?:[/?\#][^\s<>"'`\\]*)?
             |
             # www. prefixed web URLs with domain + TLD
             www\.[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+(?:[:/?\#][^\s<>"'`\\]*)?
@@ -140,22 +144,24 @@ fn validate_and_normalize_candidate(candidate: &str) -> Option<String> {
     }
 
     let authority = authority_slice(candidate);
-    let (host, port_opt) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (authority, None),
-    };
+    let (host, port_opt) = split_unbracketed_host_port(authority)?;
     if let Some(port_str) = port_opt
-        && !port_str.parse::<u16>().is_ok_and(|p| p > 0)
+        && !is_valid_port(port_str)
     {
         return None;
     }
 
-    // 2. `www.` subdomain + domain + TLD (any valid TLD) -> normalize to `https://`.
+    // 2. Bare `localhost:<port>` -> normalize to `http://` (local dev servers typically use HTTP).
+    if host.eq_ignore_ascii_case("localhost") && port_opt.is_some() {
+        return sanitize_openable_url(&format!("http://{candidate}"));
+    }
+
+    // 3. `www.` subdomain + domain + TLD (any valid TLD) -> normalize to `https://`.
     if lowered.starts_with("www.") && host.split('.').count() >= 3 {
         return sanitize_openable_url(&format!("https://{candidate}"));
     }
 
-    // 3. Bare domain + TLD URL (optional subdomain) -> verify TLD allowlist, normalize to `https://`.
+    // 4. Bare domain + TLD URL (optional subdomain) -> verify TLD allowlist, normalize to `https://`.
     let tld = host.rsplit('.').next()?.to_ascii_lowercase();
     if !BARE_DOMAIN_TLDS.contains(&tld.as_str()) {
         return None;
@@ -185,21 +191,66 @@ fn has_valid_authority(after_scheme: &str) -> bool {
         return false;
     }
 
-    let (host, port_opt) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (host_port, None),
+    // Bracketed IPv6 literal, e.g. `[::1]` or `[::1]:5173`.
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((ipv6_str, after_bracket)) = rest.split_once(']') else {
+            return false;
+        };
+        if ipv6_str.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        return match after_bracket {
+            "" => true,
+            _ => after_bracket
+                .strip_prefix(':')
+                .is_some_and(is_valid_port),
+        };
+    }
+
+    let Some((host, port_opt)) = split_unbracketed_host_port(host_port) else {
+        return false;
     };
     if let Some(port_str) = port_opt
-        && !port_str.parse::<u16>().is_ok_and(|p| p > 0)
+        && !is_valid_port(port_str)
     {
         return false;
+    }
+
+    has_valid_host(host)
+}
+
+fn split_unbracketed_host_port(host_port: &str) -> Option<(&str, Option<&str>)> {
+    if host_port.contains(['[', ']']) {
+        return None;
+    }
+    match host_port.split_once(':') {
+        Some((host, port)) => Some((host, Some(port))),
+        None => Some((host_port, None)),
+    }
+}
+
+fn is_valid_port(port_str: &str) -> bool {
+    !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+/// Validates that `host` is an IPv4 literal, a valid single-label hostname
+/// (such as `localhost` or `intranet`), or a multi-label DNS domain with a valid TLD.
+fn has_valid_host(host: &str) -> bool {
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
+
+    if !host.contains('.') {
+        // Require at least one letter so decimal-encoded IPs like `http://2130706433` are rejected.
+        return is_valid_dns_label(host) && host.bytes().any(|b| b.is_ascii_alphabetic());
     }
 
     has_valid_domain_host(host)
 }
 
-/// Validates that `host` has a domain and top-level domain (with optional subdomains),
-/// rejecting single-label hosts (`localhost`, `intranet`) and raw IP literals.
+/// Validates that `host` has a domain and top-level domain (with optional subdomains).
 fn has_valid_domain_host(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
         return false;

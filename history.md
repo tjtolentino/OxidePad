@@ -44,3 +44,16 @@
 ## 2026-12-24 00:05:00 +08:00
 
 - Aligned tabs to shared column tab stops across all lines (in both Tabs and Spaces modes, and across monospace and proportional fonts), with matching status-bar column numbers and straight vertical arrow-key navigation across tabbed lines.
+
+## 2026-12-24 02:05:00 +08:00
+
+- Fixed Windows self-updates silently exiting without installing when clicking **Update Now**, tightened updater temp-folder cleanup and error logging, retained descriptive startup update status messages and flexible version detection for `latest`-tagged GitHub releases, and opened GitHub release notes in a new `"New Updates"` tab once an update finishes and relaunches.
+
+## 2026-12-24 12:59:00 +08:00
+
+- Expanded clickable editor links so local development and network URLs—such as `http://localhost:5173`, `localhost:5173`, local server names (`http://intranet/docs`), and IPv4/IPv6 addresses (`http://127.0.0.1:8080`, `http://[::1]:3000`)—highlight and open in your default browser on `Ctrl+Click`.
+
+## 2026-12-24 13:20:00 +08:00
+
+- Logged the latest 100 status bar messages with timestamps to `oxidepad.log` in the same folder as the OxidePad executable (while keeping the status bar itself clean without timestamps), and made the green status message clickable to open `oxidepad.log` directly in OxidePad.
+- Added external file change detection and auto-reload for already-open files (enabled by default, with an **Auto-Reload Changed Files** toggle under **File** right below **Open...**): OxidePad notifies you when an open file changes or is removed on disk, automatically reloads unchanged tabs when enabled, and preserves your unsaved edits if you have local changes.

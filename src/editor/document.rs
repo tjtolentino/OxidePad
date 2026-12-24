@@ -305,6 +305,32 @@ impl Document {
         self.file_path = Some(path);
     }
 
+    /// Replaces the document text with freshly loaded content from disk, preserving
+    /// tab identity and indentation settings while clamping cursor and scroll bounds safely.
+    pub fn reload_from_raw_text(
+        &mut self,
+        raw_text: &str,
+        disk_fingerprint: Option<(u64, Option<SystemTime>)>,
+    ) {
+        self.line_ending = LineEnding::detect(raw_text);
+        let normalized = normalize_line_endings(raw_text);
+        self.rope = Rope::from_str(&normalized);
+        self.disk_fingerprint = disk_fingerprint;
+        self.marked_range = None;
+        self.preferred_column = None;
+        let clamped_cursor = self.clamp_to_char_boundary(self.head);
+        self.anchor = clamped_cursor;
+        self.head = clamped_cursor;
+        let max_scroll = self.line_count().saturating_sub(1) as f32;
+        self.scroll_offset_lines = self.scroll_offset_lines.clamp(0.0, max_scroll);
+        self.revision = self.revision.wrapping_add(1);
+        self.saved_revision = self.revision;
+        self.autosaved_revision = self.revision;
+        self.snapshot_revision = None;
+        self.cached_word_count.set(None);
+        self.history.clear();
+    }
+
     pub fn text(&self) -> String {
         self.rope.to_string()
     }

@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 
 use oxidepad::editor::{Document, IndentStyle};
 use oxidepad::storage::{
-    AppSettings, MAX_RECENT_FILES, SessionStore, TabPosition, normalize_startup_untitled,
-    record_recent_file,
+    AppSettings, ExternalFileChange, MAX_RECENT_FILES, MAX_STATUS_LOG_ENTRIES, SessionStore,
+    StatusLog, TabPosition, current_local_timestamp, file_fingerprint, format_unix_timestamp_utc,
+    inspect_external_file_change, normalize_startup_untitled, record_recent_file,
 };
 use oxidepad::syntax::SyntaxRegistry;
 
@@ -444,4 +445,115 @@ fn recovery_flush_preserves_unsaved_edits_without_overwriting_disk_file() {
     assert_eq!(loaded.tabs.len(), 1);
     assert_eq!(loaded.tabs[0].document.text(), " + draftsaved version");
     assert!(loaded.tabs[0].document.is_dirty());
+}
+
+#[test]
+fn status_log_prepends_timestamps_sanitizes_lines_and_keeps_latest_100() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log_path = dir.path().join("oxidepad.log");
+    let log = StatusLog::new(log_path.clone());
+
+    for i in 1..=125 {
+        log.record_with_timestamp(&format!("Message {i}"), "2026-12-24 13:15:00")
+            .unwrap();
+    }
+    // Multiline messages are flattened to a single log entry.
+    log.record_with_timestamp("Line one\nLine two\r\nDone", "2026-12-24 13:16:00")
+        .unwrap();
+
+    let raw = fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(lines.len(), MAX_STATUS_LOG_ENTRIES);
+    assert_eq!(lines[0], "[2026-12-24 13:15:00] Message 27");
+    assert_eq!(
+        lines[MAX_STATUS_LOG_ENTRIES - 2],
+        "[2026-12-24 13:15:00] Message 125"
+    );
+    assert_eq!(
+        lines[MAX_STATUS_LOG_ENTRIES - 1],
+        "[2026-12-24 13:16:00] Line one Line two Done"
+    );
+
+    // Local timestamp formatting and deterministic UTC converter produce YYYY-MM-DD HH:MM:SS.
+    let local_ts = current_local_timestamp();
+    assert_eq!(local_ts.len(), 19);
+    assert_eq!(&local_ts[4..5], "-");
+    assert_eq!(&local_ts[7..8], "-");
+    assert_eq!(&local_ts[10..11], " ");
+    assert_eq!(&local_ts[13..14], ":");
+    assert_eq!(&local_ts[16..17], ":");
+    assert_eq!(format_unix_timestamp_utc(0), "1970-01-01 00:00:00");
+    assert_eq!(
+        format_unix_timestamp_utc(1_798_089_600),
+        "2026-12-24 05:20:00"
+    );
+}
+
+#[test]
+fn external_file_change_detection_and_auto_reload_setting_persist() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+    let target = dir.path().join("watched.txt");
+    fs::write(&target, "initial content\n").unwrap();
+
+    // Auto-reload defaults to enabled and persists when toggled off.
+    let mut settings = AppSettings::default();
+    assert!(settings.auto_reload_changed_files);
+    settings.auto_reload_changed_files = false;
+
+    let mut docs = vec![Document::new_untitled("tab-1", 1)];
+    store
+        .perform_autosave(&settings, &mut docs, 0, 2, &[])
+        .unwrap();
+    let reg = SyntaxRegistry::new_plain_only();
+    let (manifest, _) = store.load_session(&reg).unwrap();
+    assert!(!manifest.settings.auto_reload_changed_files);
+
+    // Inspect unchanged file.
+    let fp1 = file_fingerprint(&target);
+    assert!(fp1.is_some());
+    assert_eq!(
+        inspect_external_file_change(&target, fp1, true),
+        ExternalFileChange::Unchanged
+    );
+
+    // Modify file on disk (different length guarantees a distinct fingerprint immediately).
+    fs::write(&target, "updated externally from another editor\r\n").unwrap();
+    match inspect_external_file_change(&target, fp1, false) {
+        ExternalFileChange::Modified {
+            reloaded_text,
+            read_error,
+            ..
+        } => {
+            assert!(reloaded_text.is_none());
+            assert!(read_error.is_none());
+        }
+        other => panic!("expected Modified without read, got {other:?}"),
+    }
+
+    match inspect_external_file_change(&target, fp1, true) {
+        ExternalFileChange::Modified {
+            fingerprint,
+            reloaded_text,
+            read_error,
+        } => {
+            assert!(read_error.is_none());
+            assert_eq!(
+                reloaded_text.as_deref(),
+                Some("updated externally from another editor\r\n")
+            );
+            assert_eq!(
+                inspect_external_file_change(&target, Some(fingerprint), true),
+                ExternalFileChange::Unchanged
+            );
+        }
+        other => panic!("expected Modified with reloaded text, got {other:?}"),
+    }
+
+    // Deleting the file reports Missing.
+    fs::remove_file(&target).unwrap();
+    assert_eq!(
+        inspect_external_file_change(&target, fp1, true),
+        ExternalFileChange::Missing
+    );
 }

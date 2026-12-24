@@ -67,7 +67,19 @@ pub fn render_status_bar(
                 )
                 .child(
                     div()
+                        .id("status-notice")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
                         .text_color(palette.saved_badge)
+                        .hover(move |s| s.bg(palette.tab_hover_bg))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|ws, _, window, cx| {
+                                ws.open_status_log(window, cx);
+                            }),
+                        )
                         .child(SharedString::from(snap.status_notice.clone())),
                 ),
         )

@@ -227,6 +227,17 @@ fn build_file_menu_items(
                 ws.open_file_dialog(window, cx);
             },
         ),
+        parent_menu_item(
+            "Auto-Reload Changed Files",
+            None,
+            Some(settings.auto_reload_changed_files),
+            palette,
+            cx,
+            |ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.toggle_auto_reload_changed_files(window, cx);
+            },
+        ),
         submenu_trigger(
             "recent-files-submenu-trigger",
             "Recent Files",

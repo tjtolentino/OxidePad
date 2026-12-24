@@ -32,6 +32,12 @@ pub const WINDOWS_UPDATE_SCRIPT: &str = r#"param(
     [Parameter(Mandatory)]
     [string]$ExeName,
 
+    [string]$StagingDir = "",
+
+    [string]$ReleaseNotesSource = "",
+
+    [string]$ReleaseNotesDest = "",
+
     [switch]$SkipRelaunch
 )
 
@@ -169,8 +175,13 @@ function Invoke-WithRetry {
 $resolvedInstallDir = Normalize-FullPath $InstallDir
 $installDirWithSep = $resolvedInstallDir + [System.IO.Path]::DirectorySeparatorChar
 $targetExe = Assert-PathInsideDirectory -CandidatePath (Join-Path -Path $resolvedInstallDir -ChildPath $ExeName) -RootDirWithSep $installDirWithSep
-$stagingRoot = Split-Path -Parent $ZipPath
-$extractDir = Join-Path -Path $stagingRoot -ChildPath "extracted"
+$stagingRoot = if ([string]::IsNullOrWhiteSpace($StagingDir)) { "" } else { Normalize-FullPath $StagingDir }
+$extractDir = if (-not [string]::IsNullOrEmpty($stagingRoot)) {
+    Join-Path -Path $stagingRoot -ChildPath "extracted"
+}
+else {
+    Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("oxidepad-extract-" + [Guid]::NewGuid().ToString("N"))
+}
 $backupExe = "$targetExe.update_bak"
 
 try {
@@ -287,13 +298,38 @@ try {
         throw
     }
 
+    if (-not [string]::IsNullOrWhiteSpace($ReleaseNotesSource) -and
+        -not [string]::IsNullOrWhiteSpace($ReleaseNotesDest) -and
+        (Test-Path -LiteralPath $ReleaseNotesSource -PathType Leaf)) {
+        try {
+            $notesParent = Split-Path -Parent $ReleaseNotesDest
+            if (-not [string]::IsNullOrEmpty($notesParent) -and -not (Test-Path -LiteralPath $notesParent -PathType Container)) {
+                New-Item -ItemType Directory -Path $notesParent -Force | Out-Null
+            }
+            Copy-Item -LiteralPath $ReleaseNotesSource -Destination $ReleaseNotesDest -Force
+        }
+        catch {}
+    }
+
     if (-not $SkipRelaunch -and (Test-Path -LiteralPath $targetExe -PathType Leaf)) {
         Start-Process -FilePath $targetExe -WorkingDirectory $resolvedInstallDir
     }
 }
+catch {
+    try {
+        $errorLog = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath "oxidepad-update-error.log"
+        $stamp = (Get-Date).ToString("o")
+        Add-Content -LiteralPath $errorLog -Value "[$stamp] $($_.Exception.Message)"
+    }
+    catch {}
+    throw
+}
 finally {
     if (-not [string]::IsNullOrEmpty($stagingRoot) -and (Test-Path -LiteralPath $stagingRoot -PathType Container)) {
         Remove-Item -LiteralPath $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    elseif (-not [string]::IsNullOrEmpty($extractDir) -and (Test-Path -LiteralPath $extractDir -PathType Container)) {
+        Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 "#;
@@ -305,6 +341,7 @@ pub struct PreparedUpdate {
     zip_path: PathBuf,
     install_dir: PathBuf,
     exe_name: String,
+    release_notes_path: Option<PathBuf>,
     launched: bool,
 }
 
@@ -314,12 +351,14 @@ impl PreparedUpdate {
         zip_path: PathBuf,
         install_dir: PathBuf,
         exe_name: String,
+        release_notes_path: Option<PathBuf>,
     ) -> Self {
         Self {
             staging_dir,
             zip_path,
             install_dir,
             exe_name,
+            release_notes_path,
             launched: false,
         }
     }
@@ -329,8 +368,9 @@ impl PreparedUpdate {
     }
 
     /// Launches the detached updater helper that waits for this process to quit, closes any other
-    /// running instances in the same folder, extracts the zip into `install_dir`, and relaunches.
-    pub fn launch_installer(mut self) -> Result<()> {
+    /// running instances in the same folder, extracts the zip into `install_dir`, copies any
+    /// staged release notes to `release_notes_dest` on success, and relaunches.
+    pub fn launch_installer(mut self, release_notes_dest: Option<&Path>) -> Result<()> {
         #[cfg(target_os = "windows")]
         {
             launch_windows_update_helper(
@@ -338,13 +378,22 @@ impl PreparedUpdate {
                 &self.zip_path,
                 &self.install_dir,
                 &self.exe_name,
+                self.release_notes_path.as_deref(),
+                release_notes_dest,
             )?;
             self.launched = true;
             Ok(())
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (&self.staging_dir, &self.zip_path, &self.install_dir, &self.exe_name);
+            let _ = (
+                &self.staging_dir,
+                &self.zip_path,
+                &self.install_dir,
+                &self.exe_name,
+                &self.release_notes_path,
+                release_notes_dest,
+            );
             bail!("automatic self-update extraction is currently supported on Windows only")
         }
     }
@@ -635,41 +684,56 @@ fn launch_windows_update_helper(
     zip_path: &Path,
     install_dir: &Path,
     exe_name: &str,
+    release_notes_source: Option<&Path>,
+    release_notes_dest: Option<&Path>,
 ) -> Result<()> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
+    // Use `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` instead of `DETACHED_PROCESS`:
+    // Windows PowerShell 5.1's ConsoleHost silently exits with code 0 without running `-File`
+    // when `DETACHED_PROCESS` removes its console completely.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     let script_path = staging_dir.join("apply_update.ps1");
     fs::write(&script_path, WINDOWS_UPDATE_SCRIPT)
         .with_context(|| format!("failed to write update helper '{}'", script_path.display()))?;
 
     let ps_exe = resolve_system_powershell_exe();
-    Command::new(ps_exe)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-        ])
-        .arg(&script_path)
-        .arg("-CurrentPid")
-        .arg(std::process::id().to_string())
-        .arg("-ZipPath")
-        .arg(zip_path)
-        .arg("-InstallDir")
-        .arg(install_dir)
-        .arg("-ExeName")
-        .arg(exe_name)
-        .stdin(Stdio::null())
+    let mut cmd = Command::new(ps_exe);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+    ])
+    .arg(&script_path)
+    .arg("-CurrentPid")
+    .arg(std::process::id().to_string())
+    .arg("-ZipPath")
+    .arg(zip_path)
+    .arg("-InstallDir")
+    .arg(install_dir)
+    .arg("-ExeName")
+    .arg(exe_name)
+    .arg("-StagingDir")
+    .arg(staging_dir);
+
+    if let (Some(src), Some(dest)) = (release_notes_source, release_notes_dest) {
+        cmd.arg("-ReleaseNotesSource")
+            .arg(src)
+            .arg("-ReleaseNotesDest")
+            .arg(dest);
+    }
+
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .context("failed to start Windows update helper process")?;
 

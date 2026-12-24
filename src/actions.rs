@@ -22,6 +22,7 @@ actions!(
         UseTabsIndentation,
         UseSpacesIndentation,
         ToggleAutosave,
+        ToggleAutoReloadChangedFiles,
         ToggleCheckUpdatesOnStartup,
         ReloadPlugins,
         ZoomIn,
