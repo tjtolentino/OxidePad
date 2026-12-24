@@ -77,3 +77,11 @@ attribute = "#e0af68"
 heading = "#7aa2f7"
 constant = "#f7768e"
 ```
+
+## Custom File Type Icons (`plugins\icons\`)
+
+When you run **Help → Set as Default File Handler...** on Windows, OxidePad assigns each supported file-type group a `.ico` icon from `plugins/icons/` (or `%LOCALAPPDATA%\OxidePad\plugins\icons\` for user overrides):
+
+- Each syntax plugin file in `plugins/syntax/<name>.toml` automatically matches `plugins/icons/<name>.ico` (for example, `html.toml` → `html.ico`, `toml.toml` → `toml.ico`, and built-in Plain Text → `plain.ico`).
+- If no matching `<name>.ico` exists, OxidePad uses `plugins/icons/default.ico`.
+- Icons placed in `%LOCALAPPDATA%\OxidePad\plugins\icons\` take precedence over bundled icons of the same name.

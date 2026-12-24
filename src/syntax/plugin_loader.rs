@@ -84,8 +84,10 @@ impl PluginSyntaxManifest {
             .filter(|ext| !ext.is_empty())
             .collect();
 
+        let normalized_id = trimmed_id.to_ascii_lowercase();
         Ok(RegexSyntaxModule {
-            id: trimmed_id.to_ascii_lowercase(),
+            icon_name: normalized_id.clone(),
+            id: normalized_id,
             name: trimmed_name.to_owned(),
             extensions,
             line_comments: self.line_comments,
@@ -101,7 +103,17 @@ pub fn load_plugin_file(path: &Path) -> anyhow::Result<RegexSyntaxModule> {
         .with_context(|| format!("failed reading syntax plugin '{}'", path.display()))?;
     let manifest: PluginSyntaxManifest = toml::from_str(&raw)
         .with_context(|| format!("invalid TOML in syntax plugin '{}'", path.display()))?;
-    manifest.compile_into_module()
+    let mut module = manifest.compile_into_module()?;
+    // Match `plugins/syntax/<name>.toml` -> `plugins/icons/<name>.ico` by default.
+    if let Some(stem) = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        module.icon_name = stem.to_ascii_lowercase();
+    }
+    Ok(module)
 }
 
 /// Scans `dir` for `*.toml` syntax plugin manifests. Invalid plugin files are reported

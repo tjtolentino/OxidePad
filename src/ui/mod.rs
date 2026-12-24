@@ -6,6 +6,7 @@ pub mod find_bar;
 pub mod indent_popover;
 pub mod menu_bar;
 pub mod mini_input;
+pub mod reload_conflict_modal;
 pub mod status_bar;
 pub mod tab_bar;
 pub mod update_modal;

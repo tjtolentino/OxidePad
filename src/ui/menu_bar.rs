@@ -163,7 +163,7 @@ pub fn render_menu_dropdown(
         ActiveMenu::File => (px(34.0), px(244.0)),
         ActiveMenu::Edit => (px(78.0), px(252.0)),
         ActiveMenu::View => (px(124.0), px(228.0)),
-        ActiveMenu::Help => (px(172.0), px(248.0)),
+        ActiveMenu::Help => (px(172.0), px(262.0)),
     };
 
     let items: Vec<AnyElement> = match menu {
@@ -328,7 +328,7 @@ fn build_file_menu_items(
             palette,
             cx,
             |ws, _, _window, cx| {
-                ws.run_autosave_pass(false, cx);
+                ws.prepare_for_app_close(cx);
                 cx.quit();
             },
         ),
@@ -545,28 +545,40 @@ fn build_help_menu_items(
     palette: ThemePalette,
     cx: &mut Context<OxideWorkspace>,
 ) -> Vec<AnyElement> {
-    vec![
-        menu_item(
-            "Check for Updates on Startup",
-            None,
-            Some(settings.check_updates_on_startup),
-            palette,
-            cx.listener(|ws, _, _window, cx| {
-                ws.close_menus(cx);
-                ws.toggle_check_updates_on_startup(cx);
-            }),
-        ),
-        menu_separator(palette),
-        menu_item(
-            "About OxidePad",
-            Some("F1"),
-            None,
-            palette,
-            cx.listener(|ws, _, _window, cx| {
-                ws.open_about(cx);
-            }),
-        ),
-    ]
+    let mut items = vec![menu_item(
+        "Check for Updates on Startup",
+        None,
+        Some(settings.check_updates_on_startup),
+        palette,
+        cx.listener(|ws, _, _window, cx| {
+            ws.close_menus(cx);
+            ws.toggle_check_updates_on_startup(cx);
+        }),
+    )];
+
+    #[cfg(target_os = "windows")]
+    items.push(menu_item(
+        "Set as Default File Handler...",
+        None,
+        None,
+        palette,
+        cx.listener(|ws, _, _window, cx| {
+            ws.close_menus(cx);
+            ws.register_default_file_handler(cx);
+        }),
+    ));
+
+    items.push(menu_separator(palette));
+    items.push(menu_item(
+        "About OxidePad",
+        Some("F1"),
+        None,
+        palette,
+        cx.listener(|ws, _, _window, cx| {
+            ws.open_about(cx);
+        }),
+    ));
+    items
 }
 
 pub struct SubmenuFlyoutProps<'a> {

@@ -7,7 +7,7 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 pub use plugin_loader::{PluginSyntaxManifest, SyntaxRuleSpec, load_plugins_from_dir};
-pub use registry::{FileTypeFilter, SyntaxInfo, SyntaxRegistry};
+pub use registry::{FileTypeFilter, SyntaxFileTypeGroup, SyntaxInfo, SyntaxRegistry};
 
 /// Compiled regex DFA size cap (2 MiB) to keep untrusted user syntax plugins bounded.
 const MAX_COMPILED_REGEX_BYTES: usize = 2 * 1024 * 1024;
@@ -40,6 +40,11 @@ pub struct HighlightSpan {
 pub trait SyntaxModule: Send + Sync {
     fn id(&self) -> &str;
     fn name(&self) -> &str;
+    /// Filename stem (without `.ico`) used to look up this syntax's icon under `plugins/icons/`.
+    /// Defaults to the syntax `id` and is populated from the `.toml` filename for external plugins.
+    fn icon_name(&self) -> &str {
+        self.id()
+    }
     fn extensions(&self) -> &[String];
     fn is_external_plugin(&self) -> bool {
         false
@@ -89,6 +94,7 @@ impl CompiledRule {
 pub struct RegexSyntaxModule {
     pub id: String,
     pub name: String,
+    pub icon_name: String,
     pub extensions: Vec<String>,
     pub line_comments: Vec<String>,
     pub block_comment: Option<(String, String)>,
@@ -101,6 +107,7 @@ impl RegexSyntaxModule {
         Self {
             id: "plain".to_owned(),
             name: "Plain Text".to_owned(),
+            icon_name: "plain".to_owned(),
             extensions: vec!["txt".to_owned(), "text".to_owned(), "log".to_owned()],
             line_comments: Vec::new(),
             block_comment: None,
@@ -117,6 +124,10 @@ impl SyntaxModule for RegexSyntaxModule {
 
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn icon_name(&self) -> &str {
+        &self.icon_name
     }
 
     fn extensions(&self) -> &[String] {

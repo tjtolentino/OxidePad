@@ -3,11 +3,15 @@ use std::path::{Path, PathBuf};
 
 use oxidepad::editor::{Document, IndentStyle};
 use oxidepad::storage::{
-    AppSettings, ExternalFileChange, MAX_RECENT_FILES, MAX_STATUS_LOG_ENTRIES, SessionStore,
-    StatusLog, TabPosition, current_local_timestamp, file_fingerprint, format_unix_timestamp_utc,
-    inspect_external_file_change, normalize_startup_untitled, record_recent_file,
+    AppSettings, DEFAULT_FILE_ICON_FILENAME, ExternalFileChange, MAX_RECENT_FILES,
+    MAX_STATUS_LOG_ENTRIES, SessionStore, StatusLog, TabPosition, WINDOWS_CAPABILITIES_SUBKEY,
+    WINDOWS_GENERIC_PROG_ID, WINDOWS_REGISTERED_APP_NAME, build_windows_association_plan,
+    current_local_timestamp, file_fingerprint, format_unix_timestamp_utc,
+    inspect_external_file_change, is_status_log_path, normalize_startup_untitled,
+    read_regular_file_with_fingerprint, record_recent_file, resolve_icon_location_for_group,
+    sanitize_extension, sanitize_icon_stem, sanitize_prog_id_suffix, strip_status_log_documents,
 };
-use oxidepad::syntax::SyntaxRegistry;
+use oxidepad::syntax::{SyntaxFileTypeGroup, SyntaxRegistry};
 
 #[test]
 fn autosave_persists_scratch_tabs_tab_position_theme_and_recent_files() {
@@ -556,4 +560,283 @@ fn external_file_change_detection_and_auto_reload_setting_persist() {
         inspect_external_file_change(&target, fp1, true),
         ExternalFileChange::Missing
     );
+}
+
+#[test]
+fn read_regular_file_with_fingerprint_loads_updated_content_and_rejects_non_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = dir.path().join("conflict.txt");
+    fs::write(&target, "disk version v1\n").unwrap();
+
+    let (text, fp1) = read_regular_file_with_fingerprint(&target).expect("regular file read");
+    assert_eq!(text, "disk version v1\n");
+    assert!(fp1.is_some());
+    assert_eq!(
+        inspect_external_file_change(&target, fp1, false),
+        ExternalFileChange::Unchanged
+    );
+
+    // After another disk edit, reloading returns the new text and matching fingerprint.
+    fs::write(&target, "disk version v2 with extra text\r\n").unwrap();
+    let (text2, fp2) = read_regular_file_with_fingerprint(&target).expect("updated file read");
+    assert_eq!(text2, "disk version v2 with extra text\r\n");
+    assert_ne!(fp1, fp2);
+    assert_eq!(
+        inspect_external_file_change(&target, fp2, false),
+        ExternalFileChange::Unchanged
+    );
+
+    // Rejects directories and missing paths cleanly without panicking.
+    assert!(read_regular_file_with_fingerprint(dir.path()).is_err());
+    assert!(read_regular_file_with_fingerprint(&dir.path().join("missing.txt")).is_err());
+}
+
+#[test]
+fn strip_status_log_documents_removes_oxidepad_log_and_preserves_active_tab() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log_path = dir.path().join("oxidepad.log");
+    let other_log = dir.path().join("nested").join("OXIDEPAD.LOG");
+    let notes_path = dir.path().join("notes.txt");
+    let todo_path = dir.path().join("todo.txt");
+
+    assert!(is_status_log_path(&log_path, &log_path));
+    assert!(is_status_log_path(&other_log, &log_path));
+    assert!(!is_status_log_path(&notes_path, &log_path));
+
+    // Active tab after oxidepad.log stays selected after stripping.
+    let mut docs = vec![
+        Document::from_raw_text("tab-1", "oxidepad.log", Some(log_path.clone()), "", "plain"),
+        Document::from_raw_text("tab-2", "notes.txt", Some(notes_path.clone()), "a", "plain"),
+        Document::from_raw_text("tab-3", "todo.txt", Some(todo_path.clone()), "b", "plain"),
+    ];
+    let mut active = 2;
+    let removed = strip_status_log_documents(&mut docs, &mut active, &log_path);
+    assert_eq!(removed, vec!["tab-1".to_owned()]);
+    assert_eq!(docs.len(), 2);
+    assert_eq!(docs[active].id, "tab-3");
+
+    // Removing the only tab (oxidepad.log) empties the list and resets active_index to 0.
+    let mut only_log = vec![Document::from_raw_text(
+        "tab-9",
+        "oxidepad.log",
+        Some(other_log),
+        "log line",
+        "plain",
+    )];
+    let mut active_only = 0;
+    let removed_only = strip_status_log_documents(&mut only_log, &mut active_only, &log_path);
+    assert_eq!(removed_only, vec!["tab-9".to_owned()]);
+    assert!(only_log.is_empty());
+    assert_eq!(active_only, 0);
+}
+
+fn assert_valid_4_resolution_ico(path: &Path) {
+    let bytes =
+        fs::read(path).unwrap_or_else(|e| panic!("failed reading '{}': {e}", path.display()));
+    assert!(
+        bytes.len() > 6 + 16 * 4,
+        "icon '{}' is too small",
+        path.display()
+    );
+    assert_eq!(&bytes[0..6], &[0, 0, 1, 0, 4, 0]);
+    assert_eq!(bytes[6], 16);
+    assert_eq!(bytes[6 + 16], 32);
+    assert_eq!(bytes[6 + 32], 48);
+    assert_eq!(bytes[6 + 48], 0);
+}
+
+#[test]
+fn plugin_icon_assets_cover_all_bundled_syntax_files_and_default_icon() {
+    let icons_dir = Path::new("plugins/icons");
+    assert_valid_4_resolution_ico(&icons_dir.join(DEFAULT_FILE_ICON_FILENAME));
+    assert_valid_4_resolution_ico(&icons_dir.join("plain.ico"));
+
+    // Every bundled `plugins/syntax/<name>.toml` must have a matching `plugins/icons/<name>.ico`.
+    let mut syntax_stems = Vec::new();
+    for entry in fs::read_dir("plugins/syntax").expect("plugins/syntax directory should exist") {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+        {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .expect("valid syntax filename stem")
+                .to_ascii_lowercase();
+            assert_valid_4_resolution_ico(&icons_dir.join(format!("{stem}.ico")));
+            syntax_stems.push(stem);
+        }
+    }
+    assert!(syntax_stems.len() >= 15);
+
+    // Every loaded syntax group exposes an `icon_name` matching its bundled `<name>.ico`.
+    let mut reg = SyntaxRegistry::new_plain_only();
+    reg.load_plugins_dir(Path::new("plugins/syntax"));
+    let groups = reg.supported_file_type_groups();
+    assert!(groups.len() >= 16);
+
+    let abs_icons_dir = fs::canonicalize(icons_dir).expect("canonicalize plugins/icons");
+    let icon_dirs = vec![abs_icons_dir];
+    for group in &groups {
+        let resolved =
+            resolve_icon_location_for_group(&group.icon_name, &icon_dirs, r#""C:\app.exe",0"#);
+        let expected_suffix = format!(r#"{}.ico",0"#, group.icon_name);
+        assert!(
+            resolved.to_ascii_lowercase().ends_with(&expected_suffix),
+            "expected '{}' to resolve to '{}', got '{}'",
+            group.syntax_id,
+            expected_suffix,
+            resolved
+        );
+    }
+
+    // A custom plugin whose filename stem differs from its `id` matches `<filename-stem>.ico`.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let custom_syntax_dir = temp.path().join("syntax");
+    fs::create_dir_all(&custom_syntax_dir).unwrap();
+    fs::write(
+        custom_syntax_dir.join("web_markup.toml"),
+        "id = \"custom_markup\"\nname = \"Custom Markup\"\nextensions = [\"wm\"]\n",
+    )
+    .unwrap();
+    let mut custom_reg = SyntaxRegistry::new_plain_only();
+    custom_reg.load_plugins_dir(&custom_syntax_dir);
+    let custom_group = custom_reg
+        .supported_file_type_groups()
+        .into_iter()
+        .find(|g| g.syntax_id == "custom_markup")
+        .expect("custom_markup group loaded");
+    assert_eq!(custom_group.icon_name, "web_markup");
+}
+
+#[test]
+fn windows_file_association_plan_sanitizes_inputs_assigns_plugin_icons_and_registers_capabilities() {
+    assert_eq!(sanitize_extension("RS").as_deref(), Some(".rs"));
+    assert_eq!(sanitize_extension(".txt").as_deref(), Some(".txt"));
+    assert_eq!(sanitize_extension("*"), None);
+    assert_eq!(sanitize_extension("../evil"), None);
+    assert_eq!(sanitize_extension("bad ext"), None);
+    assert_eq!(sanitize_icon_stem("HTML.ico").as_deref(), Some("html"));
+    assert_eq!(sanitize_icon_stem("../evil"), None);
+    assert_eq!(sanitize_icon_stem("a/b"), None);
+    assert_eq!(sanitize_prog_id_suffix("My Lang!"), "my_lang");
+    assert_eq!(sanitize_prog_id_suffix("   "), "document");
+
+    // Set up temporary user + bundled `plugins/icons/` folders to test precedence & fallback.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let user_icons = temp.path().join("user_icons");
+    let bundled_icons = temp.path().join("bundled_icons");
+    fs::create_dir_all(&user_icons).unwrap();
+    fs::create_dir_all(&bundled_icons).unwrap();
+    // User overrides `html.ico` and `default.ico`; bundled provides `html.ico`, `toml.ico`,
+    // `rust.ico`, `plain.ico`, and `default.ico`.
+    fs::write(user_icons.join("html.ico"), b"user-html").unwrap();
+    fs::write(user_icons.join(DEFAULT_FILE_ICON_FILENAME), b"user-default").unwrap();
+    fs::write(bundled_icons.join("html.ico"), b"bundled-html").unwrap();
+    fs::write(bundled_icons.join("toml.ico"), b"bundled-toml").unwrap();
+    fs::write(bundled_icons.join("rust.ico"), b"bundled-rust").unwrap();
+    fs::write(bundled_icons.join("plain.ico"), b"bundled-plain").unwrap();
+    fs::write(
+        bundled_icons.join(DEFAULT_FILE_ICON_FILENAME),
+        b"bundled-default",
+    )
+    .unwrap();
+    let icon_dirs = vec![user_icons.clone(), bundled_icons.clone()];
+
+    let mut reg = SyntaxRegistry::new_plain_only();
+    reg.load_plugins_dir(Path::new("plugins/syntax"));
+    let mut groups = reg.supported_file_type_groups();
+    // Include a custom user plugin without a matching `.ico` + noisy/duplicate extensions.
+    groups.push(SyntaxFileTypeGroup {
+        syntax_id: "custom_dsl".to_owned(),
+        display_name: "Custom DSL".to_owned(),
+        icon_name: "custom_dsl".to_owned(),
+        extensions: vec![
+            "dsl".to_owned(),
+            "rs".to_owned(), // duplicate of bundled Rust
+            "../bad".to_owned(),
+        ],
+    });
+
+    // Rejects relative paths and paths with embedded quotes.
+    assert!(build_windows_association_plan(Path::new("oxidepad.exe"), &groups, &icon_dirs).is_err());
+    assert!(
+        build_windows_association_plan(
+            Path::new(r#"C:\Apps\"bad"\oxidepad.exe"#),
+            &groups,
+            &icon_dirs
+        )
+        .is_err()
+    );
+
+    let exe = Path::new(r"\\?\D:\Apps\OxidePad\oxidepad.exe");
+    let plan = build_windows_association_plan(exe, &groups, &icon_dirs).expect("valid plan");
+
+    assert!(plan.prog_ids.iter().any(|p| p == WINDOWS_GENERIC_PROG_ID));
+    assert!(plan.prog_ids.iter().any(|p| p == "OxidePad.rust"));
+    assert!(plan.prog_ids.iter().any(|p| p == "OxidePad.html"));
+    assert!(plan.prog_ids.iter().any(|p| p == "OxidePad.toml"));
+    assert!(plan.prog_ids.iter().any(|p| p == "OxidePad.custom_dsl"));
+    assert!(plan.extensions.iter().any(|e| e == ".txt"));
+    assert!(plan.extensions.iter().any(|e| e == ".rs"));
+    assert!(plan.extensions.iter().any(|e| e == ".dsl"));
+    assert_eq!(plan.extensions.iter().filter(|e| *e == ".rs").count(), 1);
+
+    let expected_user_default = format!(
+        "\"{}\",0",
+        user_icons.join(DEFAULT_FILE_ICON_FILENAME).display()
+    );
+    let expected_user_html = format!("\"{}\",0", user_icons.join("html.ico").display());
+    let expected_bundled_toml = format!("\"{}\",0", bundled_icons.join("toml.ico").display());
+    let expected_bundled_rust = format!("\"{}\",0", bundled_icons.join("rust.ico").display());
+
+    // Generic ProgID points to `default.ico` (preferring user override).
+    assert!(plan.writes.iter().any(|w| {
+        w.subkey == format!(r"Software\Classes\{WINDOWS_GENERIC_PROG_ID}\DefaultIcon")
+            && w.value_name.is_none()
+            && w.value_data == expected_user_default
+    }));
+
+    // User `html.ico` overrides bundled `html.ico`.
+    assert!(plan.writes.iter().any(|w| {
+        w.subkey == r"Software\Classes\OxidePad.html\DefaultIcon"
+            && w.value_data == expected_user_html
+    }));
+
+    // Bundled `toml.ico` and `rust.ico` are used even though user dir has a `default.ico`.
+    assert!(plan.writes.iter().any(|w| {
+        w.subkey == r"Software\Classes\OxidePad.toml\DefaultIcon"
+            && w.value_data == expected_bundled_toml
+    }));
+    assert!(plan.writes.iter().any(|w| {
+        w.subkey == r"Software\Classes\OxidePad.rust\DefaultIcon"
+            && w.value_data == expected_bundled_rust
+    }));
+
+    // Custom plugin without a dedicated `.ico` falls back to `default.ico`.
+    assert!(plan.writes.iter().any(|w| {
+        w.subkey == r"Software\Classes\OxidePad.custom_dsl\DefaultIcon"
+            && w.value_data == expected_user_default
+    }));
+
+    // When no `.ico` files exist on disk at all, gracefully fall back to the app executable icon.
+    let plan_no_icons = build_windows_association_plan(exe, &groups, &[]).expect("fallback plan");
+    assert!(plan_no_icons.writes.iter().any(|w| {
+        w.subkey == r"Software\Classes\OxidePad.rust\DefaultIcon"
+            && w.value_data == r#""D:\Apps\OxidePad\oxidepad.exe",0"#
+    }));
+
+    // Official HKCU RegisteredApplications and Capabilities\FileAssociations entries exist.
+    assert!(plan.writes.iter().any(|w| {
+        w.subkey == r"Software\RegisteredApplications"
+            && w.value_name.as_deref() == Some(WINDOWS_REGISTERED_APP_NAME)
+            && w.value_data == WINDOWS_CAPABILITIES_SUBKEY
+    }));
+    assert!(plan.writes.iter().any(|w| {
+        w.subkey == format!(r"{WINDOWS_CAPABILITIES_SUBKEY}\FileAssociations")
+            && w.value_name.as_deref() == Some(".rs")
+            && w.value_data == "OxidePad.rust"
+    }));
 }

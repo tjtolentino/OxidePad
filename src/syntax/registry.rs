@@ -20,6 +20,16 @@ pub struct FileTypeFilter {
     pub extensions: Vec<String>,
 }
 
+/// Groups a loaded syntax language's ID, display name, icon stem, and file extensions for OS registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyntaxFileTypeGroup {
+    pub syntax_id: String,
+    pub display_name: String,
+    /// Stem (without `.ico`) matching the plugin file name in `plugins/syntax/` (or `"plain"`).
+    pub icon_name: String,
+    pub extensions: Vec<String>,
+}
+
 pub struct SyntaxRegistry {
     modules_by_id: HashMap<String, Arc<dyn SyntaxModule>>,
     ordered_ids: Vec<String>,
@@ -118,6 +128,26 @@ impl SyntaxRegistry {
                     id: m.id().to_owned(),
                     name: m.name().to_owned(),
                     is_plugin: m.is_external_plugin(),
+                })
+            })
+            .collect()
+    }
+
+    /// Returns all loaded syntax modules (built-in Plain Text plus bundled/user plugins)
+    /// that declare at least one file extension, in registration order.
+    pub fn supported_file_type_groups(&self) -> Vec<SyntaxFileTypeGroup> {
+        self.ordered_ids
+            .iter()
+            .filter_map(|id| {
+                let m = self.modules_by_id.get(id)?;
+                if m.extensions().is_empty() {
+                    return None;
+                }
+                Some(SyntaxFileTypeGroup {
+                    syntax_id: m.id().to_owned(),
+                    display_name: m.name().to_owned(),
+                    icon_name: m.icon_name().to_owned(),
+                    extensions: m.extensions().to_vec(),
                 })
             })
             .collect()

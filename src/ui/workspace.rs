@@ -12,7 +12,8 @@ use gpui::{
 use crate::actions::{
     ClearRecentFiles, CloseActiveTab, CycleTabPosition, CycleTheme, DismissOverlay, FindNextAction,
     FindPreviousAction, NewTab, NextTab, OpenFile, PreviousTab, QuitApp, ReloadPlugins, RenameTab,
-    ReopenClosedTab, SaveFile, SaveFileAs, SetTabsLeft, SetTabsRight, SetTabsTop, ShowAbout,
+    ReopenClosedTab, SaveFile, SaveFileAs, SetDefaultFileHandler, SetTabsLeft, SetTabsRight,
+    SetTabsTop, ShowAbout,
     ShowFind, ShowGoToLine, ShowReplace, ToggleAutoReloadChangedFiles, ToggleAutosave,
     ToggleCheckUpdatesOnStartup, ToggleLineNumbers, ToggleWordWrap, UseSpacesIndentation,
     UseTabsIndentation, ZoomIn, ZoomOut, ZoomReset,
@@ -22,9 +23,10 @@ use crate::editor::{
 };
 use crate::storage::{
     AppSettings, ExternalFileChange, FileFingerprint, MAX_DOCUMENT_FILE_BYTES, SessionStore,
-    StatusLog, TabPosition, file_fingerprint, inspect_external_file_change,
-    normalize_startup_untitled, paths_match, read_file_to_string_limited, record_recent_file,
-    write_file_atomic,
+    StatusLog, TabPosition, file_fingerprint, inspect_external_file_change, is_status_log_path,
+    normalize_startup_untitled, paths_match, read_file_to_string_limited,
+    read_regular_file_with_fingerprint, record_recent_file, register_as_windows_default_handler,
+    strip_status_log_documents, write_file_atomic,
 };
 use crate::syntax::{SyntaxInfo, SyntaxRegistry};
 use crate::theme::{ThemePalette, ThemeRegistry};
@@ -41,6 +43,9 @@ use crate::ui::menu_bar::{
     render_menu_bar, render_menu_dropdown,
 };
 use crate::ui::mini_input::MiniTextInput;
+use crate::ui::reload_conflict_modal::{
+    ExternalReloadConflict, ReloadConflictQueue, render_reload_conflict_modal,
+};
 use crate::ui::status_bar::{StatusSnapshot, render_status_bar};
 use crate::ui::tab_bar::{
     TabScrollState, TabSummary, compute_horizontal_scroll_step, compute_vertical_scroll_step,
@@ -113,6 +118,7 @@ pub struct OxideWorkspace {
     indent_input_error: Option<String>,
     show_about: bool,
     pending_close_doc_id: Option<String>,
+    pending_reload_conflicts: ReloadConflictQueue,
     update_prompt: Option<UpdatePromptState>,
     file_dialog_guard: FileDialogGuard,
     recent_files: Vec<PathBuf>,
@@ -133,6 +139,7 @@ impl OxideWorkspace {
     pub fn new(cli_files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session_store = SessionStore::with_default_dir();
         let _ = session_store.ensure_dirs();
+        let status_log = StatusLog::with_default_path();
         let bundled_syntax_dir = locate_bundled_plugin_subdir("syntax");
         let bundled_themes_dir = locate_bundled_plugin_subdir("themes");
 
@@ -165,6 +172,14 @@ impl OxideWorkspace {
         } else {
             (AppSettings::default(), Vec::new(), 0, 1, Vec::new(), false)
         };
+
+        // Never carry over an open `oxidepad.log` tab when launching the app.
+        let removed_startup_logs =
+            strip_status_log_documents(&mut docs, &mut active_idx, status_log.path());
+        let closed_status_log_on_startup = !removed_startup_logs.is_empty();
+        for id in removed_startup_logs {
+            let _ = session_store.remove_tab_recovery_files(&id);
+        }
 
         if recent_files.is_empty() {
             for doc in &docs {
@@ -371,6 +386,7 @@ impl OxideWorkspace {
             indent_input_error: None,
             show_about: false,
             pending_close_doc_id: None,
+            pending_reload_conflicts: ReloadConflictQueue::default(),
             update_prompt: None,
             file_dialog_guard: FileDialogGuard::default(),
             recent_files,
@@ -381,7 +397,7 @@ impl OxideWorkspace {
             recovery_flush_scheduled: false,
             bundled_syntax_dir,
             bundled_themes_dir,
-            status_log: StatusLog::with_default_path(),
+            status_log,
             external_change_notices: HashMap::new(),
             external_check_in_flight: false,
             status_notice: String::new(),
@@ -399,7 +415,7 @@ impl OxideWorkspace {
         let weak_for_close = cx.weak_entity();
         window.on_window_should_close(cx, move |_window, cx| {
             let _ = weak_for_close.update(cx, |ws, cx| {
-                ws.run_autosave_pass(false, cx);
+                ws.prepare_for_app_close(cx);
             });
             true
         });
@@ -414,12 +430,16 @@ impl OxideWorkspace {
         })
         .detach();
         cx.on_app_quit(|ws, cx| {
-            ws.run_autosave_pass(false, cx);
+            ws.prepare_for_app_close(cx);
             async {}
         })
         .detach();
 
-        if did_reset_untitled || opened_cli_files || recovered_from_incident || opened_update_notes
+        if did_reset_untitled
+            || closed_status_log_on_startup
+            || opened_cli_files
+            || recovered_from_incident
+            || opened_update_notes
         {
             workspace.run_recovery_flush(cx);
         }
@@ -439,6 +459,47 @@ impl OxideWorkspace {
         let text = message.into();
         let _ = self.status_log.record(&text);
         self.status_notice = text;
+    }
+
+    /// Closes any open `oxidepad.log` tabs (and removes their recovery files/notices),
+    /// then saves the remaining session before the application exits.
+    pub fn prepare_for_app_close(&mut self, cx: &mut Context<Self>) {
+        self.close_status_log_tabs(cx);
+        self.run_autosave_pass(false, cx);
+    }
+
+    /// Removes all open or recently closed tabs pointing to `oxidepad.log`, keeping at least
+    /// one untitled tab open if `oxidepad.log` was the only tab.
+    fn close_status_log_tabs(&mut self, cx: &mut Context<Self>) {
+        let log_path = self.status_log.path().to_path_buf();
+        let removed_ids = self.editor.update(cx, |ed, cx| {
+            let removed =
+                strip_status_log_documents(&mut ed.documents, &mut ed.active_index, &log_path);
+            ed.closed_documents.retain(|doc| {
+                !doc.file_path
+                    .as_deref()
+                    .is_some_and(|p| is_status_log_path(p, &log_path))
+            });
+            if ed.documents.is_empty() {
+                ed.next_untitled_counter = 1;
+                let doc = ed.new_untitled_document();
+                ed.documents.push(doc);
+                ed.active_index = 0;
+            }
+            if !removed.is_empty() {
+                cx.notify();
+            }
+            removed
+        });
+
+        for id in removed_ids {
+            if self.pending_close_doc_id.as_deref() == Some(id.as_str()) {
+                self.pending_close_doc_id = None;
+            }
+            self.external_change_notices.remove(&id);
+            self.pending_reload_conflicts.remove_doc(&id);
+            let _ = self.session_store.remove_tab_recovery_files(&id);
+        }
     }
 
     /// Opens the status message log file (`oxidepad.log`) inside OxidePad when the user
@@ -632,17 +693,20 @@ impl OxideWorkspace {
                 let _ = weak_ws.update(cx, |ws, cx| {
                     ws.external_check_in_flight = false;
                     let auto_reload_now = ws.editor.read(cx).settings.auto_reload_changed_files;
+                    let had_conflicts_before = !ws.pending_reload_conflicts.is_empty();
                     let mut reloaded_names: Vec<String> = Vec::new();
                     let mut changed_names: Vec<String> = Vec::new();
                     let mut dirty_changed_names: Vec<String> = Vec::new();
                     let mut missing_names: Vec<String> = Vec::new();
                     let mut first_read_error: Option<String> = None;
                     let mut editor_changed = false;
+                    let mut conflict_queued = false;
 
                     ws.editor.update(cx, |ed, cx| {
                         for (doc_id, path, expected_fp, is_status_log, change) in results {
                             let Some(doc) = ed.documents.iter_mut().find(|d| d.id == doc_id) else {
                                 ws.external_change_notices.remove(&doc_id);
+                                ws.pending_reload_conflicts.remove_doc(&doc_id);
                                 continue;
                             };
                             let same_path = doc
@@ -657,6 +721,7 @@ impl OxideWorkspace {
                             match change {
                                 ExternalFileChange::Unchanged => {
                                     ws.external_change_notices.remove(&doc_id);
+                                    ws.pending_reload_conflicts.remove_doc(&doc_id);
                                 }
                                 ExternalFileChange::Missing => {
                                     if is_status_log {
@@ -681,6 +746,7 @@ impl OxideWorkspace {
                                     {
                                         doc.reload_from_raw_text(&raw, Some(fingerprint));
                                         ws.external_change_notices.remove(&doc_id);
+                                        ws.pending_reload_conflicts.remove_doc(&doc_id);
                                         editor_changed = true;
                                         // Avoid logging a status notice when silently refreshing
                                         // `oxidepad.log` itself, which would trigger a reload loop.
@@ -700,7 +766,8 @@ impl OxideWorkspace {
                                     {
                                         continue;
                                     }
-                                    ws.external_change_notices.insert(doc_id, notice_state);
+                                    ws.external_change_notices
+                                        .insert(doc_id.clone(), notice_state);
 
                                     if let Some(err) = read_error {
                                         if first_read_error.is_none() {
@@ -710,6 +777,15 @@ impl OxideWorkspace {
                                         }
                                     } else if doc.is_dirty() && auto_reload_now {
                                         dirty_changed_names.push(display_name);
+                                        ws.pending_reload_conflicts.enqueue(
+                                            ExternalReloadConflict {
+                                                doc_id,
+                                                path,
+                                                fingerprint,
+                                                error_message: None,
+                                            },
+                                        );
+                                        conflict_queued = true;
                                     } else {
                                         changed_names.push(display_name);
                                     }
@@ -720,6 +796,15 @@ impl OxideWorkspace {
                             cx.notify();
                         }
                     });
+
+                    if !had_conflicts_before
+                        && !ws.pending_reload_conflicts.is_empty()
+                        && ws.pending_close_doc_id.is_none()
+                        && ws.update_prompt.is_none()
+                    {
+                        ws.close_menus(cx);
+                        ws.activate_front_reload_conflict_tab(cx);
+                    }
 
                     let notice = if let Some(err_msg) = first_read_error {
                         Some(err_msg)
@@ -733,7 +818,7 @@ impl OxideWorkspace {
                         Some(format_external_change_summary(
                             &dirty_changed_names,
                             "External change detected in",
-                            "unsaved edits kept",
+                            "unsaved session",
                         ))
                     } else if !changed_names.is_empty() {
                         Some(format_external_change_summary(
@@ -754,7 +839,7 @@ impl OxideWorkspace {
                     if let Some(msg) = notice {
                         ws.set_status_notice(msg);
                         cx.notify();
-                    } else if editor_changed {
+                    } else if editor_changed || conflict_queued {
                         cx.notify();
                     }
                 });
@@ -1102,6 +1187,7 @@ impl OxideWorkspace {
                 self.pending_close_doc_id = None;
             }
             self.external_change_notices.remove(&id);
+            self.pending_reload_conflicts.remove_doc(&id);
             let _ = self.session_store.remove_tab_recovery_files(&id);
         }
         self.scroll_active_tab_into_view(cx);
@@ -1310,6 +1396,7 @@ impl OxideWorkspace {
 
         let mut notice_override: Option<String> = None;
         let mut cleared_notice_doc_id: Option<String> = None;
+        let mut conflict_to_enqueue: Option<ExternalReloadConflict> = None;
 
         self.editor.update(cx, |ed, cx| {
             let auto_reload = ed.settings.auto_reload_changed_files;
@@ -1330,8 +1417,24 @@ impl OxideWorkspace {
                                 Some(format!("Reloaded {display_name} (changed on disk)"));
                         }
                     } else if doc.is_dirty() {
-                        notice_override =
-                            Some(format!("{display_name} changed on disk (unsaved edits kept)"));
+                        if auto_reload
+                            && !is_status_log
+                            && let Some(fingerprint) = fp
+                        {
+                            conflict_to_enqueue = Some(ExternalReloadConflict {
+                                doc_id: doc.id.clone(),
+                                path: path.clone(),
+                                fingerprint,
+                                error_message: None,
+                            });
+                            notice_override = Some(format!(
+                                "External change detected in {display_name} (unsaved session)"
+                            ));
+                        } else {
+                            notice_override = Some(format!(
+                                "{display_name} changed on disk (unsaved edits kept)"
+                            ));
+                        }
                     } else if !is_status_log {
                         notice_override = Some(format!("Changed on disk: {display_name}"));
                     }
@@ -1370,6 +1473,15 @@ impl OxideWorkspace {
 
         if let Some(doc_id) = cleared_notice_doc_id {
             self.external_change_notices.remove(&doc_id);
+            self.pending_reload_conflicts.remove_doc(&doc_id);
+        }
+        if let Some(conflict) = conflict_to_enqueue {
+            self.external_change_notices.insert(
+                conflict.doc_id.clone(),
+                ExternalNoticeState::Modified(conflict.fingerprint),
+            );
+            self.pending_reload_conflicts.enqueue(conflict);
+            self.close_menus(cx);
         }
         record_recent_file(&mut self.recent_files, path);
         if let Some(msg) = notice_override {
@@ -1532,6 +1644,7 @@ impl OxideWorkspace {
                 record_recent_file(&mut self.recent_files, path);
                 let _ = self.session_store.remove_recovery_buffer(&doc_id);
                 self.external_change_notices.remove(&doc_id);
+                self.pending_reload_conflicts.remove_doc(&doc_id);
                 self.set_status_notice(format!("Saved {}", name));
                 self.run_autosave_pass(true, cx);
                 true
@@ -1650,6 +1763,9 @@ impl OxideWorkspace {
             cx.notify();
             ed.settings.auto_reload_changed_files
         });
+        if !enabled {
+            self.pending_reload_conflicts.clear();
+        }
         self.set_status_notice(if enabled {
             "Auto-reload changed files enabled"
         } else {
@@ -1660,6 +1776,247 @@ impl OxideWorkspace {
         if enabled {
             self.check_external_file_changes(cx);
         }
+    }
+
+    /// Switches to the tab matching the front queued reload conflict so the user can see
+    /// which unsaved session is affected.
+    fn activate_front_reload_conflict_tab(&mut self, cx: &mut Context<Self>) {
+        let Some(target_id) = self
+            .pending_reload_conflicts
+            .front()
+            .map(|c| c.doc_id.clone())
+        else {
+            return;
+        };
+        let activated = self.editor.update(cx, |ed, cx| {
+            if let Some(idx) = ed.documents.iter().position(|d| d.id == target_id) {
+                if ed.active_index != idx {
+                    ed.active_index = idx;
+                    cx.notify();
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if activated {
+            self.scroll_active_tab_into_view(cx);
+        }
+    }
+
+    /// Drops queued conflicts for tabs that were closed, saved, detached, or when auto-reload is off.
+    fn prune_stale_reload_conflicts(&mut self, cx: &App) {
+        let ed = self.editor.read(cx);
+        if !ed.settings.auto_reload_changed_files {
+            self.pending_reload_conflicts.clear();
+            return;
+        }
+        let stale_ids = self.pending_reload_conflicts.retain_and_collect_removed(|c| {
+            ed.documents
+                .iter()
+                .find(|d| d.id == c.doc_id)
+                .is_some_and(|d| d.is_dirty() && d.file_path.is_some())
+        });
+        for id in stale_ids {
+            self.external_change_notices.remove(&id);
+        }
+    }
+
+    /// Disables auto-reload, clears pending conflict prompts, records the notice, and persists settings.
+    fn disable_auto_reload_for_kept_session(
+        &mut self,
+        status_message: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |ed, cx| {
+            ed.settings.auto_reload_changed_files = false;
+            cx.notify();
+        });
+        self.pending_reload_conflicts.clear();
+        self.set_status_notice(status_message);
+        self.run_autosave_pass(true, cx);
+    }
+
+    /// Reloads the externally modified file from disk, overwriting the current unsaved session
+    /// while keeping Auto-Reload Changed Files enabled.
+    pub fn reload_file_for_reload_conflict(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prune_stale_reload_conflicts(cx);
+        let Some(conflict) = self.pending_reload_conflicts.front().cloned() else {
+            self.focus_editor(window, cx);
+            cx.notify();
+            return;
+        };
+
+        let target_info = {
+            let ed = self.editor.read(cx);
+            ed.documents
+                .iter()
+                .find(|d| d.id == conflict.doc_id)
+                .map(|doc| {
+                    (
+                        doc.file_path.clone().unwrap_or_else(|| conflict.path.clone()),
+                        doc.display_title(),
+                    )
+                })
+        };
+        let Some((target_path, display_name)) = target_info else {
+            self.pending_reload_conflicts.remove_doc(&conflict.doc_id);
+            self.focus_editor(window, cx);
+            cx.notify();
+            return;
+        };
+
+        match read_regular_file_with_fingerprint(&target_path) {
+            Ok((raw, new_fp)) => {
+                self.editor.update(cx, |ed, cx| {
+                    if let Some(doc) = ed.documents.iter_mut().find(|d| d.id == conflict.doc_id) {
+                        doc.reload_from_raw_text(&raw, new_fp);
+                        cx.notify();
+                    }
+                });
+                let _ = self.session_store.remove_recovery_buffer(&conflict.doc_id);
+                self.external_change_notices.remove(&conflict.doc_id);
+                self.pending_reload_conflicts.remove_doc(&conflict.doc_id);
+                self.set_status_notice(format!(
+                    "Reloaded {display_name} (overwrote unsaved session)"
+                ));
+                self.run_autosave_pass(false, cx);
+
+                self.prune_stale_reload_conflicts(cx);
+                if !self.pending_reload_conflicts.is_empty() {
+                    self.activate_front_reload_conflict_tab(cx);
+                } else {
+                    self.focus_editor(window, cx);
+                }
+                cx.notify();
+            }
+            Err(err) => {
+                let err_msg = format!("Reload failed: {err}");
+                if let Some(front) = self.pending_reload_conflicts.front_mut()
+                    && front.doc_id == conflict.doc_id
+                {
+                    front.error_message = Some(err_msg);
+                }
+                self.set_status_notice(format!("Reload failed for {display_name}: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Saves the current unsaved session to disk (overwriting the external changes) and disables
+    /// Auto-Reload Changed Files so subsequent external edits do not overwrite the saved session.
+    pub fn save_session_for_reload_conflict(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prune_stale_reload_conflicts(cx);
+        let Some(conflict) = self.pending_reload_conflicts.front().cloned() else {
+            self.focus_editor(window, cx);
+            cx.notify();
+            return;
+        };
+
+        let target_info = {
+            let ed = self.editor.read(cx);
+            ed.documents
+                .iter()
+                .find(|d| d.id == conflict.doc_id)
+                .map(|doc| {
+                    (
+                        doc.file_path.clone().unwrap_or_else(|| conflict.path.clone()),
+                        doc.display_title(),
+                    )
+                })
+        };
+        let Some((target_path, display_name)) = target_info else {
+            self.pending_reload_conflicts.remove_doc(&conflict.doc_id);
+            self.focus_editor(window, cx);
+            cx.notify();
+            return;
+        };
+
+        let mut save_result: anyhow::Result<Option<(String, String)>> = Ok(None);
+        self.editor.update(cx, |ed, cx| {
+            let detected = ed.syntax_registry.detect_syntax_id(Some(&target_path));
+            let Some(doc) = ed.documents.iter_mut().find(|d| d.id == conflict.doc_id) else {
+                return;
+            };
+            let encoded = doc.encoded_for_disk();
+            match write_file_atomic(&target_path, encoded.as_bytes()) {
+                Ok(()) => {
+                    let should_update_syntax = detected != "plain" && doc.syntax_id == "plain";
+                    doc.set_file_path(
+                        target_path.clone(),
+                        should_update_syntax.then_some(detected),
+                    );
+                    doc.disk_fingerprint = file_fingerprint(&target_path);
+                    doc.mark_saved();
+                    save_result = Ok(Some((doc.id.clone(), doc.display_title())));
+                }
+                Err(err) => {
+                    save_result = Err(err);
+                }
+            }
+            cx.notify();
+        });
+
+        match save_result {
+            Ok(Some((doc_id, saved_name))) => {
+                record_recent_file(&mut self.recent_files, target_path);
+                let _ = self.session_store.remove_recovery_buffer(&doc_id);
+                self.external_change_notices.remove(&doc_id);
+                self.disable_auto_reload_for_kept_session(
+                    format!(
+                        "Saved {saved_name} overwriting disk changes (auto-reload disabled)"
+                    ),
+                    cx,
+                );
+                self.focus_editor(window, cx);
+            }
+            Ok(None) => {
+                self.pending_reload_conflicts.remove_doc(&conflict.doc_id);
+                self.focus_editor(window, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                let err_msg = format!("Save failed: {err}");
+                if let Some(front) = self.pending_reload_conflicts.front_mut()
+                    && front.doc_id == conflict.doc_id
+                {
+                    front.error_message = Some(err_msg.clone());
+                }
+                self.set_status_notice(format!("Save failed for {display_name}: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Keeps the current unsaved session without reloading or overwriting disk, and disables
+    /// Auto-Reload Changed Files.
+    pub fn keep_session_for_reload_conflict(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let display_name = self.pending_reload_conflicts.front().and_then(|conflict| {
+            self.editor
+                .read(cx)
+                .documents
+                .iter()
+                .find(|d| d.id == conflict.doc_id)
+                .map(Document::display_title)
+        });
+        let msg = match display_name {
+            Some(name) => format!("Kept unsaved session for {name} (auto-reload disabled)"),
+            None => "Kept unsaved session (auto-reload disabled)".to_owned(),
+        };
+        self.disable_auto_reload_for_kept_session(msg, cx);
+        self.focus_editor(window, cx);
     }
 
     pub fn toggle_check_updates_on_startup(&mut self, cx: &mut Context<Self>) {
@@ -1674,6 +2031,77 @@ impl OxideWorkspace {
             "Check for updates on startup disabled"
         });
         self.run_autosave_pass(true, cx);
+    }
+
+    /// Registers OxidePad under per-user Windows file associations for every supported
+    /// syntax group (using matching icons from `plugins/icons/`) and opens Windows Default Apps.
+    pub fn register_default_file_handler(&mut self, cx: &mut Context<Self>) {
+        let exe_path = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(err) => {
+                self.set_status_notice(format!("Default handler setup failed: {err}"));
+                cx.notify();
+                return;
+            }
+        };
+        let groups = self
+            .editor
+            .read(cx)
+            .syntax_registry
+            .supported_file_type_groups();
+        let icon_dirs = self.locate_icon_search_dirs();
+
+        self.set_status_notice("Registering supported file types...");
+        cx.notify();
+
+        cx.spawn(async move |weak_ws, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    register_as_windows_default_handler(&exe_path, &groups, &icon_dirs)
+                })
+                .await;
+
+            cx.update(|cx| {
+                let _ = weak_ws.update(cx, |ws, cx| {
+                    match result {
+                        Ok(count) => ws.set_status_notice(format!(
+                            "Registered {count} file types — finish setting defaults in Windows Settings"
+                        )),
+                        Err(err) => ws.set_status_notice(format!(
+                            "Default handler setup failed: {err}"
+                        )),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Returns icon search directories in priority order (user overrides in `%LOCALAPPDATA%`
+    /// first, then bundled `<exe_dir>/plugins/icons`), resolved to absolute paths for registry use.
+    fn locate_icon_search_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for raw_dir in [
+            self.session_store.user_plugins_icons_dir(),
+            locate_bundled_plugin_subdir("icons"),
+        ] {
+            if raw_dir.as_os_str().is_empty() {
+                continue;
+            }
+            let abs_dir = if raw_dir.is_absolute() {
+                raw_dir
+            } else if let Ok(cwd) = std::env::current_dir() {
+                cwd.join(raw_dir)
+            } else {
+                continue;
+            };
+            if !dirs.iter().any(|existing| paths_match(existing, &abs_dir)) {
+                dirs.push(abs_dir);
+            }
+        }
+        dirs
     }
 
     pub fn dismiss_update_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1712,7 +2140,7 @@ impl OxideWorkspace {
                 Ok(prepared) => {
                     ws.update_prompt = Some(UpdatePromptState::Installing(info.clone()));
                     ws.set_status_notice(format!("Installing update v{}...", info.latest_version));
-                    ws.run_autosave_pass(false, cx);
+                    ws.prepare_for_app_close(cx);
                     let notes_dest = ws.session_store.pending_update_notes_path();
                     match prepared.launch_installer(Some(notes_dest.as_path())) {
                         Ok(()) => {
@@ -2084,6 +2512,10 @@ impl OxideWorkspace {
             self.cancel_close_confirmation(window, cx);
             return;
         }
+        if !self.pending_reload_conflicts.is_empty() {
+            self.keep_session_for_reload_conflict(window, cx);
+            return;
+        }
         if self.renaming_tab_index.is_some() {
             self.cancel_rename_tab(window, cx);
             return;
@@ -2380,6 +2812,29 @@ impl Render for OxideWorkspace {
                 .map(Document::display_title)
         });
 
+        let pending_reload_conflict = if pending_close_title.is_none()
+            && self.update_prompt.is_none()
+            && settings.auto_reload_changed_files
+        {
+            self.prune_stale_reload_conflicts(cx);
+            self.pending_reload_conflicts.front().and_then(|conflict| {
+                let title = self
+                    .editor
+                    .read(cx)
+                    .documents
+                    .iter()
+                    .find(|d| d.id == conflict.doc_id)
+                    .map(Document::display_title)?;
+                Some((
+                    title,
+                    self.pending_reload_conflicts.len(),
+                    conflict.error_message.clone(),
+                ))
+            })
+        } else {
+            None
+        };
+
         let tab_pos = settings.tab_position;
         let horizontal_scroll_state = self.horizontal_tab_scroll_state.with_live_edges(
             f32::from(self.horizontal_tab_scroll.offset().x),
@@ -2475,6 +2930,9 @@ impl Render for OxideWorkspace {
             .on_action(cx.listener(|ws, _: &ToggleCheckUpdatesOnStartup, _window, cx| {
                 ws.toggle_check_updates_on_startup(cx);
             }))
+            .on_action(cx.listener(|ws, _: &SetDefaultFileHandler, _window, cx| {
+                ws.register_default_file_handler(cx);
+            }))
             .on_action(cx.listener(|ws, _: &ReloadPlugins, _window, cx| {
                 ws.reload_all_plugins(cx);
             }))
@@ -2512,7 +2970,7 @@ impl Render for OxideWorkspace {
                 ws.find_previous(window, cx);
             }))
             .on_action(cx.listener(|ws, _: &QuitApp, _window, cx| {
-                ws.run_autosave_pass(false, cx);
+                ws.prepare_for_app_close(cx);
                 cx.quit();
             }))
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
@@ -2682,6 +3140,18 @@ impl Render for OxideWorkspace {
             .when(self.show_about, |root| {
                 root.child(render_about_modal(palette, cx))
             })
+            .when_some(
+                pending_reload_conflict,
+                |root, (title, queued_count, error_message)| {
+                    root.child(render_reload_conflict_modal(
+                        &title,
+                        queued_count,
+                        error_message.as_deref(),
+                        palette,
+                        cx,
+                    ))
+                },
+            )
             .when_some(pending_close_title, |root, title| {
                 root.child(render_close_confirm_modal(&title, palette, cx))
             })

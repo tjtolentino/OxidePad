@@ -203,6 +203,50 @@ pub fn normalize_startup_untitled(
     false
 }
 
+/// Returns `true` when `path` refers to `oxidepad.log` (either the active status log path
+/// or any file named `oxidepad.log`).
+pub fn is_status_log_path(path: &Path, status_log_path: &Path) -> bool {
+    paths_match(path, status_log_path)
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(crate::storage::STATUS_LOG_FILENAME))
+}
+
+/// Removes any documents backed by `oxidepad.log`, adjusts `active_index` to keep the same
+/// tab active when possible, and returns the removed document IDs.
+pub fn strip_status_log_documents(
+    documents: &mut Vec<Document>,
+    active_index: &mut usize,
+    status_log_path: &Path,
+) -> Vec<String> {
+    let mut removed_ids = Vec::new();
+    let mut new_active = *active_index;
+    let mut original_idx = 0usize;
+
+    documents.retain(|doc| {
+        let is_log = doc
+            .file_path
+            .as_deref()
+            .is_some_and(|p| is_status_log_path(p, status_log_path));
+        if is_log {
+            removed_ids.push(doc.id.clone());
+            if original_idx < *active_index {
+                new_active = new_active.saturating_sub(1);
+            }
+        }
+        original_idx += 1;
+        !is_log
+    });
+
+    *active_index = if documents.is_empty() {
+        0
+    } else {
+        new_active.min(documents.len() - 1)
+    };
+    removed_ids
+}
+
 pub fn paths_match(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
         a.to_string_lossy()
@@ -261,6 +305,10 @@ impl SessionStore {
         self.root_dir.join("plugins").join("themes")
     }
 
+    pub fn user_plugins_icons_dir(&self) -> PathBuf {
+        self.root_dir.join("plugins").join("icons")
+    }
+
     pub fn manifest_path(&self) -> PathBuf {
         self.root_dir.join("session.json")
     }
@@ -300,6 +348,7 @@ impl SessionStore {
         fs::create_dir_all(self.autosave_dir())?;
         fs::create_dir_all(self.user_plugins_syntax_dir())?;
         fs::create_dir_all(self.user_plugins_themes_dir())?;
+        fs::create_dir_all(self.user_plugins_icons_dir())?;
         restrict_dir_permissions(&self.root_dir);
         restrict_dir_permissions(&self.autosave_dir());
         Ok(())
@@ -783,6 +832,23 @@ pub enum ExternalFileChange {
 pub fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
     let meta = fs::metadata(path).ok()?;
     meta.is_file().then(|| (meta.len(), meta.modified().ok()))
+}
+
+/// Reads a regular (non-symlink) UTF-8 file bounded by `MAX_DOCUMENT_FILE_BYTES`
+/// and returns its text alongside the post-read disk fingerprint.
+pub fn read_regular_file_with_fingerprint(
+    path: &Path,
+) -> anyhow::Result<(String, Option<FileFingerprint>)> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect '{}'", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        anyhow::bail!("'{}' is not a regular file", path.display());
+    }
+    let fallback_fp = Some((meta.len(), meta.modified().ok()));
+    let text = read_file_to_string_limited(path, MAX_DOCUMENT_FILE_BYTES)?;
+    // Re-capture fingerprint after reading so subsequent watch checks align with loaded text.
+    let post_read_fp = file_fingerprint(path).or(fallback_fp);
+    Ok((text, post_read_fp))
 }
 
 /// Checks whether `path` changed or disappeared on disk compared to `expected_fp`.
