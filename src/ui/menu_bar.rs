@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, Context, ElementId, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px, svg,
+    Pixels, SharedString, Size, StatefulInteractiveElement, Styled, div, px, svg,
 };
 
 use crate::editor::IndentStyle;
@@ -583,6 +583,7 @@ fn build_help_menu_items(
 
 pub struct SubmenuFlyoutProps<'a> {
     pub submenu: ActiveSubmenu,
+    pub viewport_size: Size<Pixels>,
     pub settings: &'a AppSettings,
     pub active_indent_style: IndentStyle,
     pub active_indent_spaces: usize,
@@ -601,6 +602,7 @@ pub fn render_active_submenu(
 ) -> impl IntoElement {
     let SubmenuFlyoutProps {
         submenu,
+        viewport_size,
         settings,
         active_indent_style,
         active_indent_spaces,
@@ -612,41 +614,41 @@ pub fn render_active_submenu(
         palette,
     } = props;
 
-    let (top_px, left_px, width_px, items) = match submenu {
+    let (raw_top, raw_left, raw_width, items) = match submenu {
         ActiveSubmenu::RecentFiles => (
-            px(88.0),
-            px(276.0),
-            px(292.0),
+            88.0_f32,
+            276.0_f32,
+            292.0_f32,
             build_recent_files_submenu_items(recent_files, palette, cx),
         ),
         ActiveSubmenu::TabPosition => (
-            px(96.0),
-            px(350.0),
-            px(214.0),
+            96.0_f32,
+            350.0_f32,
+            214.0_f32,
             build_tab_position_submenu_items(settings, palette, cx),
         ),
         ActiveSubmenu::Themes => (
-            px(124.0),
-            px(350.0),
-            px(224.0),
+            124.0_f32,
+            350.0_f32,
+            224.0_f32,
             build_themes_submenu_items(themes, resolved_theme_id, palette, cx),
         ),
         ActiveSubmenu::FontFamily => (
-            px(152.0),
-            px(350.0),
-            px(244.0),
+            152.0_f32,
+            350.0_f32,
+            244.0_f32,
             build_font_family_submenu_items(settings, preferred_fonts, other_fonts, palette, cx),
         ),
         ActiveSubmenu::FontSize => (
-            px(180.0),
-            px(350.0),
-            px(214.0),
+            180.0_f32,
+            350.0_f32,
+            214.0_f32,
             build_font_size_submenu_items(settings, palette, cx),
         ),
         ActiveSubmenu::Indentation => (
-            px(208.0),
-            px(350.0),
-            px(220.0),
+            208.0_f32,
+            350.0_f32,
+            220.0_f32,
             build_indentation_submenu_items(
                 active_indent_style,
                 active_indent_spaces,
@@ -656,14 +658,25 @@ pub fn render_active_submenu(
         ),
     };
 
+    const SUBMENU_MAX_HEIGHT: f32 = 360.0;
+    const EDGE_MARGIN: f32 = 8.0;
+    let viewport_w = f32::from(viewport_size.width);
+    let viewport_h = f32::from(viewport_size.height);
+    let clamped_width = raw_width.min((viewport_w - EDGE_MARGIN * 2.0).max(160.0));
+    let max_left = (viewport_w - clamped_width - EDGE_MARGIN).max(EDGE_MARGIN);
+    let max_height = SUBMENU_MAX_HEIGHT.min((viewport_h - 48.0).max(120.0));
+    let max_top = (viewport_h - max_height - EDGE_MARGIN).max(32.0);
+    let left_px = px(raw_left.clamp(EDGE_MARGIN, max_left));
+    let top_px = px(raw_top.clamp(32.0, max_top));
+
     div()
         .id("active-flyout-submenu")
         .occlude()
         .absolute()
         .top(top_px)
         .left(left_px)
-        .w(width_px)
-        .max_h(px(360.0))
+        .w(px(clamped_width))
+        .max_h(px(max_height))
         .overflow_scroll()
         .rounded(px(6.0))
         .border_1()

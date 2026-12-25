@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 pub use plugin_loader::{PluginSyntaxManifest, SyntaxRuleSpec, load_plugins_from_dir};
 pub use registry::{FileTypeFilter, SyntaxFileTypeGroup, SyntaxInfo, SyntaxRegistry};
 
-/// Compiled regex DFA size cap (2 MiB) to keep untrusted user syntax plugins bounded.
-const MAX_COMPILED_REGEX_BYTES: usize = 2 * 1024 * 1024;
+/// Compiled regex DFA size cap (256 KiB) to keep untrusted user syntax plugins bounded.
+const MAX_COMPILED_REGEX_BYTES: usize = 256 * 1024;
 /// Lines longer than 8 KiB skip per-token regex scanning to prevent quadratic UI stalls.
 const MAX_HIGHLIGHT_LINE_BYTES: usize = 8 * 1024;
 
@@ -77,8 +77,15 @@ impl CompiledRule {
         } else {
             (false, pattern)
         };
-        let anchored = format!(r"\A(?:{})", body);
-        let regex = RegexBuilder::new(&anchored)
+        // Line-start rules stay anchored with `\A` (evaluated only at byte 0).
+        // General rules stay unanchored so `highlight_line` can cache each rule's next
+        // match across the whole line via `find_at`, avoiding O(L^2 * R) stalls.
+        let compiled_pattern = if line_start_only {
+            format!(r"\A(?:{})", body)
+        } else {
+            format!(r"(?:{})", body)
+        };
+        let regex = RegexBuilder::new(&compiled_pattern)
             .size_limit(MAX_COMPILED_REGEX_BYTES)
             .dfa_size_limit(MAX_COMPILED_REGEX_BYTES)
             .build()?;
@@ -88,6 +95,13 @@ impl CompiledRule {
             line_start_only,
         })
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RuleSearchState {
+    Unsearched,
+    NextMatch { start: usize, end: usize },
+    Exhausted,
 }
 
 #[derive(Debug, Clone)]
@@ -157,7 +171,15 @@ impl SyntaxModule for RegexSyntaxModule {
         } else if !line.contains(start_delim.as_str()) {
             return false;
         }
-        self.highlight_line(line, in_block_comment).1
+        // Span-free O(L) scanner avoids executing all regex rules and allocating Vec<HighlightSpan>
+        // when scanning preceding lines for block-comment state.
+        scan_block_comment_state_only(
+            line,
+            in_block_comment,
+            start_delim,
+            end_delim,
+            &self.line_comments,
+        )
     }
 
     fn highlight_line(&self, line: &str, mut in_block_comment: bool) -> (Vec<HighlightSpan>, bool) {
@@ -193,6 +215,7 @@ impl SyntaxModule for RegexSyntaxModule {
         }
 
         let mut spans: Vec<HighlightSpan> = Vec::new();
+        let mut rule_states = vec![RuleSearchState::Unsearched; self.rules.len()];
         let mut pos = 0usize;
 
         while pos < line.len() {
@@ -239,16 +262,45 @@ impl SyntaxModule for RegexSyntaxModule {
             }
 
             let mut matched_rule: Option<(usize, TokenKind)> = None;
-            for rule in &self.rules {
-                if rule.line_start_only && pos != 0 {
+            for (rule_idx, rule) in self.rules.iter().enumerate() {
+                if rule.line_start_only {
+                    if pos != 0 {
+                        continue;
+                    }
+                    if let Some(m) = rule.regex.find(line)
+                        && m.start() == 0
+                        && m.end() > 0
+                    {
+                        matched_rule = Some((m.end(), rule.kind));
+                        break;
+                    }
                     continue;
                 }
-                if let Some(m) = rule.regex.find(rest)
-                    && m.start() == 0
-                    && m.end() > 0
-                {
-                    matched_rule = Some((m.end(), rule.kind));
-                    break;
+
+                match rule_states[rule_idx] {
+                    RuleSearchState::Exhausted => continue,
+                    RuleSearchState::NextMatch { start, .. } if start > pos => continue,
+                    RuleSearchState::NextMatch { start, end } if start == pos => {
+                        matched_rule = Some((end - start, rule.kind));
+                        break;
+                    }
+                    RuleSearchState::Unsearched | RuleSearchState::NextMatch { .. } => {
+                        match rule.regex.find_at(line, pos) {
+                            Some(m) if m.end() > m.start() => {
+                                rule_states[rule_idx] = RuleSearchState::NextMatch {
+                                    start: m.start(),
+                                    end: m.end(),
+                                };
+                                if m.start() == pos {
+                                    matched_rule = Some((m.end() - pos, rule.kind));
+                                    break;
+                                }
+                            }
+                            _ => {
+                                rule_states[rule_idx] = RuleSearchState::Exhausted;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -277,6 +329,77 @@ impl SyntaxModule for RegexSyntaxModule {
 
         (spans, in_block_comment)
     }
+}
+
+/// Span-free O(L) block-comment state scanner that respects line comments and quoted strings
+/// without executing regex rules or allocating `HighlightSpan` vectors.
+fn scan_block_comment_state_only(
+    line: &str,
+    mut in_block_comment: bool,
+    start_delim: &str,
+    end_delim: &str,
+    line_comments: &[String],
+) -> bool {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    let mut active_quote: Option<u8> = None;
+
+    while pos < bytes.len() {
+        if in_block_comment {
+            let Some(rel) = line[pos..].find(end_delim) else {
+                return true;
+            };
+            pos += rel + end_delim.len();
+            in_block_comment = false;
+            continue;
+        }
+
+        if let Some(quote) = active_quote {
+            let b = bytes[pos];
+            if b == b'\\' && pos + 1 < bytes.len() {
+                // Skip escaped character inside string literal.
+                pos += 1;
+                if let Some(ch) = line[pos..].chars().next() {
+                    pos += ch.len_utf8();
+                }
+                continue;
+            }
+            if b == quote {
+                active_quote = None;
+            }
+            pos += 1;
+            continue;
+        }
+
+        if line[pos..].starts_with(start_delim) {
+            in_block_comment = true;
+            pos += start_delim.len();
+            continue;
+        }
+
+        if line_comments
+            .iter()
+            .any(|lc| !lc.is_empty() && line[pos..].starts_with(lc.as_str()))
+        {
+            // Remainder of line is a line comment, so block-comment state cannot change.
+            return false;
+        }
+
+        let b = bytes[pos];
+        if matches!(b, b'"' | b'\'' | b'`') {
+            active_quote = Some(b);
+            pos += 1;
+            continue;
+        }
+
+        if let Some(ch) = line[pos..].chars().next() {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    in_block_comment
 }
 
 fn fast_scan_block_comment_only(

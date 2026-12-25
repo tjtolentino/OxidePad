@@ -607,3 +607,214 @@ fn reload_from_raw_text_updates_content_clamps_cursor_and_clears_dirty_state() {
     assert_eq!(doc.disk_fingerprint, Some((8, None)));
 }
 
+#[test]
+fn save_undo_edit_never_aliases_revision_or_loses_dirty_state() {
+    let mut doc = Document::from_raw_text(
+        "tab-rev-1",
+        "notes.txt",
+        Some(std::path::PathBuf::from("notes.txt")),
+        "base",
+        "plain",
+    );
+    doc.mark_saved();
+    assert!(!doc.is_dirty());
+
+    // Edit A -> Save
+    doc.set_cursor(doc.len_bytes());
+    doc.insert_text(" A");
+    assert_eq!(doc.text(), "base A");
+    assert!(doc.is_dirty());
+    let rev_a = doc.revision();
+    doc.mark_saved();
+    assert!(!doc.is_dirty());
+
+    // Undo back to "base" -> must be dirty (differs from saved "base A") and monotonic revision.
+    assert!(doc.undo());
+    assert_eq!(doc.text(), "base");
+    assert!(doc.is_dirty());
+    assert!(doc.revision() > rev_a);
+
+    // Edit B (different content) -> must STILL be dirty and never alias saved revision!
+    doc.set_cursor(doc.len_bytes());
+    doc.insert_text(" B");
+    assert_eq!(doc.text(), "base B");
+    assert!(doc.is_dirty());
+    assert!(doc.needs_close_confirmation());
+    assert!(doc.needs_autosave());
+    assert!(doc.revision() > rev_a + 1);
+
+    // Undo + redo to exact saved state restores clean state cleanly.
+    doc.mark_saved();
+    assert!(!doc.is_dirty());
+    doc.insert_text("!");
+    assert!(doc.is_dirty());
+    assert!(doc.undo());
+    assert!(!doc.is_dirty());
+
+    // Toggling line ending stays dirty even if a prior text edit is undone.
+    doc.insert_text("x");
+    doc.toggle_line_ending();
+    assert!(doc.is_dirty());
+    assert!(doc.undo());
+    assert!(doc.is_dirty());
+}
+
+#[test]
+fn ime_replace_and_mark_handles_empty_text_and_reversed_utf16_ranges() {
+    let mut doc = Document::from_raw_text("tab-ime-1", "ime.txt", None, "hello world", "plain");
+    doc.set_cursor(doc.len_bytes()); // head = 11
+
+    // Empty range + empty replacement must clear marked_range without spanning start..head.
+    let inserted = doc.replace_and_mark_byte_range(2..2, "", true);
+    assert_eq!(inserted, 2..2);
+    assert_eq!(doc.marked_range, None);
+    assert_eq!(doc.text(), "hello world");
+
+    // Non-empty replacement sets exact marked_range over inserted UTF-8 bytes.
+    let inserted_ime = doc.replace_and_mark_byte_range(5..5, " 日本語", true);
+    assert_eq!(inserted_ime, 5..15);
+    assert_eq!(doc.marked_range, Some(5..15));
+
+    // Reversed UTF-16 range normalizes start <= end.
+    let reversed = std::ops::Range { start: 5, end: 2 };
+    assert_eq!(doc.utf16_range_to_utf8(&reversed), 2..5);
+}
+
+#[test]
+fn unicode_line_separators_do_not_break_lf_line_boundaries() {
+    let mut doc = Document::from_raw_text(
+        "tab-lf-1",
+        "formfeed.txt",
+        None,
+        "hello\x0Cworld\u{2028}tail\nsecond line",
+        "plain",
+    );
+    assert_eq!(doc.line_count(), 2);
+    assert_eq!(doc.line_text(0), "hello\x0Cworld\u{2028}tail");
+    assert_eq!(doc.line_text(1), "second line");
+
+    // Deleting line 0 must preserve the entire second line intact.
+    doc.set_cursor(0);
+    assert!(doc.delete_selected_lines());
+    assert_eq!(doc.text(), "second line");
+}
+
+#[test]
+fn incremental_word_count_matches_full_recount_across_edits_and_undo() {
+    let mut doc = Document::from_raw_text("tab-wc-1", "wc.txt", None, "hello world", "plain");
+    assert_eq!(doc.word_count(), 2);
+
+    // Splitting a word increases count by 1 ("hel lo world").
+    doc.replace_byte_range(3..3, " ");
+    assert_eq!(doc.word_count(), 3);
+    assert_eq!(doc.text().split_whitespace().count(), 3);
+
+    // Merging two words decreases count by 1 ("hello world").
+    doc.replace_byte_range(3..4, "");
+    assert_eq!(doc.word_count(), 2);
+
+    // Replacing across whitespace boundary ("hello brave new world").
+    doc.replace_byte_range(5..6, " brave new ");
+    assert_eq!(doc.word_count(), 4);
+    assert_eq!(doc.text().split_whitespace().count(), 4);
+
+    // Undo/redo keep word count accurate.
+    assert!(doc.undo());
+    assert_eq!(doc.word_count(), 2);
+    assert!(doc.redo());
+    assert_eq!(doc.word_count(), 4);
+}
+
+#[test]
+fn line_by_line_find_replace_handles_directional_wrap_crlf_queries_and_unicode_expansion() {
+    let mut doc = Document::from_raw_text(
+        "tab-find-1",
+        "find.txt",
+        None,
+        "alpha beta\ngamma ALPHA\na\u{0130} word\nalpha end",
+        "plain",
+    );
+
+    // Line-by-line case-insensitive find_all finds all 3 "alpha" occurrences and skips partial 'İ'.
+    let matches = doc.find_all("alpha", false);
+    assert_eq!(matches.len(), 3);
+    assert!(doc.find_all("ai", false).is_empty());
+
+    // Directional find_next / find_previous wraps around accurately.
+    doc.set_cursor(0);
+    let m1 = doc.find_next("alpha", false).unwrap();
+    assert_eq!(doc.slice_bytes(m1), "alpha");
+    let m2 = doc.find_next("alpha", false).unwrap();
+    assert_eq!(doc.slice_bytes(m2.clone()), "ALPHA");
+    let m3 = doc.find_next("alpha", false).unwrap();
+    assert_eq!(doc.slice_bytes(m3.clone()), "alpha");
+    assert!(m3.start > m2.start);
+    let wrapped = doc.find_next("alpha", false).unwrap();
+    assert_eq!(wrapped.start, 0);
+
+    let prev = doc.find_previous("alpha", false).unwrap();
+    assert_eq!(prev, m3);
+
+    // CRLF multi-line query normalizes cleanly against LF rope.
+    let multi = doc.find_all("beta\r\ngamma", true);
+    assert_eq!(multi.len(), 1);
+    assert_eq!(doc.slice_bytes(multi[0].clone()), "beta\ngamma");
+}
+
+#[test]
+fn bounded_wrap_prefix_and_paste_budget_guard_large_inputs() {
+    let huge_line = "word ".repeat(5_000);
+    let bounded = oxidepad::editor::split_line_for_wrap_max(&huge_line, 40, 5);
+    assert_eq!(bounded.len(), 5);
+
+    let doc = Document::from_raw_text("tab-big-1", "big.txt", None, &huge_line, "plain");
+    let prefix = doc.line_text_prefix(0, 20);
+    assert_eq!(prefix.chars().count(), 20);
+    assert_eq!(prefix, "word word word word ");
+
+    // Paste size budget accepts small text and rejects text exceeding MAX_DOCUMENT_BYTES.
+    assert!(doc.can_accept_replacement(0..0, "small paste"));
+    let oversized = "x".repeat(oxidepad::editor::MAX_DOCUMENT_BYTES);
+    assert!(!doc.can_accept_replacement(0..0, &oversized));
+}
+
+#[test]
+fn url_hardening_sort_trailing_newline_and_ime_bracket_bypass_work_cleanly() {
+    // 1. Unsafe characters and phishing `userinfo@` authorities are rejected.
+    for bad in [
+        "https://trusted.com@evil.com/login",
+        "https://example.com/a\"b",
+        "https://example.com/a'b",
+        "https://example.com/a`b",
+        "https://example.com/a<b",
+        "https://example.com/a>b",
+        r"https://example.com/a\b",
+    ] {
+        assert!(
+            sanitize_openable_url(bad).is_none(),
+            "expected unsafe URL '{bad}' to be rejected"
+        );
+    }
+
+    // 2. Trailing unmatched parentheses trim in linear time without stalling.
+    let noisy = format!("https://example.com/path{}", ")".repeat(4_000));
+    let detected = find_urls_in_line(&noisy);
+    assert_eq!(detected.len(), 1);
+    assert_eq!(detected[0].url, "https://example.com/path");
+
+    // 3. Sorting a document ending with `\n` preserves the trailing newline at the bottom.
+    let mut sort_doc =
+        Document::from_raw_text("tab-sort-nl", "list.txt", None, "cherry\napple\nbanana\n", "plain");
+    assert!(sort_doc.sort_selected_lines());
+    assert_eq!(sort_doc.text(), "apple\nbanana\ncherry\n");
+
+    // 4. Active IME marked_range bypasses bracket auto-close.
+    let mut ime_doc = Document::new_untitled("tab-ime-br", 1);
+    ime_doc.replace_and_mark_byte_range(0..0, "あ", true);
+    ime_doc.insert_typed_text("(");
+    assert_eq!(ime_doc.text(), "(");
+    assert!(ime_doc.marked_range.is_none());
+}
+
+
+

@@ -240,3 +240,97 @@ fn batch_plugin_highlights_comments_labels_variables_and_commands() {
     assert!(complex_spans.iter().any(|s| s.kind == TokenKind::Attribute && &complex[s.range.clone()] == "!COUNT!"));
     assert!(complex_spans.iter().any(|s| s.kind == TokenKind::Operator && &complex[s.range.clone()] == "2>&1"));
 }
+
+#[test]
+fn span_free_block_comment_scanner_respects_strings_line_comments_and_checkpoints() {
+    let mut reg = SyntaxRegistry::new_plain_only();
+    reg.load_plugins_dir(Path::new("plugins/syntax"));
+
+    let source = concat!(
+        "let s = \"/* not a comment\";\n",
+        "// /* also not a block comment\n",
+        "/* real block comment starts\n",
+        "still inside comment\n",
+        "ends here */ let x = 1;\n",
+    );
+    let doc = oxidepad::editor::Document::from_raw_text("tab-1", "test.rs", None, source, "rust");
+
+    // Lines 0..2 should remain outside block comments despite `/*` inside string and `//`.
+    assert!(!reg.advance_document_block_comment_state(&doc, 0, 1, false));
+    assert!(!reg.advance_document_block_comment_state(&doc, 0, 2, false));
+    // Line 2 opens block comment; line 3 stays inside; line 4 closes it.
+    assert!(reg.advance_document_block_comment_state(&doc, 0, 3, false));
+    assert!(reg.advance_document_block_comment_state(&doc, 0, 4, false));
+    assert!(!reg.advance_document_block_comment_state(&doc, 0, 5, false));
+
+    // Checkpointed highlighting matches full highlighting.
+    let state_at_3 = reg.advance_document_block_comment_state(&doc, 0, 3, false);
+    let (spans, states) = reg.highlight_document_lines_from_state(&doc, 3, 5, state_at_3);
+    let full = reg.highlight_document_lines(&doc, 3, 5);
+    assert_eq!(spans, full);
+    assert_eq!(states, vec![true, false]);
+}
+
+#[test]
+fn syntax_plugins_enforce_manifest_caps_prune_overrides_and_stay_linear_on_crafted_lines() {
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Overly many line_comments (> 8) is rejected.
+    fs::write(
+        temp.path().join("too_many_comments.toml"),
+        r#"
+id = "manycomments"
+name = "Many Comments"
+extensions = ["mc"]
+line_comments = ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"]
+"#,
+    )
+    .unwrap();
+
+    // 2. Overlong ID (> 64 bytes) is rejected.
+    let long_id = "a".repeat(70);
+    fs::write(
+        temp.path().join("long_id.toml"),
+        format!("id = \"{long_id}\"\nname = \"Long\"\nextensions = [\"lng\"]\n"),
+    )
+    .unwrap();
+
+    // 3. Attempted override of built-in "plain" is not counted in `load_plugins_dir`.
+    fs::write(
+        temp.path().join("plain_override.toml"),
+        "id = \"plain\"\nname = \"Fake Plain\"\nextensions = [\"txt\"]\n",
+    )
+    .unwrap();
+
+    let mut reg = SyntaxRegistry::new_plain_only();
+    let count = reg.load_plugins_dir(temp.path());
+    assert_eq!(count, 0);
+    assert_eq!(reg.load_warnings.len(), 3);
+
+    // 4. Overriding an existing syntax prunes stale extensions removed by the override.
+    let override_dir = tempfile::tempdir().expect("override tempdir");
+    fs::write(
+        override_dir.path().join("custom_rust.toml"),
+        "id = \"rust\"\nname = \"Rust Override\"\nextensions = [\"rso\"]\n",
+    )
+    .unwrap();
+    reg.load_plugins_dir(Path::new("plugins/syntax"));
+    assert_eq!(reg.detect_syntax_id(Some(Path::new("main.rs"))), "rust");
+    let override_count = reg.load_plugins_dir(override_dir.path());
+    assert_eq!(override_count, 1);
+    assert_eq!(reg.detect_syntax_id(Some(Path::new("main.rso"))), "rust");
+    assert_eq!(reg.detect_syntax_id(Some(Path::new("main.rs"))), "plain");
+
+    // 5. Crafted adversarial lines with repeated unclosed delimiters highlight in linear time.
+    let md = reg.get("markdown").expect("markdown plugin loaded");
+    let adversarial = "[".repeat(8_000);
+    let started = std::time::Instant::now();
+    let (spans, _) = md.highlight_line(&adversarial, false);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "adversarial markdown line should not suffer O(L^2) slowdown"
+    );
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].kind, TokenKind::Plain);
+}
+

@@ -1,15 +1,15 @@
 use std::cell::{Ref, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, Corners, CursorStyle, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
-    InspectorElementId, LayoutId, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent, ShapedLine, SharedString,
-    Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, point,
-    prelude::*, px, relative, size,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, InspectorElementId, LayoutId, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent,
+    ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    div, fill, point, prelude::*, px, relative, size,
 };
 
 use crate::actions::{
@@ -22,7 +22,7 @@ use crate::actions::{
 };
 use crate::editor::{
     Document, UrlSpan, find_urls_in_line, next_available_untitled_number, sanitize_openable_url,
-    split_line_for_wrap,
+    split_line_for_wrap_max,
 };
 use crate::storage::AppSettings;
 use crate::syntax::{HighlightSpan, SyntaxRegistry, TokenKind};
@@ -182,6 +182,19 @@ struct FindMatchCache {
     matches: Vec<Range<usize>>,
 }
 
+const CACHE_OVERSCAN_LINES: usize = 32;
+const BLOCK_COMMENT_CHECKPOINT_STRIDE: usize = 64;
+
+/// Events emitted by [`EditorView`] to [`OxideWorkspace`] so scroll ticks and hover updates
+/// never force a full workspace chrome rebuild.
+#[derive(Debug, Clone)]
+pub enum EditorViewEvent {
+    ContentChanged,
+    SelectionChanged,
+    ContextMenuRequested(Point<Pixels>),
+    StatusNotice(String),
+}
+
 #[derive(Default)]
 struct HighlightCache {
     doc_id: String,
@@ -191,6 +204,9 @@ struct HighlightCache {
     start_line: usize,
     end_line: usize,
     spans: Vec<Vec<HighlightSpan>>,
+    /// Cached block-comment entry state at multiples of `BLOCK_COMMENT_CHECKPOINT_STRIDE`
+    /// plus the last computed window edges.
+    checkpoints: BTreeMap<usize, bool>,
 }
 
 #[derive(Default)]
@@ -200,6 +216,14 @@ struct UrlCache {
     start_line: usize,
     end_line: usize,
     spans: Vec<Vec<UrlSpan>>,
+}
+
+#[derive(Default)]
+struct TabStopCache {
+    font_family: String,
+    font_size_bits: u32,
+    tab_spaces: usize,
+    tab_stop_px: f32,
 }
 
 const SCROLLBAR_TRACK_WIDTH: f32 = 14.0;
@@ -368,10 +392,10 @@ pub struct EditorView {
     pub settings: AppSettings,
     pub find_query: String,
     pub find_case_sensitive: bool,
-    pub pending_context_menu_pos: Option<Point<Pixels>>,
     find_match_cache: RefCell<FindMatchCache>,
     highlight_cache: RefCell<HighlightCache>,
     url_cache: RefCell<UrlCache>,
+    tab_stop_cache: RefCell<TabStopCache>,
     last_bounds: Option<Bounds<Pixels>>,
     last_rows: Vec<RenderedRowHitbox>,
     last_visible_lines: usize,
@@ -419,10 +443,10 @@ impl EditorView {
             settings,
             find_query: String::new(),
             find_case_sensitive: false,
-            pending_context_menu_pos: None,
             find_match_cache: RefCell::new(FindMatchCache::default()),
             highlight_cache: RefCell::new(HighlightCache::default()),
             url_cache: RefCell::new(UrlCache::default()),
+            tab_stop_cache: RefCell::new(TabStopCache::default()),
             last_bounds: None,
             last_rows: Vec::new(),
             last_visible_lines: 24,
@@ -503,48 +527,112 @@ impl EditorView {
 
     fn cached_highlights(&self, start_line: usize, end_line: usize) -> Ref<'_, [Vec<HighlightSpan>]> {
         let doc = self.active_doc();
+        let total = doc.line_count();
+        let req_start = start_line.min(total);
+        let req_end = end_line.min(total).max(req_start);
         {
             let mut cache = self.highlight_cache.borrow_mut();
-            let valid = cache.doc_id == doc.id
+            let same_doc_state = cache.doc_id == doc.id
                 && cache.revision == doc.revision()
                 && cache.syntax_id == doc.syntax_id
-                && cache.syntax_generation == self.syntax_generation
-                && cache.start_line == start_line
-                && cache.end_line == end_line;
-            if !valid {
-                cache.doc_id.clone_from(&doc.id);
-                cache.revision = doc.revision();
-                cache.syntax_id.clone_from(&doc.syntax_id);
-                cache.syntax_generation = self.syntax_generation;
-                cache.start_line = start_line;
-                cache.end_line = end_line;
-                cache.spans = self
+                && cache.syntax_generation == self.syntax_generation;
+
+            let window_hit =
+                same_doc_state && req_start >= cache.start_line && req_end <= cache.end_line;
+
+            if !window_hit {
+                if !same_doc_state {
+                    cache.doc_id.clone_from(&doc.id);
+                    cache.revision = doc.revision();
+                    cache.syntax_id.clone_from(&doc.syntax_id);
+                    cache.syntax_generation = self.syntax_generation;
+                    cache.checkpoints.clear();
+                    cache.checkpoints.insert(0, false);
+                }
+
+                // Overscan ±32 lines so 1-line scroll ticks are pure cache hits with zero work.
+                let win_start = req_start.saturating_sub(CACHE_OVERSCAN_LINES);
+                let win_end = (req_end + CACHE_OVERSCAN_LINES).min(total);
+
+                // Resume block-comment state from the nearest checkpoint <= win_start
+                // (capped to 2,000 lines if jumping far down a huge uncached file).
+                let (cp_line, cp_state) = cache
+                    .checkpoints
+                    .range(..=win_start)
+                    .next_back()
+                    .map(|(&l, &s)| (l, s))
+                    .unwrap_or((0, false));
+                let scan_from = if win_start.saturating_sub(cp_line) > 2_000 {
+                    win_start.saturating_sub(2_000)
+                } else {
+                    cp_line
+                };
+                let start_state = if scan_from == cp_line {
+                    self.syntax_registry
+                        .advance_document_block_comment_state(doc, scan_from, win_start, cp_state)
+                } else {
+                    self.syntax_registry
+                        .advance_document_block_comment_state(doc, scan_from, win_start, false)
+                };
+
+                let (spans, end_states) = self
                     .syntax_registry
-                    .highlight_document_lines(doc, start_line, end_line);
+                    .highlight_document_lines_from_state(doc, win_start, win_end, start_state);
+
+                cache.checkpoints.insert(win_start, start_state);
+                for (offset, &after_state) in end_states.iter().enumerate() {
+                    let next_line = win_start + offset + 1;
+                    if next_line.is_multiple_of(BLOCK_COMMENT_CHECKPOINT_STRIDE)
+                        || next_line == win_end
+                    {
+                        cache.checkpoints.insert(next_line, after_state);
+                    }
+                }
+                cache.start_line = win_start;
+                cache.end_line = win_end;
+                cache.spans = spans;
             }
         }
-        Ref::map(self.highlight_cache.borrow(), |c| c.spans.as_slice())
+        Ref::map(self.highlight_cache.borrow(), |c| {
+            let offset = req_start.saturating_sub(c.start_line);
+            let len = req_end.saturating_sub(req_start);
+            let end = (offset + len).min(c.spans.len());
+            &c.spans[offset.min(end)..end]
+        })
     }
 
     fn cached_urls(&self, start_line: usize, end_line: usize) -> Ref<'_, [Vec<UrlSpan>]> {
         let doc = self.active_doc();
+        let total = doc.line_count();
+        let req_start = start_line.min(total);
+        let req_end = end_line.min(total).max(req_start);
         {
             let mut cache = self.url_cache.borrow_mut();
-            let valid = cache.doc_id == doc.id
-                && cache.revision == doc.revision()
-                && cache.start_line == start_line
-                && cache.end_line == end_line;
-            if !valid {
+            let same_doc_state = cache.doc_id == doc.id && cache.revision == doc.revision();
+            let window_hit =
+                same_doc_state && req_start >= cache.start_line && req_end <= cache.end_line;
+            if !window_hit {
+                let win_start = req_start.saturating_sub(CACHE_OVERSCAN_LINES);
+                let win_end = (req_end + CACHE_OVERSCAN_LINES).min(total);
                 cache.doc_id.clone_from(&doc.id);
                 cache.revision = doc.revision();
-                cache.start_line = start_line;
-                cache.end_line = end_line;
-                cache.spans = (start_line..end_line)
-                    .map(|idx| find_urls_in_line(&doc.line_text(idx)))
+                cache.start_line = win_start;
+                cache.end_line = win_end;
+                cache.spans = (win_start..win_end)
+                    .map(|idx| {
+                        // Cap URL scanning on multi-MB minified lines to avoid regex stalls.
+                        let text = doc.line_text_prefix(idx, 4_096);
+                        find_urls_in_line(&text)
+                    })
                     .collect();
             }
         }
-        Ref::map(self.url_cache.borrow(), |c| c.spans.as_slice())
+        Ref::map(self.url_cache.borrow(), |c| {
+            let offset = req_start.saturating_sub(c.start_line);
+            let len = req_end.saturating_sub(req_start);
+            let end = (offset + len).min(c.spans.len());
+            &c.spans[offset.min(end)..end]
+        })
     }
 
     /// Returns the detected URL directly under `position` using exact pixel bounds
@@ -631,12 +719,14 @@ impl EditorView {
     fn notify_edit(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.ensure_cursor_visible();
         window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(EditorViewEvent::ContentChanged);
         cx.notify();
     }
 
     fn notify_selection(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.ensure_cursor_visible();
         window.notify_text_selection_changed(&self.focus_handle);
+        cx.emit(EditorViewEvent::SelectionChanged);
         cx.notify();
     }
 
@@ -707,11 +797,13 @@ impl EditorView {
         self.hovered_url_active = false;
         self.hovered_url_tooltip = None;
         let offset = self.doc_offset_for_mouse(event.position);
+        let had_marked = self.active_doc().marked_range.is_some();
         if event.modifiers.shift {
             self.active_doc_mut().extend_selection_to(offset);
         } else if event.click_count == 2 {
             let doc = self.active_doc_mut();
-            let start = doc.previous_word_boundary(offset.saturating_add(1));
+            let next_after = doc.next_char_boundary(offset);
+            let start = doc.previous_word_boundary(next_after);
             let end = doc.next_word_boundary(start);
             doc.set_selection(start, end);
         } else if event.click_count >= 3 {
@@ -722,7 +814,12 @@ impl EditorView {
         } else {
             self.active_doc_mut().set_cursor(offset);
         }
+        if had_marked {
+            self.active_doc_mut().marked_range = None;
+            window.notify_text_input_changed(&self.focus_handle);
+        }
         window.notify_text_selection_changed(&self.focus_handle);
+        cx.emit(EditorViewEvent::SelectionChanged);
         cx.notify();
     }
 
@@ -746,8 +843,9 @@ impl EditorView {
         if sel.is_empty() || offset < sel.start || offset > sel.end {
             self.active_doc_mut().set_cursor(offset);
             window.notify_text_selection_changed(&self.focus_handle);
+            cx.emit(EditorViewEvent::SelectionChanged);
         }
-        self.pending_context_menu_pos = Some(event.position);
+        cx.emit(EditorViewEvent::ContextMenuRequested(event.position));
         cx.notify();
     }
 
@@ -796,6 +894,7 @@ impl EditorView {
             let offset = self.doc_offset_for_mouse(event.position);
             self.active_doc_mut().extend_selection_to(offset);
             window.notify_text_selection_changed(&self.focus_handle);
+            cx.emit(EditorViewEvent::SelectionChanged);
             cx.notify();
             return;
         }
@@ -1078,6 +1177,7 @@ impl EditorView {
     fn on_select_all(&mut self, _: &EditorSelectAll, window: &mut Window, cx: &mut Context<Self>) {
         self.active_doc_mut().select_all();
         window.notify_text_selection_changed(&self.focus_handle);
+        cx.emit(EditorViewEvent::SelectionChanged);
         cx.notify();
     }
 
@@ -1107,6 +1207,14 @@ impl EditorView {
 
     fn on_paste(&mut self, _: &EditorPaste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let doc = self.active_doc();
+            let target = doc.marked_range.clone().unwrap_or_else(|| doc.selected_range());
+            if !doc.can_accept_replacement(target, &text) {
+                cx.emit(EditorViewEvent::StatusNotice(
+                    "Paste blocked: exceeds 50 MB document limit".to_owned(),
+                ));
+                return;
+            }
             self.active_doc_mut().insert_text(&text);
             self.notify_edit(window, cx);
         }
@@ -1145,6 +1253,8 @@ impl EditorView {
         }
     }
 }
+
+impl EventEmitter<EditorViewEvent> for EditorView {}
 
 impl Focusable for EditorView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -1245,21 +1355,10 @@ impl EntityInputHandler for EditorView {
             .map(|r| doc.utf16_range_to_utf8(r))
             .or_else(|| doc.marked_range.clone())
             .unwrap_or_else(|| doc.selected_range());
-        let start = target.start;
-        if had_marked {
-            doc.replace_byte_range_without_history(target, new_text);
-        } else {
-            doc.replace_byte_range(target, new_text);
-        }
-        let inserted_end = doc.cursor_offset();
-        if inserted_end > start {
-            doc.marked_range = Some(start..inserted_end);
-        } else {
-            doc.marked_range = None;
-        }
+        let inserted = doc.replace_and_mark_byte_range(target, new_text, !had_marked);
         if let Some(rel_sel_utf16) = new_selected_range_utf16 {
-            let base_utf16 = doc.utf8_to_utf16_offset(start);
-            let max_utf16 = doc.utf8_to_utf16_offset(inserted_end);
+            let base_utf16 = doc.utf8_to_utf16_offset(inserted.start);
+            let max_utf16 = doc.utf8_to_utf16_offset(inserted.end);
             let sel_utf8 = doc.utf16_range_to_utf8(
                 &(base_utf16.saturating_add(rel_sel_utf16.start).min(max_utf16)
                     ..base_utf16.saturating_add(rel_sel_utf16.end).min(max_utf16)),
@@ -1426,61 +1525,92 @@ impl Element for EditorCanvasElement {
         let approx_char_width = (f32::from(font_size) * 0.6).max(6.0);
         let wrap_cols = ((text_area_width / approx_char_width).floor() as usize).max(16);
         let tab_spaces = doc.clamped_indent_spaces();
-        // Measure one tab stop once per frame using digit width, which matches cell width
-        // in monospace fonts and provides consistent visual columns in proportional fonts.
-        let tab_sample = "0".repeat(tab_spaces);
-        let tab_sample_run = TextRun {
-            len: tab_sample.len(),
-            font: base_font.clone(),
-            color: palette.syntax.plain.into(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let measured_tab_w = f32::from(
-            window
-                .text_system()
-                .shape_line(
-                    SharedString::from(tab_sample),
-                    font_size,
-                    &[tab_sample_run],
-                    None,
-                )
-                .width(),
-        );
-        let tab_stop_px = if measured_tab_w.is_finite() && measured_tab_w > 0.0 {
-            measured_tab_w
-        } else {
-            (f32::from(font_size) * 0.6 * tab_spaces as f32).max(1.0)
+        let font_size_bits = f32::from(font_size).to_bits();
+
+        // Reuse cached tab-stop width unless font family, font size, or tab width changed.
+        let tab_stop_px = {
+            let mut cache = view.tab_stop_cache.borrow_mut();
+            if cache.font_family == view.settings.font_family
+                && cache.font_size_bits == font_size_bits
+                && cache.tab_spaces == tab_spaces
+                && cache.tab_stop_px.is_finite()
+                && cache.tab_stop_px > 0.0
+            {
+                cache.tab_stop_px
+            } else {
+                let tab_sample = "0".repeat(tab_spaces);
+                let tab_sample_run = TextRun {
+                    len: tab_sample.len(),
+                    font: base_font.clone(),
+                    color: palette.syntax.plain.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let measured_tab_w = f32::from(
+                    window
+                        .text_system()
+                        .shape_line(
+                            SharedString::from(tab_sample),
+                            font_size,
+                            &[tab_sample_run],
+                            None,
+                        )
+                        .width(),
+                );
+                let resolved = if measured_tab_w.is_finite() && measured_tab_w > 0.0 {
+                    measured_tab_w
+                } else {
+                    (f32::from(font_size) * 0.6 * tab_spaces as f32).max(1.0)
+                };
+                cache.font_family.clone_from(&view.settings.font_family);
+                cache.font_size_bits = font_size_bits;
+                cache.tab_spaces = tab_spaces;
+                cache.tab_stop_px = resolved;
+                resolved
+            }
         };
         let cell_px = tab_stop_px / tab_spaces as f32;
         let min_tab_advance_px = (cell_px * 0.25).max(0.25);
 
+        // Bound per-line character materialization to what can actually fit in the viewport
+        // so megabyte-long minified lines never stall prepaint or text shaping.
+        let max_rows_needed = visible_capacity + 1;
+        let max_line_chars = if view.settings.word_wrap {
+            wrap_cols
+                .saturating_mul(max_rows_needed.saturating_add(1))
+                .saturating_add(64)
+        } else {
+            wrap_cols.saturating_add(64).max(128)
+        };
+
         let visible_lines: Vec<String> = (start_line..max_logical_end)
-            .map(|idx| doc.line_text(idx))
+            .map(|idx| doc.line_text_prefix(idx, max_line_chars))
             .collect();
 
         let mut segments: Vec<VisualSegment> = Vec::with_capacity(visible_capacity + 2);
         'outer: for line_idx in start_line..max_logical_end {
             let line_range = doc.line_byte_range(line_idx);
             let line_str = &visible_lines[line_idx - start_line];
-            if !view.settings.word_wrap
-                || line_str.len() <= wrap_cols
-                || line_str.chars().count() <= wrap_cols
-            {
+            let remaining_rows = max_rows_needed.saturating_sub(segments.len());
+            if remaining_rows == 0 {
+                break;
+            }
+            if !view.settings.word_wrap || line_str.len() <= wrap_cols {
                 segments.push(VisualSegment {
                     line_idx,
                     is_first_segment: true,
                     doc_byte_start: line_range.start,
                     line_local_range: 0..line_str.len(),
                 });
-                if segments.len() > visible_capacity {
+                if segments.len() >= max_rows_needed {
                     break;
                 }
             } else {
-                for (seg_idx, local_range) in split_line_for_wrap(line_str, wrap_cols)
-                    .into_iter()
-                    .enumerate()
+                for (seg_idx, local_range) in
+                    split_line_for_wrap_max(line_str, wrap_cols, remaining_rows)
+                        .into_iter()
+                        .enumerate()
                 {
                     segments.push(VisualSegment {
                         line_idx,
@@ -1488,7 +1618,7 @@ impl Element for EditorCanvasElement {
                         doc_byte_start: line_range.start + local_range.start,
                         line_local_range: local_range,
                     });
-                    if segments.len() > visible_capacity {
+                    if segments.len() >= max_rows_needed {
                         break 'outer;
                     }
                 }
@@ -1519,11 +1649,15 @@ impl Element for EditorCanvasElement {
             let mut chunks = Vec::new();
             let mut pen_x = 0.0f32;
             let mut rel_offset = 0usize;
+            let max_visible_x = text_area_width + 96.0;
 
             for (chunk_idx, piece) in raw_slice.split('\t').enumerate() {
                 if chunk_idx > 0 {
                     pen_x = next_tab_stop_px(pen_x, tab_stop_px, min_tab_advance_px);
                     rel_offset += 1; // Skip the `\t` byte in `raw_slice`.
+                }
+                if !view.settings.word_wrap && pen_x > max_visible_x {
+                    break;
                 }
                 let rel_start = rel_offset;
                 let rel_end = rel_start + piece.len();
@@ -1662,7 +1796,8 @@ impl Element for EditorCanvasElement {
                 }
             }
 
-            let is_last_seg_of_line = seg.line_local_range.end == full_line.len();
+            let full_line_byte_len = doc.line_byte_range(seg.line_idx).len();
+            let is_last_seg_of_line = seg.line_local_range.end >= full_line_byte_len;
             let selection_quad = if !selected_range.is_empty()
                 && selected_range.end > seg.doc_byte_start
                 && selected_range.start <= seg_doc_end
@@ -1794,7 +1929,7 @@ impl Element for EditorCanvasElement {
         }
 
         let mut hitboxes = Vec::with_capacity(prepaint.rows.len());
-        for row in &mut prepaint.rows {
+        for mut row in prepaint.rows.drain(..) {
             if let Some(active_bg) = row.active_bg.take() {
                 window.paint_quad(active_bg);
             }
@@ -1820,7 +1955,7 @@ impl Element for EditorCanvasElement {
             {
                 window.paint_quad(cursor_q);
             }
-            hitboxes.push(row.hitbox.clone());
+            hitboxes.push(row.hitbox);
         }
 
         if let Some(border) = prepaint.gutter_border.take() {

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -11,11 +12,32 @@ pub const GITHUB_CHECKSUM_FILE_URL: &str =
     "https://raw.githubusercontent.com/tjtolentino/OxidePad/main/oxidepad.exe.sha256";
 
 /// Parsed metadata from `oxidepad.exe.sha256`.
+/// Supports both single-entry legacy manifests and multi-binary manifests
+/// (e.g. `oxidepad.exe` + `updateoxidepad.exe`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedChecksum {
     pub version: Option<String>,
+    /// Primary SHA-256 digest (for `oxidepad.exe`, or the sole entry in a bare/legacy manifest).
     pub sha256: String,
     pub filename: Option<String>,
+    /// Per-file SHA-256 digests keyed by lowercase filename.
+    pub file_hashes: BTreeMap<String, String>,
+}
+
+impl ExpectedChecksum {
+    /// Looks up the expected SHA-256 digest for `filename` (case-insensitive).
+    /// Falls back to the primary unnamed hash only when `filename` is `oxidepad.exe` and
+    /// the manifest contained a bare/unnamed hash entry.
+    pub fn hash_for(&self, filename: &str) -> Option<&str> {
+        let key = filename.trim().to_ascii_lowercase();
+        if let Some(exact) = self.file_hashes.get(&key) {
+            return Some(exact.as_str());
+        }
+        if self.file_hashes.is_empty() && key == "oxidepad.exe" {
+            return Some(self.sha256.as_str());
+        }
+        None
+    }
 }
 
 /// Validates and normalizes a 64-character SHA-256 hexadecimal string into uppercase ASCII.
@@ -39,8 +61,11 @@ pub fn normalize_sha256_hex(raw: &str) -> Result<String> {
 pub fn parse_sha256_manifest(raw: &str) -> Result<ExpectedChecksum> {
     let content = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut version: Option<String> = None;
-    let mut sha256: Option<String> = None;
-    let mut filename: Option<String> = None;
+    let mut kv_sha256: Option<String> = None;
+    let mut kv_filename: Option<String> = None;
+    let mut bare_sha256: Option<String> = None;
+    let mut file_hashes: BTreeMap<String, String> = BTreeMap::new();
+    let mut first_filename: Option<String> = None;
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -55,6 +80,11 @@ pub fn parse_sha256_manifest(raw: &str) -> Result<ExpectedChecksum> {
             {
                 let v = normalize_display_version(rest);
                 if !v.is_empty() {
+                    if let Some(existing) = version.as_deref()
+                        && !existing.eq_ignore_ascii_case(&v)
+                    {
+                        bail!("conflicting version entries in oxidepad.exe.sha256");
+                    }
                     version = Some(v);
                 }
             }
@@ -66,6 +96,11 @@ pub fn parse_sha256_manifest(raw: &str) -> Result<ExpectedChecksum> {
         {
             let v = normalize_display_version(rest);
             if !v.is_empty() {
+                if let Some(existing) = version.as_deref()
+                    && !existing.eq_ignore_ascii_case(&v)
+                {
+                    bail!("conflicting version entries in oxidepad.exe.sha256");
+                }
                 version = Some(v);
             }
             continue;
@@ -74,7 +109,13 @@ pub fn parse_sha256_manifest(raw: &str) -> Result<ExpectedChecksum> {
         if let Some(rest) = strip_ascii_prefix_ignore_case(line, "sha256=")
             .or_else(|| strip_ascii_prefix_ignore_case(line, "sha256:"))
         {
-            sha256 = Some(normalize_sha256_hex(rest)?);
+            let normalized = normalize_sha256_hex(rest)?;
+            if let Some(existing) = kv_sha256.as_deref()
+                && existing != normalized
+            {
+                bail!("conflicting sha256 entries in oxidepad.exe.sha256");
+            }
+            kv_sha256 = Some(normalized);
             continue;
         }
 
@@ -83,7 +124,7 @@ pub fn parse_sha256_manifest(raw: &str) -> Result<ExpectedChecksum> {
         {
             let f = rest.trim();
             if !f.is_empty() {
-                filename = Some(f.to_owned());
+                kv_filename = Some(f.to_owned());
             }
             continue;
         }
@@ -93,21 +134,74 @@ pub fn parse_sha256_manifest(raw: &str) -> Result<ExpectedChecksum> {
         if let Some(first) = parts.next()
             && let Ok(normalized) = normalize_sha256_hex(first)
         {
-            sha256 = Some(normalized);
             if let Some(file_token) = parts.next() {
                 let cleaned = file_token.trim_start_matches('*');
                 if !cleaned.is_empty() {
-                    filename = Some(cleaned.to_owned());
+                    let key = cleaned.to_ascii_lowercase();
+                    if let Some(existing) = file_hashes.get(&key)
+                        && existing != &normalized
+                    {
+                        bail!("conflicting SHA-256 entries for '{cleaned}' in oxidepad.exe.sha256");
+                    }
+                    if first_filename.is_none() {
+                        first_filename = Some(cleaned.to_owned());
+                    }
+                    file_hashes.insert(key, normalized);
+                    continue;
                 }
             }
+            if let Some(existing) = bare_sha256.as_deref()
+                && existing != normalized
+            {
+                bail!("conflicting unnamed SHA-256 entries in oxidepad.exe.sha256");
+            }
+            bare_sha256 = Some(normalized);
         }
     }
 
-    let sha256 = sha256.context("oxidepad.exe.sha256 did not contain a valid SHA-256 hash")?;
+    if let Some(hash) = kv_sha256 {
+        if let Some(file) = kv_filename.clone() {
+            let key = file.to_ascii_lowercase();
+            if let Some(existing) = file_hashes.get(&key)
+                && existing != &hash
+            {
+                bail!("conflicting SHA-256 entries for '{file}' in oxidepad.exe.sha256");
+            }
+            if first_filename.is_none() {
+                first_filename = Some(file);
+            }
+            file_hashes.insert(key, hash);
+        } else {
+            if let Some(existing) = bare_sha256.as_deref()
+                && existing != hash
+            {
+                bail!("conflicting unnamed SHA-256 entries in oxidepad.exe.sha256");
+            }
+            bare_sha256 = Some(hash);
+        }
+    }
+
+    let (primary_sha256, primary_filename) = if let Some(exe_hash) = file_hashes.get("oxidepad.exe")
+    {
+        (exe_hash.clone(), Some("oxidepad.exe".to_owned()))
+    } else if let Some(first_name) = first_filename {
+        let key = first_name.to_ascii_lowercase();
+        let hash = file_hashes
+            .get(&key)
+            .cloned()
+            .context("oxidepad.exe.sha256 did not contain a valid SHA-256 hash")?;
+        (hash, Some(first_name))
+    } else if let Some(hash) = bare_sha256 {
+        (hash, kv_filename)
+    } else {
+        bail!("oxidepad.exe.sha256 did not contain a valid SHA-256 hash");
+    };
+
     Ok(ExpectedChecksum {
         version,
-        sha256,
-        filename,
+        sha256: primary_sha256,
+        filename: primary_filename,
+        file_hashes,
     })
 }
 
@@ -195,12 +289,11 @@ impl Sha256 {
             }
         }
 
-        while input.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&input[..64]);
-            self.compress(&block);
-            input = &input[64..];
+        let (chunks, remainder) = input.as_chunks::<64>();
+        for block in chunks {
+            self.compress(block);
         }
+        input = remainder;
 
         if !input.is_empty() {
             self.buffer[..input.len()].copy_from_slice(input);
@@ -293,22 +386,32 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(bool, Stri
     Ok((is_match, actual))
 }
 
-/// Formats the canonical contents of `oxidepad.exe.sha256`.
+/// Formats the canonical contents of `oxidepad.exe.sha256` for a single file.
 pub fn format_sha256_manifest(version: &str, filename: &str, sha256_hex: &str) -> Result<String> {
-    let normalized_hash = normalize_sha256_hex(sha256_hex)?;
-    let normalized_version = normalize_display_version(version);
-    Ok(format!(
-        "# OxidePad SHA-256 Checksum\n# Version: {normalized_version}\n{normalized_hash}  {filename}\n"
-    ))
+    format_multi_sha256_manifest(version, &[(filename, sha256_hex)])
 }
 
-fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    if input.len() < prefix.len() {
-        return None;
+/// Formats `oxidepad.exe.sha256` containing one or more `(filename, sha256_hex)` entries.
+pub fn format_multi_sha256_manifest(version: &str, entries: &[(&str, &str)]) -> Result<String> {
+    if entries.is_empty() {
+        bail!("checksum manifest must include at least one file entry");
     }
-    let (head, tail) = input.split_at(prefix.len());
-    if head.eq_ignore_ascii_case(prefix) {
-        Some(tail.trim())
+    let normalized_version = normalize_display_version(version);
+    let mut out = format!("# OxidePad SHA-256 Checksum\n# Version: {normalized_version}\n");
+    for &(filename, sha256_hex) in entries {
+        let normalized_hash = normalize_sha256_hex(sha256_hex)?;
+        out.push_str(&format!("{normalized_hash}  {filename}\n"));
+    }
+    Ok(out)
+}
+
+/// Byte-safe ASCII case-insensitive prefix stripper (never panics on multi-byte UTF-8 input).
+fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    debug_assert!(prefix.is_ascii());
+    let head = input.as_bytes().get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix.as_bytes()) {
+        // Safe to slice because `prefix` is pure ASCII and matched byte-for-byte.
+        Some(input[prefix.len()..].trim())
     } else {
         None
     }

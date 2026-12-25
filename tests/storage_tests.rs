@@ -9,7 +9,8 @@ use oxidepad::storage::{
     current_local_timestamp, file_fingerprint, format_unix_timestamp_utc,
     inspect_external_file_change, is_status_log_path, normalize_startup_untitled,
     read_regular_file_with_fingerprint, record_recent_file, resolve_icon_location_for_group,
-    sanitize_extension, sanitize_icon_stem, sanitize_prog_id_suffix, strip_status_log_documents,
+    sanitize_display_name, sanitize_extension, sanitize_icon_stem, sanitize_prog_id_suffix,
+    strip_status_log_documents,
 };
 use oxidepad::syntax::{SyntaxFileTypeGroup, SyntaxRegistry};
 
@@ -840,3 +841,375 @@ fn windows_file_association_plan_sanitizes_inputs_assigns_plugin_icons_and_regis
             && w.value_data == "OxidePad.rust"
     }));
 }
+
+#[test]
+fn multi_instance_sessions_isolate_live_windows_and_recover_crashed_secondary_tabs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_root = dir.path().join("OxidePad");
+    let reg = SyntaxRegistry::new_plain_only();
+
+    // 1. Primary instance acquires the primary lock and saves its own tab + settings.
+    let primary = SessionStore::acquire_instance_slot(app_root.clone()).expect("primary lock");
+    assert!(!primary.is_secondary_instance());
+    assert_eq!(primary.session_dir(), primary.root_dir());
+
+    let primary_settings = AppSettings {
+        theme_id: "nord".to_owned(),
+        ..AppSettings::default()
+    };
+    let mut primary_doc = Document::new_untitled("tab-1", 1);
+    primary_doc.insert_text("primary scratch note");
+    let mut primary_docs = vec![primary_doc];
+    primary
+        .perform_autosave(&primary_settings, &mut primary_docs, 0, 2, &[])
+        .unwrap();
+
+    // 2. Concurrent secondary instance acquires isolated `sessions/instance-1` slot,
+    //    inherits primary settings read-only, and saves its own tab without clobbering primary.
+    let secondary = SessionStore::acquire_instance_slot(app_root.clone()).expect("secondary lock");
+    assert!(secondary.is_secondary_instance());
+    assert_ne!(secondary.session_dir(), primary.session_dir());
+
+    let inherited = secondary
+        .load_session_with_report(&reg)
+        .expect("fresh secondary inherits settings");
+    assert_eq!(inherited.manifest.settings.theme_id, "nord");
+    assert!(inherited.tabs.is_empty());
+
+    let mut secondary_doc = Document::new_untitled("tab-1", 1);
+    secondary_doc.insert_text("secondary crashed draft");
+    let mut secondary_docs = vec![secondary_doc];
+    secondary
+        .perform_autosave(&inherited.manifest.settings, &mut secondary_docs, 0, 2, &[])
+        .unwrap();
+
+    // Primary buffer and manifest remain completely intact (never pruned by secondary).
+    assert_eq!(
+        fs::read_to_string(primary.autosave_dir().join("tab-1.buffer")).unwrap(),
+        "primary scratch note"
+    );
+
+    // 3. While secondary is STILL LIVE (lock held), restarting primary skips the live secondary slot.
+    drop(primary);
+    let primary_restarted =
+        SessionStore::acquire_instance_slot(app_root.clone()).expect("re-acquire primary");
+    let loaded_while_live = primary_restarted
+        .load_session_with_report(&reg)
+        .expect("primary loads");
+    assert_eq!(loaded_while_live.tabs.len(), 1);
+    assert_eq!(loaded_while_live.tabs[0].document.text(), "primary scratch note");
+    assert!(loaded_while_live.recovered_secondary_slots.is_empty());
+
+    // 4. Simulate secondary crash (drop lock while its dirty session remains on disk).
+    //    Next primary startup automatically recovers and merges secondary's unsaved tab!
+    let secondary_slot_dir = secondary.session_dir().to_path_buf();
+    drop(secondary);
+    drop(primary_restarted);
+
+    let primary_after_crash =
+        SessionStore::acquire_instance_slot(app_root.clone()).expect("primary after crash");
+    let recovered = primary_after_crash
+        .load_session_with_report(&reg)
+        .expect("primary recovers crashed secondary");
+    assert!(recovered.recovered_from_incident);
+    assert_eq!(recovered.tabs.len(), 2);
+    assert_eq!(recovered.tabs[0].document.text(), "primary scratch note");
+    assert_eq!(recovered.tabs[1].document.text(), "secondary crashed draft");
+    assert_ne!(recovered.tabs[0].document.id, recovered.tabs[1].document.id);
+    assert_eq!(recovered.recovered_secondary_slots, vec![secondary_slot_dir.clone()]);
+
+    // Flush merged session, then clean up recovered secondary slot.
+    let mut merged_docs: Vec<Document> = recovered.tabs.into_iter().map(|t| t.document).collect();
+    primary_after_crash
+        .perform_autosave(&recovered.manifest.settings, &mut merged_docs, 0, 3, &[])
+        .unwrap();
+    primary_after_crash.cleanup_recovered_secondary_slots(&recovered.recovered_secondary_slots);
+    assert!(!secondary_slot_dir.join("session.json").exists());
+
+    // 5. Clean secondary close with only a blank untitled tab cleans up its slot files.
+    let secondary2 = SessionStore::acquire_instance_slot(app_root).expect("secondary2 lock");
+    let mut blank_docs = vec![Document::new_untitled("tab-1", 1)];
+    secondary2
+        .perform_autosave(&AppSettings::default(), &mut blank_docs, 0, 2, &[])
+        .unwrap();
+    assert!(secondary2.manifest_path().exists());
+    secondary2.cleanup_empty_secondary_slot(&blank_docs);
+    assert!(!secondary2.manifest_path().exists());
+}
+
+#[test]
+fn persisted_recovery_fingerprint_prevents_overwriting_external_edits_made_while_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+    let target = dir.path().join("shared.txt");
+    fs::write(&target, "original disk v1").unwrap();
+
+    let mut doc = Document::from_raw_text(
+        "tab-1",
+        "shared.txt",
+        Some(target.clone()),
+        "original disk v1",
+        "plain",
+    );
+    doc.disk_fingerprint = oxidepad::storage::file_fingerprint(&target);
+    doc.mark_saved();
+    doc.insert_text("local unsaved draft ");
+
+    // Flush recovery buffer without overwriting disk file (simulates crash before direct save).
+    let mut docs = vec![doc];
+    let mut cache = None;
+    store
+        .perform_recovery_flush_cached(&AppSettings::default(), &mut docs, 0, 2, &[], &mut cache)
+        .unwrap();
+
+    // Another editor modifies `shared.txt` while OxidePad is closed.
+    fs::write(&target, "external edit made while oxidepad was closed!").unwrap();
+
+    // On restart, OxidePad restores the dirty buffer with the ORIGINAL persisted disk_fingerprint,
+    // so direct autosave refuses to silently clobber the external edit.
+    let reg = SyntaxRegistry::new_plain_only();
+    let loaded = store.load_session_with_report(&reg).unwrap();
+    let mut restored_docs: Vec<Document> = loaded.tabs.into_iter().map(|t| t.document).collect();
+    assert_eq!(restored_docs.len(), 1);
+    assert!(restored_docs[0].is_dirty());
+
+    let mut autosave_cache = None;
+    let outcome = store
+        .perform_autosave_detailed_cached(
+            &AppSettings::default(),
+            &mut restored_docs,
+            0,
+            2,
+            &[],
+            &mut autosave_cache,
+        )
+        .unwrap();
+    assert_eq!(outcome.direct_saved, 0);
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "external edit made while oxidepad was closed!"
+    );
+}
+
+#[test]
+fn autosave_backs_off_on_readonly_files_and_preserves_recovery_buffer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+    let target = dir.path().join("readonly.txt");
+    fs::write(&target, "locked content").unwrap();
+
+    let mut perms = fs::metadata(&target).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&target, perms).unwrap();
+
+    let mut doc = Document::from_raw_text(
+        "tab-1",
+        "readonly.txt",
+        Some(target.clone()),
+        "locked content",
+        "plain",
+    );
+    doc.disk_fingerprint = oxidepad::storage::file_fingerprint(&target);
+    doc.mark_saved();
+    doc.insert_text("draft ");
+
+    let mut docs = vec![doc];
+    let mut cache = None;
+    let first = store
+        .perform_autosave_detailed_cached(
+            &AppSettings::default(),
+            &mut docs,
+            0,
+            2,
+            &[],
+            &mut cache,
+        )
+        .unwrap();
+    assert_eq!(first.direct_saved, 0);
+    assert_eq!(first.recovery_saved, 1);
+    assert!(store.autosave_dir().join("tab-1.buffer").exists());
+
+    // Second autosave pass at the same revision must back off with zero disk writes.
+    let second = store
+        .perform_autosave_detailed_cached(
+            &AppSettings::default(),
+            &mut docs,
+            0,
+            2,
+            &[],
+            &mut cache,
+        )
+        .unwrap();
+    assert_eq!(second.total_written(), 0);
+
+    // Cleanup read-only flag so tempdir removes cleanly on Windows.
+    let mut writable = fs::metadata(&target).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    fs::set_permissions(&target, writable).unwrap();
+}
+
+#[test]
+fn session_restore_adjusts_active_tab_index_and_status_log_sanitizes_timestamps() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+    store.ensure_dirs().unwrap();
+
+    let real_file = dir.path().join("kept.txt");
+    fs::write(&real_file, "kept content").unwrap();
+
+    // Manifest has an invalid tab-0 before the active real tab at index 1.
+    let manifest_json = serde_json::json!({
+        "settings": AppSettings::default(),
+        "active_tab_index": 1,
+        "next_untitled_index": 3,
+        "tabs": [
+            {
+                "id": "../bad-id",
+                "title": "Bad",
+                "file_path": null,
+                "syntax_id": "plain",
+                "line_ending": "lf",
+                "cursor_offset": 0,
+                "has_unsaved_buffer": false
+            },
+            {
+                "id": "tab-2",
+                "title": "kept.txt",
+                "file_path": real_file,
+                "syntax_id": "plain",
+                "line_ending": "lf",
+                "cursor_offset": 0,
+                "has_unsaved_buffer": false
+            }
+        ],
+        "recent_files": []
+    });
+    fs::write(
+        store.manifest_path(),
+        serde_json::to_vec_pretty(&manifest_json).unwrap(),
+    )
+    .unwrap();
+
+    let reg = SyntaxRegistry::new_plain_only();
+    let loaded = store.load_session_with_report(&reg).unwrap();
+    assert_eq!(loaded.tabs.len(), 1);
+    assert_eq!(loaded.manifest.active_tab_index, 0);
+
+    // StatusLog sanitizes injected newlines in timestamp as well as message.
+    let log_path = dir.path().join("oxidepad.log");
+    let log = StatusLog::new(log_path.clone());
+    log.record_with_timestamp("Hello", "2026-12-25\nINJECTED")
+        .unwrap();
+    let raw = fs::read_to_string(&log_path).unwrap();
+    assert_eq!(raw.lines().count(), 1);
+    assert_eq!(raw.trim(), "[2026-12-25 INJECTED] Hello");
+
+    // Windows path normalization matches `/` vs `\` and `\\?\` verbatim prefixes.
+    #[cfg(windows)]
+    {
+        assert!(oxidepad::storage::paths_match(
+            Path::new(r"\\?\D:\Folder\File.txt"),
+            Path::new("d:/folder/file.txt")
+        ));
+    }
+}
+
+#[test]
+fn background_recovery_task_persists_buffers_and_manifest_with_streaming_rope() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+
+    let mut doc = Document::new_untitled("tab-1", 1);
+    doc.insert_text("background flushed draft\nsecond line");
+    let mut docs = vec![doc];
+
+    let task = store
+        .prepare_background_recovery_task(&AppSettings::default(), &mut docs, 0, 2, &[])
+        .expect("prepare background task");
+    assert_eq!(task.buffers_to_write.len(), 1);
+    assert!(!docs[0].needs_autosave());
+
+    let updated = store
+        .execute_background_recovery_task(task, None)
+        .expect("execute background task");
+    assert!(updated.is_some());
+
+    let reg = SyntaxRegistry::new_plain_only();
+    let loaded = store.load_session_with_report(&reg).expect("reload");
+    assert_eq!(loaded.tabs.len(), 1);
+    assert_eq!(
+        loaded.tabs[0].document.text(),
+        "background flushed draft\nsecond line"
+    );
+}
+
+#[test]
+fn file_associations_harden_names_exe_paths_executable_extensions_and_prog_id_collisions() {
+    // 1. Executable/shell extensions are denylisted.
+    for blocked in ["exe", ".dll", "COM", ".lnk", "msi", "scr", "pif", "cpl", "msc"] {
+        assert!(
+            sanitize_extension(blocked).is_none(),
+            "executable extension '{blocked}' should be denylisted"
+        );
+    }
+
+    // 2. Display name sanitization strips control chars, leading '@', and caps length.
+    assert_eq!(sanitize_display_name("@shell32.dll,-101\r\n"), "shell32.dll,-101");
+    assert_eq!(sanitize_display_name("@@@   "), "Text");
+    assert_eq!(sanitize_display_name(&"A".repeat(120)).len(), 80);
+
+    // 3. Executable paths containing '%' are rejected to prevent Windows Shell expansion.
+    let groups = vec![SyntaxFileTypeGroup {
+        syntax_id: "plain".to_owned(),
+        display_name: "Plain Text".to_owned(),
+        icon_name: "plain".to_owned(),
+        extensions: vec!["txt".to_owned()],
+    }];
+    assert!(build_windows_association_plan(Path::new(r"C:\Apps\%1\oxidepad.exe"), &groups, &[]).is_err());
+
+    // 4. Distinct syntax IDs like c, c++, c# and colliding custom IDs get distinct ProgIDs.
+    let colliding_groups = vec![
+        SyntaxFileTypeGroup {
+            syntax_id: "c".to_owned(),
+            display_name: "C".to_owned(),
+            icon_name: "c".to_owned(),
+            extensions: vec!["c".to_owned()],
+        },
+        SyntaxFileTypeGroup {
+            syntax_id: "c++".to_owned(),
+            display_name: "C++".to_owned(),
+            icon_name: "cpp".to_owned(),
+            extensions: vec!["cpp".to_owned()],
+        },
+        SyntaxFileTypeGroup {
+            syntax_id: "c#".to_owned(),
+            display_name: "@C#\x07".to_owned(),
+            icon_name: "cs".to_owned(),
+            extensions: vec!["cs".to_owned()],
+        },
+        SyntaxFileTypeGroup {
+            syntax_id: "c!".to_owned(),
+            display_name: "C Bang".to_owned(),
+            icon_name: "c".to_owned(),
+            extensions: vec!["cbang".to_owned()],
+        },
+    ];
+    let plan = build_windows_association_plan(
+        Path::new(r"D:\Apps\OxidePad\oxidepad.exe"),
+        &colliding_groups,
+        &[],
+    )
+    .expect("plan builds cleanly");
+    assert!(plan.prog_ids.iter().any(|p| p == "OxidePad.c"));
+    assert!(plan.prog_ids.iter().any(|p| p == "OxidePad.c_plus_plus"));
+    assert!(plan.prog_ids.iter().any(|p| p == "OxidePad.c_sharp"));
+    assert!(plan.prog_ids.iter().any(|p| p == "OxidePad.c_2"));
+    assert!(plan.writes.iter().any(|w| {
+        w.subkey == r"Software\Classes\OxidePad.c_sharp"
+            && w.value_name.is_none()
+            && w.value_data == "C# File (OxidePad)"
+    }));
+}
+
+

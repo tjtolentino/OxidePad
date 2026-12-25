@@ -220,8 +220,8 @@ pub fn validate_https_github_url(url: &str) -> Result<ParsedHttpsUrl> {
     let (host_raw, port) = match authority.rsplit_once(':') {
         Some((h, port_str)) => {
             let parsed_port: u16 = port_str.parse().context("invalid port in URL")?;
-            if parsed_port == 0 {
-                bail!("port 0 is not allowed");
+            if parsed_port != 443 {
+                bail!("only HTTPS port 443 is permitted (got {parsed_port})");
             }
             (h, parsed_port)
         }
@@ -254,11 +254,10 @@ fn is_trusted_github_host(host: &str) -> bool {
         "api.github.com"
             | "github.com"
             | "codeload.github.com"
+            | "raw.githubusercontent.com"
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
-    ) || host
-        .strip_suffix(".githubusercontent.com")
-        .is_some_and(|prefix| !prefix.is_empty() && !prefix.starts_with('.') && !prefix.ends_with('.'))
+    )
 }
 
 #[derive(Debug, Deserialize)]

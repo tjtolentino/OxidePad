@@ -1,16 +1,22 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
+use ropey::Rope;
 use serde::{Deserialize, Serialize};
 
 use crate::editor::{
     DEFAULT_INDENT_SPACES, Document, IndentStyle, LineEnding, MAX_INDENT_SPACES, MIN_INDENT_SPACES,
     normalize_line_endings,
+};
+use crate::storage::os_fs::{
+    InstanceLock, atomic_replace_file, open_regular_file_no_follow, restrict_dir_permissions,
+    restrict_file_permissions,
 };
 use crate::syntax::SyntaxRegistry;
 
@@ -18,6 +24,9 @@ pub const MAX_RECENT_FILES: usize = 15;
 pub const MAX_DOCUMENT_FILE_BYTES: u64 = 50 * 1024 * 1024;
 pub const MAX_SESSION_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RESTORED_TABS: usize = 200;
+const MAX_SECONDARY_INSTANCE_SLOTS: usize = 64;
+const SESSION_LOCK_FILENAME: &str = "session.lock";
+const SECONDARY_SESSIONS_DIRNAME: &str = "sessions";
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -151,6 +160,25 @@ pub struct TabSessionEntry {
     pub indent_spaces: usize,
     pub cursor_offset: usize,
     pub has_unsaved_buffer: bool,
+    #[serde(default)]
+    pub disk_len: Option<u64>,
+    #[serde(default)]
+    pub disk_mtime_nanos: Option<u128>,
+}
+
+/// Detailed result of an autosave pass so the UI can distinguish direct file saves,
+/// private recovery buffer writes, and failed/blocked direct writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AutosaveOutcome {
+    pub direct_saved: usize,
+    pub recovery_saved: usize,
+    pub direct_save_failed: usize,
+}
+
+impl AutosaveOutcome {
+    pub fn total_written(self) -> usize {
+        self.direct_saved + self.recovery_saved
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -249,11 +277,25 @@ pub fn strip_status_log_documents(
 
 pub fn paths_match(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
-        a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
+        normalize_win_path_for_compare(a) == normalize_win_path_for_compare(b)
     } else {
         a == b
     }
+}
+
+fn normalize_win_path_for_compare(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    stripped
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
 }
 
 pub struct RestoredTab {
@@ -261,76 +303,149 @@ pub struct RestoredTab {
 }
 
 /// Result of restoring a persisted session, including whether backup manifests,
-/// missing-file snapshots, or orphan recovery buffers were needed after an incident.
+/// missing-file snapshots, orphan recovery buffers, or crashed secondary instances
+/// were recovered after an incident.
 pub struct LoadedSession {
     pub manifest: SessionManifest,
     pub tabs: Vec<RestoredTab>,
     pub recovered_from_incident: bool,
+    /// Crashed/abandoned secondary instance directories whose tabs were merged into
+    /// this session. Clean them up via [`SessionStore::cleanup_recovered_secondary_slots`]
+    /// only after the merged session has been durably flushed to disk.
+    pub recovered_secondary_slots: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SessionStore {
-    root_dir: PathBuf,
+    /// Shared per-user application root (hosts `plugins/`, `pending_update_notes.md`, `sessions/`).
+    app_root_dir: PathBuf,
+    /// Active instance session directory (`app_root_dir` for primary; `app_root_dir/sessions/instance-<N>` for secondary).
+    session_dir: PathBuf,
+    is_secondary: bool,
+    _instance_lock: Option<Arc<InstanceLock>>,
 }
 
 impl SessionStore {
     pub fn default_app_dir() -> PathBuf {
         dirs::data_local_dir()
             .or_else(dirs::config_dir)
-            .unwrap_or_else(std::env::temp_dir)
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("OxidePad-{}", std::process::id()))
+            })
             .join("OxidePad")
     }
 
+    /// Creates an unlocked `SessionStore` rooted at `root_dir` (used by unit tests and
+    /// internal recovery helpers).
     pub fn new(root_dir: PathBuf) -> Self {
-        Self { root_dir }
+        Self {
+            app_root_dir: root_dir.clone(),
+            session_dir: root_dir,
+            is_secondary: false,
+            _instance_lock: None,
+        }
     }
 
     pub fn with_default_dir() -> Self {
         Self::new(Self::default_app_dir())
     }
 
+    /// Acquires an exclusive OS-locked session slot under `app_root_dir`:
+    /// - First running instance locks `app_root_dir/session.lock` (primary session).
+    /// - Concurrent instances lock `app_root_dir/sessions/instance-<N>/session.lock` so
+    ///   multiple OxidePad windows never clobber each other's `session.json` or `.buffer` files.
+    pub fn acquire_instance_slot(app_root_dir: PathBuf) -> anyhow::Result<Self> {
+        fs::create_dir_all(&app_root_dir)?;
+        restrict_dir_permissions(&app_root_dir);
+
+        let primary_lock_path = app_root_dir.join(SESSION_LOCK_FILENAME);
+        if let Some(lock) = InstanceLock::try_acquire(&primary_lock_path)? {
+            return Ok(Self {
+                session_dir: app_root_dir.clone(),
+                app_root_dir,
+                is_secondary: false,
+                _instance_lock: Some(Arc::new(lock)),
+            });
+        }
+
+        let sessions_root = app_root_dir.join(SECONDARY_SESSIONS_DIRNAME);
+        fs::create_dir_all(&sessions_root)?;
+        restrict_dir_permissions(&sessions_root);
+
+        for slot_idx in 1..=MAX_SECONDARY_INSTANCE_SLOTS {
+            let slot_dir = sessions_root.join(format!("instance-{slot_idx}"));
+            fs::create_dir_all(&slot_dir)?;
+            restrict_dir_permissions(&slot_dir);
+            let slot_lock_path = slot_dir.join(SESSION_LOCK_FILENAME);
+            if let Some(lock) = InstanceLock::try_acquire(&slot_lock_path)? {
+                return Ok(Self {
+                    app_root_dir,
+                    session_dir: slot_dir,
+                    is_secondary: true,
+                    _instance_lock: Some(Arc::new(lock)),
+                });
+            }
+        }
+
+        bail!(
+            "exceeded maximum concurrent OxidePad instances ({MAX_SECONDARY_INSTANCE_SLOTS})"
+        )
+    }
+
+    /// Acquires an exclusive instance slot under the default per-user app data directory,
+    /// falling back to a unique per-process secondary slot if locking fails unexpectedly.
+    pub fn with_default_instance_slot() -> Self {
+        let app_root = Self::default_app_dir();
+        Self::acquire_instance_slot(app_root.clone()).unwrap_or_else(|_| Self::new(app_root))
+    }
+
+    pub fn is_secondary_instance(&self) -> bool {
+        self.is_secondary
+    }
+
     pub fn root_dir(&self) -> &Path {
-        &self.root_dir
+        &self.app_root_dir
+    }
+
+    pub fn session_dir(&self) -> &Path {
+        &self.session_dir
     }
 
     pub fn autosave_dir(&self) -> PathBuf {
-        self.root_dir.join("autosave")
+        self.session_dir.join("autosave")
     }
 
     pub fn user_plugins_syntax_dir(&self) -> PathBuf {
-        self.root_dir.join("plugins").join("syntax")
+        self.app_root_dir.join("plugins").join("syntax")
     }
 
     pub fn user_plugins_themes_dir(&self) -> PathBuf {
-        self.root_dir.join("plugins").join("themes")
+        self.app_root_dir.join("plugins").join("themes")
     }
 
     pub fn user_plugins_icons_dir(&self) -> PathBuf {
-        self.root_dir.join("plugins").join("icons")
+        self.app_root_dir.join("plugins").join("icons")
     }
 
     pub fn manifest_path(&self) -> PathBuf {
-        self.root_dir.join("session.json")
+        self.session_dir.join("session.json")
     }
 
     pub fn backup_manifest_path(&self) -> PathBuf {
-        self.root_dir.join("session.json.bak")
+        self.session_dir.join("session.json.bak")
     }
 
     pub fn pending_update_notes_path(&self) -> PathBuf {
-        self.root_dir.join("pending_update_notes.md")
+        self.app_root_dir.join("pending_update_notes.md")
     }
 
     /// Reads and deletes any release notes left by a completed self-update so the `"New Updates"`
-    /// tab opens once on relaunch.
+    /// tab opens once on relaunch. Refuses symlinks via `read_file_to_string_limited`.
     pub fn take_pending_update_notes(&self) -> Option<String> {
         let path = self.pending_update_notes_path();
-        if !path.is_file() {
-            return None;
-        }
-        let content = read_file_to_string_limited(&path, MAX_SESSION_FILE_BYTES).ok();
+        let content = read_file_to_string_limited(&path, MAX_SESSION_FILE_BYTES).ok()?;
         let _ = fs::remove_file(&path);
-        content.filter(|text| !text.trim().is_empty())
+        (!content.trim().is_empty()).then_some(content)
     }
 
     fn buffer_path_for_id(&self, id: &str) -> anyhow::Result<PathBuf> {
@@ -344,14 +459,54 @@ impl SessionStore {
     }
 
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
-        fs::create_dir_all(&self.root_dir)?;
+        fs::create_dir_all(&self.app_root_dir)?;
+        fs::create_dir_all(&self.session_dir)?;
         fs::create_dir_all(self.autosave_dir())?;
         fs::create_dir_all(self.user_plugins_syntax_dir())?;
         fs::create_dir_all(self.user_plugins_themes_dir())?;
         fs::create_dir_all(self.user_plugins_icons_dir())?;
-        restrict_dir_permissions(&self.root_dir);
+        restrict_dir_permissions(&self.app_root_dir);
+        if self.session_dir != self.app_root_dir {
+            restrict_dir_permissions(&self.session_dir);
+        }
         restrict_dir_permissions(&self.autosave_dir());
         Ok(())
+    }
+
+    /// Removes secondary slot directories whose crashed tabs have already been durably
+    /// merged and flushed into the primary session.
+    pub fn cleanup_recovered_secondary_slots(&self, slots: &[PathBuf]) {
+        let sessions_root = self.app_root_dir.join(SECONDARY_SESSIONS_DIRNAME);
+        for slot in slots {
+            if !slot.starts_with(&sessions_root) {
+                continue;
+            }
+            let lock_path = slot.join(SESSION_LOCK_FILENAME);
+            if let Ok(Some(lock)) = InstanceLock::try_acquire(&lock_path) {
+                let _ = fs::remove_file(slot.join("session.json"));
+                let _ = fs::remove_file(slot.join("session.json.bak"));
+                let _ = fs::remove_dir_all(slot.join("autosave"));
+                drop(lock);
+                let _ = fs::remove_file(&lock_path);
+                let _ = fs::remove_dir(slot);
+            }
+        }
+    }
+
+    /// Called when a secondary instance exits cleanly: if it has no dirty or non-empty/custom
+    /// scratch tabs left, clears its slot files so idle secondary slots don't linger on disk.
+    /// If unsaved work remains, files are kept so the next launch recovers them.
+    pub fn cleanup_empty_secondary_slot(&self, documents: &[Document]) {
+        if !self.is_secondary {
+            return;
+        }
+        let has_recoverable_work = documents.iter().any(Document::needs_close_confirmation);
+        if has_recoverable_work {
+            return;
+        }
+        let _ = fs::remove_file(self.manifest_path());
+        let _ = fs::remove_file(self.backup_manifest_path());
+        let _ = fs::remove_dir_all(self.autosave_dir());
     }
 
     /// Saves dirty documents according to `settings.autosave_enabled` and writes the
@@ -387,6 +542,29 @@ impl SessionStore {
         recent_files: &[PathBuf],
         last_manifest_json: &mut Option<Vec<u8>>,
     ) -> anyhow::Result<usize> {
+        Ok(self
+            .perform_autosave_detailed_cached(
+                settings,
+                documents,
+                active_tab_index,
+                next_untitled_index,
+                recent_files,
+                last_manifest_json,
+            )?
+            .total_written())
+    }
+
+    /// Like `perform_autosave_cached`, returning a detailed [`AutosaveOutcome`] separating
+    /// direct user-file saves, private recovery buffer writes, and failed direct writes.
+    pub fn perform_autosave_detailed_cached(
+        &self,
+        settings: &AppSettings,
+        documents: &mut [Document],
+        active_tab_index: usize,
+        next_untitled_index: usize,
+        recent_files: &[PathBuf],
+        last_manifest_json: &mut Option<Vec<u8>>,
+    ) -> anyhow::Result<AutosaveOutcome> {
         self.persist_session_internal(
             settings,
             documents,
@@ -409,15 +587,17 @@ impl SessionStore {
         recent_files: &[PathBuf],
         last_manifest_json: &mut Option<Vec<u8>>,
     ) -> anyhow::Result<usize> {
-        self.persist_session_internal(
-            settings,
-            documents,
-            active_tab_index,
-            next_untitled_index,
-            recent_files,
-            last_manifest_json,
-            false,
-        )
+        Ok(self
+            .persist_session_internal(
+                settings,
+                documents,
+                active_tab_index,
+                next_untitled_index,
+                recent_files,
+                last_manifest_json,
+                false,
+            )?
+            .total_written())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -430,12 +610,13 @@ impl SessionStore {
         recent_files: &[PathBuf],
         last_manifest_json: &mut Option<Vec<u8>>,
         allow_direct_file_save: bool,
-    ) -> anyhow::Result<usize> {
+    ) -> anyhow::Result<AutosaveOutcome> {
         let any_doc_pending = documents.iter().any(|doc| {
             let needs_direct = allow_direct_file_save
                 && settings.autosave_enabled
                 && doc.is_dirty()
-                && doc.file_path.is_some();
+                && doc.file_path.is_some()
+                && doc.should_attempt_direct_autosave();
             let needs_recovery = (doc.file_path.is_none() || doc.is_dirty()) && doc.needs_autosave();
             let needs_snapshot = doc.file_path.is_some() && !doc.is_dirty() && doc.needs_snapshot();
             needs_direct || needs_recovery || needs_snapshot
@@ -450,12 +631,12 @@ impl SessionStore {
                 recent_files,
             )?;
             if candidate == *prev_json {
-                return Ok(0);
+                return Ok(AutosaveOutcome::default());
             }
         }
 
         self.ensure_dirs()?;
-        let mut saved_count = 0usize;
+        let mut outcome = AutosaveOutcome::default();
         let mut entries = Vec::with_capacity(documents.len());
         let mut active_ids = Vec::with_capacity(documents.len());
 
@@ -464,18 +645,30 @@ impl SessionStore {
             active_ids.push(safe_id.to_owned());
 
             // When direct autosave is enabled and allowed for this pass, atomically update
-            // file-backed tabs on disk unless the file became a symlink or changed externally.
+            // file-backed tabs on disk unless read-only, symlinked, or changed externally.
             if allow_direct_file_save
                 && settings.autosave_enabled
                 && doc.is_dirty()
+                && doc.should_attempt_direct_autosave()
                 && let Some(path) = doc.file_path.clone()
-                && can_safely_autosave_to_path(&path, doc.disk_fingerprint)
-                && write_file_atomic(&path, doc.encoded_for_disk().as_bytes()).is_ok()
             {
-                doc.disk_fingerprint = file_fingerprint(&path);
-                doc.mark_saved();
-                let _ = self.remove_recovery_buffer(&doc.id);
-                saved_count += 1;
+                if can_safely_autosave_to_path(&path, doc.disk_fingerprint) {
+                    match write_file_atomic(&path, doc.encoded_for_disk().as_bytes()) {
+                        Ok(()) => {
+                            doc.disk_fingerprint = file_fingerprint(&path);
+                            doc.mark_saved();
+                            let _ = self.remove_recovery_buffer(&doc.id);
+                            outcome.direct_saved += 1;
+                        }
+                        Err(_) => {
+                            doc.mark_direct_save_failed();
+                            outcome.direct_save_failed += 1;
+                        }
+                    }
+                } else {
+                    // Back off direct save attempts until the user edits or resolves external change.
+                    doc.mark_direct_save_failed();
+                }
             }
 
             // Persist a recovery buffer for untitled tabs or file-backed tabs that still have
@@ -487,12 +680,12 @@ impl SessionStore {
                 if doc.needs_autosave() || !buf_path.exists() {
                     write_private_file_atomic(&buf_path, doc.text().as_bytes())?;
                     doc.mark_autosaved();
-                    saved_count += 1;
+                    outcome.recovery_saved += 1;
                 }
             } else {
                 let _ = self.remove_recovery_buffer(&doc.id);
-                // Keep a fallback snapshot for clean file-backed tabs so their contents remain
-                // recoverable even if the external file disappears or becomes offline later.
+                // Keep a private fallback snapshot for clean file-backed tabs so their contents
+                // remain recoverable even if the external file disappears or goes offline later.
                 let snap_path = self.snapshot_path_for_id(&doc.id)?;
                 if doc.needs_snapshot() || !snap_path.exists() {
                     write_private_file_atomic(&snap_path, doc.text().as_bytes())?;
@@ -500,6 +693,7 @@ impl SessionStore {
                 }
             }
 
+            let (disk_len, disk_mtime_nanos) = fingerprint_to_parts(doc.disk_fingerprint);
             entries.push(TabSessionEntry {
                 id: doc.id.clone(),
                 title: doc.title.clone(),
@@ -510,6 +704,8 @@ impl SessionStore {
                 indent_spaces: doc.clamped_indent_spaces(),
                 cursor_offset: doc.cursor_offset(),
                 has_unsaved_buffer: keep_recovery_buffer,
+                disk_len,
+                disk_mtime_nanos,
             });
         }
 
@@ -523,7 +719,7 @@ impl SessionStore {
         let json = serde_json::to_vec_pretty(&manifest)?;
         let backup_missing = !self.backup_manifest_path().exists();
         if last_manifest_json.as_deref() != Some(json.as_slice()) || backup_missing {
-            // Write primary manifest first, then rotate/update the backup manifest so a crash
+            // Write primary manifest first, then update the backup manifest so a crash
             // mid-write always leaves at least one valid manifest intact.
             write_private_file_atomic(&self.manifest_path(), &json)?;
             let _ = write_private_file_atomic(&self.backup_manifest_path(), &json);
@@ -532,7 +728,7 @@ impl SessionStore {
 
         // Prune stale recovery files only after the updated manifest is safely durable on disk.
         self.prune_stale_buffers(&active_ids);
-        Ok(saved_count)
+        Ok(outcome)
     }
 
     pub fn load_session(
@@ -569,12 +765,13 @@ impl SessionStore {
 
         let mut restored = Vec::new();
         let mut seen_ids = HashSet::new();
+        let mut adjusted_active_index = manifest.active_tab_index;
 
-        for entry in manifest.tabs.iter().take(MAX_RESTORED_TABS) {
-            if validate_buffer_id(&entry.id).is_err() {
-                continue;
-            }
-            if !seen_ids.insert(entry.id.clone()) {
+        for (entry_idx, entry) in manifest.tabs.iter().take(MAX_RESTORED_TABS).enumerate() {
+            if validate_buffer_id(&entry.id).is_err() || !seen_ids.insert(entry.id.clone()) {
+                if entry_idx < manifest.active_tab_index {
+                    adjusted_active_index = adjusted_active_index.saturating_sub(1);
+                }
                 continue;
             }
             let buf_path = self.buffer_path_for_id(&entry.id).ok();
@@ -582,53 +779,60 @@ impl SessionStore {
                 .as_ref()
                 .and_then(|p| read_file_to_string_limited(p, MAX_DOCUMENT_FILE_BYTES).ok());
             let snap_path = self.snapshot_path_for_id(&entry.id).ok();
-            let snapshot_text = snap_path
-                .as_ref()
-                .and_then(|p| read_file_to_string_limited(p, MAX_DOCUMENT_FILE_BYTES).ok());
+            let persisted_fp = fingerprint_from_parts(entry.disk_len, entry.disk_mtime_nanos);
             let mut disk_fp = None;
 
             let (content, is_recovered_dirty) = match (&entry.file_path, recovery_text) {
                 (Some(file_path), Some(buf)) if entry.has_unsaved_buffer => {
-                    disk_fp = file_fingerprint(file_path);
+                    // Preserve the original disk fingerprint saved with the dirty buffer so
+                    // external edits made while OxidePad was closed are detected instead of overwritten.
+                    disk_fp = persisted_fp.or_else(|| file_fingerprint(file_path));
                     (buf, true)
                 }
                 (Some(file_path), Some(buf)) => {
                     // A `.buffer` file exists even though the manifest still said clean: a crash
                     // likely occurred after writing the buffer and before updating `session.json`.
-                    match read_file_to_string_limited(file_path, MAX_DOCUMENT_FILE_BYTES) {
-                        Ok(disk_text) => {
-                            disk_fp = file_fingerprint(file_path);
+                    match read_regular_file_with_fingerprint(file_path) {
+                        Ok((disk_text, current_fp)) => {
                             if normalize_line_endings(&disk_text) != normalize_line_endings(&buf) {
+                                disk_fp = persisted_fp.or(current_fp);
                                 recovered_from_incident = true;
                                 (buf, true)
                             } else {
+                                disk_fp = current_fp;
                                 (disk_text, false)
                             }
                         }
                         Err(_) => {
+                            disk_fp = persisted_fp;
                             recovered_from_incident = true;
                             (buf, true)
                         }
                     }
                 }
-                (Some(file_path), None) => {
-                    match read_file_to_string_limited(file_path, MAX_DOCUMENT_FILE_BYTES) {
-                        Ok(disk_text) => {
-                            disk_fp = file_fingerprint(file_path);
-                            (disk_text, false)
-                        }
-                        Err(_) => {
-                            // Disk file is missing/offline: fall back to the clean snapshot rather
-                            // than dropping the user's open tab and its contents.
-                            if let Some(snap) = snapshot_text {
-                                recovered_from_incident = true;
-                                (snap, true)
-                            } else {
-                                continue;
+                (Some(file_path), None) => match read_regular_file_with_fingerprint(file_path) {
+                    Ok((disk_text, current_fp)) => {
+                        disk_fp = current_fp;
+                        (disk_text, false)
+                    }
+                    Err(_) => {
+                        // Disk file is missing/offline: lazily read the fallback snapshot rather
+                        // than dropping the user's open tab and its contents.
+                        let snapshot_text = snap_path.as_ref().and_then(|p| {
+                            read_file_to_string_limited(p, MAX_DOCUMENT_FILE_BYTES).ok()
+                        });
+                        if let Some(snap) = snapshot_text {
+                            disk_fp = persisted_fp;
+                            recovered_from_incident = true;
+                            (snap, true)
+                        } else {
+                            if entry_idx < manifest.active_tab_index {
+                                adjusted_active_index = adjusted_active_index.saturating_sub(1);
                             }
+                            continue;
                         }
                     }
-                }
+                },
                 (None, Some(buf)) => {
                     let non_empty = !buf.is_empty();
                     (buf, non_empty)
@@ -661,7 +865,12 @@ impl SessionStore {
                 doc.mark_dirty_recovered();
             } else {
                 doc.mark_saved();
-                if snap_path.as_ref().is_some_and(|p| p.exists()) {
+                // Keep snapshot_revision unset if the file changed on disk since the last snapshot,
+                // so clean tabs refresh stale fallback snapshots on next flush.
+                if persisted_fp.is_some()
+                    && persisted_fp == disk_fp
+                    && snap_path.as_ref().is_some_and(|p| p.exists())
+                {
                     doc.mark_snapshotted();
                 }
             }
@@ -675,7 +884,51 @@ impl SessionStore {
             recovered_from_incident = true;
         }
 
+        // Primary instances also scan unlocked secondary instance slots (`sessions/instance-*`)
+        // to recover any unsaved tabs left behind by crashed secondary windows without losing data.
+        let mut recovered_secondary_slots = Vec::new();
+        if !self.is_secondary {
+            let (merged_count, merged_slots) = self.recover_abandoned_secondary_slots(
+                syntax_registry,
+                &mut seen_ids,
+                &mut restored,
+                &mut manifest.next_untitled_index,
+            );
+            if merged_count > 0 {
+                recovered_from_incident = true;
+            }
+            recovered_secondary_slots = merged_slots;
+        }
+
+        manifest.active_tab_index = if restored.is_empty() {
+            0
+        } else {
+            adjusted_active_index.min(restored.len() - 1)
+        };
+
         if !manifest_loaded && restored.is_empty() {
+            // A fresh secondary instance inherits read-only user settings & recent files from the
+            // primary manifest so theme/font/indent preferences match across windows.
+            if self.is_secondary {
+                let primary_manifest = self
+                    .read_manifest_file(&self.app_root_dir.join("session.json"))
+                    .or_else(|| self.read_manifest_file(&self.app_root_dir.join("session.json.bak")));
+                if let Some(mut inherited) = primary_manifest {
+                    inherited.settings.sanitize();
+                    if inherited.recent_files.len() > MAX_RECENT_FILES {
+                        inherited.recent_files.truncate(MAX_RECENT_FILES);
+                    }
+                    inherited.tabs.clear();
+                    inherited.active_tab_index = 0;
+                    inherited.next_untitled_index = 1;
+                    return Some(LoadedSession {
+                        manifest: inherited,
+                        tabs: Vec::new(),
+                        recovered_from_incident: false,
+                        recovered_secondary_slots: Vec::new(),
+                    });
+                }
+            }
             return None;
         }
 
@@ -683,7 +936,97 @@ impl SessionStore {
             manifest,
             tabs: restored,
             recovered_from_incident,
+            recovered_secondary_slots,
         })
+    }
+
+    fn recover_abandoned_secondary_slots(
+        &self,
+        syntax_registry: &SyntaxRegistry,
+        seen_ids: &mut HashSet<String>,
+        restored: &mut Vec<RestoredTab>,
+        next_untitled_index: &mut usize,
+    ) -> (usize, Vec<PathBuf>) {
+        let sessions_root = self.app_root_dir.join(SECONDARY_SESSIONS_DIRNAME);
+        let Ok(entries) = fs::read_dir(&sessions_root) else {
+            return (0, Vec::new());
+        };
+
+        let mut slot_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let ft = entry.file_type().ok()?;
+                if !ft.is_dir() {
+                    return None;
+                }
+                let name = entry.file_name();
+                let name_str = name.to_str()?;
+                name_str.starts_with("instance-").then(|| entry.path())
+            })
+            .collect();
+        slot_dirs.sort();
+
+        let mut merged_tabs = 0usize;
+        let mut recovered_slots = Vec::new();
+
+        for slot_dir in slot_dirs {
+            // Skip any secondary slot currently locked by another live OxidePad instance.
+            let lock_path = slot_dir.join(SESSION_LOCK_FILENAME);
+            let Ok(Some(_slot_lock)) = InstanceLock::try_acquire(&lock_path) else {
+                continue;
+            };
+
+            let slot_store = SessionStore::new(slot_dir.clone());
+            let Some(slot_loaded) = slot_store.load_session_with_report(syntax_registry) else {
+                // Empty abandoned slot — clean up immediately.
+                drop(_slot_lock);
+                let _ = fs::remove_file(&lock_path);
+                let _ = fs::remove_dir(&slot_dir);
+                continue;
+            };
+
+            let mut slot_contributed = false;
+            for mut tab in slot_loaded.tabs {
+                if restored.len() >= MAX_RESTORED_TABS {
+                    break;
+                }
+                // Merge any tab with unsaved edits, scratch content, or custom title so
+                // crashed secondary work is never lost while ignoring blank default windows.
+                if !tab.document.needs_close_confirmation() {
+                    continue;
+                }
+                // Mint a fresh unique tab ID that cannot collide with primary tabs.
+                if seen_ids.contains(&tab.document.id) {
+                    let new_id = loop {
+                        let candidate = format!("tab-{}", *next_untitled_index);
+                        *next_untitled_index = next_untitled_index.saturating_add(1);
+                        if !seen_ids.contains(&candidate) {
+                            break candidate;
+                        }
+                    };
+                    tab.document.id = new_id;
+                }
+                seen_ids.insert(tab.document.id.clone());
+                tab.document.mark_dirty_recovered();
+                restored.push(tab);
+                merged_tabs += 1;
+                slot_contributed = true;
+            }
+
+            if slot_contributed {
+                recovered_slots.push(slot_dir);
+            } else {
+                // No unsaved tabs remained in this unlocked secondary slot; clean it up.
+                let _ = fs::remove_file(slot_dir.join("session.json"));
+                let _ = fs::remove_file(slot_dir.join("session.json.bak"));
+                let _ = fs::remove_dir_all(slot_dir.join("autosave"));
+                drop(_slot_lock);
+                let _ = fs::remove_file(&lock_path);
+                let _ = fs::remove_dir(&slot_dir);
+            }
+        }
+
+        (merged_tabs, recovered_slots)
     }
 
     fn read_manifest_file(&self, path: &Path) -> Option<SessionManifest> {
@@ -789,32 +1132,68 @@ fn validate_buffer_id(id: &str) -> anyhow::Result<&str> {
     Ok(id)
 }
 
-/// Reads a regular UTF-8 file up to `max_bytes` using a single opened handle (TOCTOU-safe).
+/// Reads a regular (non-symlink) UTF-8 file up to `max_bytes` using a single TOCTOU-safe
+/// no-follow handle.
 pub fn read_file_to_string_limited(path: &Path, max_bytes: u64) -> anyhow::Result<String> {
-    let file =
-        File::open(path).with_context(|| format!("failed opening '{}'", path.display()))?;
-    let meta = file
+    let (text, _) = read_file_to_string_with_handle_fingerprint(path, max_bytes)?;
+    Ok(text)
+}
+
+fn read_file_to_string_with_handle_fingerprint(
+    path: &Path,
+    max_bytes: u64,
+) -> anyhow::Result<(String, Option<FileFingerprint>)> {
+    let file = open_regular_file_no_follow(path)?;
+    let meta_before = file
         .metadata()
         .with_context(|| format!("cannot stat '{}'", path.display()))?;
-    if !meta.is_file() {
+    if !meta_before.is_file() {
         bail!("'{}' is not a regular file", path.display());
     }
-    if meta.len() > max_bytes {
+    if meta_before.len() > max_bytes {
         bail!("'{}' exceeds {} byte limit", path.display(), max_bytes);
     }
 
-    let initial_cap = usize::try_from(meta.len()).unwrap_or(0).min(64 * 1024);
+    let initial_cap = usize::try_from(meta_before.len()).unwrap_or(0).min(64 * 1024);
     let mut bytes = Vec::with_capacity(initial_cap);
-    file.take(max_bytes.saturating_add(1))
+    (&file)
+        .take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .with_context(|| format!("failed reading '{}'", path.display()))?;
     if bytes.len() as u64 > max_bytes {
         bail!("'{}' exceeds {} byte limit", path.display(), max_bytes);
     }
-    String::from_utf8(bytes).with_context(|| format!("'{}' is not valid UTF-8", path.display()))
+
+    // Capture post-read metadata from the exact same open handle (eliminates path TOCTOU race).
+    let meta_after = file.metadata().unwrap_or(meta_before);
+    let fp = Some((meta_after.len(), meta_after.modified().ok()));
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("'{}' is not valid UTF-8", path.display()))?;
+    Ok((text, fp))
 }
 
 pub type FileFingerprint = (u64, Option<SystemTime>);
+
+fn fingerprint_to_parts(fp: Option<FileFingerprint>) -> (Option<u64>, Option<u128>) {
+    let Some((len, mtime)) = fp else {
+        return (None, None);
+    };
+    let nanos = mtime.and_then(|t| t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_nanos()));
+    (Some(len), nanos)
+}
+
+fn fingerprint_from_parts(
+    len: Option<u64>,
+    mtime_nanos: Option<u128>,
+) -> Option<FileFingerprint> {
+    let len = len?;
+    let mtime = mtime_nanos.and_then(|ns| {
+        let secs = u64::try_from(ns / 1_000_000_000).ok()?;
+        let subsec_nanos = (ns % 1_000_000_000) as u32;
+        UNIX_EPOCH.checked_add(Duration::new(secs, subsec_nanos))
+    });
+    Some((len, mtime))
+}
 
 /// Result of checking whether a regular file on disk changed relative to an open tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -828,27 +1207,19 @@ pub enum ExternalFileChange {
     Missing,
 }
 
-/// Captures `(len, mtime)` for a regular file to detect external edits before autosaving.
+/// Captures `(len, mtime)` for a regular (non-symlink) file to detect external edits before autosaving.
 pub fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
-    let meta = fs::metadata(path).ok()?;
-    meta.is_file().then(|| (meta.len(), meta.modified().ok()))
+    let meta = fs::symlink_metadata(path).ok()?;
+    (!meta.file_type().is_symlink() && meta.is_file())
+        .then(|| (meta.len(), meta.modified().ok()))
 }
 
 /// Reads a regular (non-symlink) UTF-8 file bounded by `MAX_DOCUMENT_FILE_BYTES`
-/// and returns its text alongside the post-read disk fingerprint.
+/// and returns its text alongside the fingerprint captured on the same open handle.
 pub fn read_regular_file_with_fingerprint(
     path: &Path,
 ) -> anyhow::Result<(String, Option<FileFingerprint>)> {
-    let meta = fs::symlink_metadata(path)
-        .with_context(|| format!("failed to inspect '{}'", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        anyhow::bail!("'{}' is not a regular file", path.display());
-    }
-    let fallback_fp = Some((meta.len(), meta.modified().ok()));
-    let text = read_file_to_string_limited(path, MAX_DOCUMENT_FILE_BYTES)?;
-    // Re-capture fingerprint after reading so subsequent watch checks align with loaded text.
-    let post_read_fp = file_fingerprint(path).or(fallback_fp);
-    Ok((text, post_read_fp))
+    read_file_to_string_with_handle_fingerprint(path, MAX_DOCUMENT_FILE_BYTES)
 }
 
 /// Checks whether `path` changed or disappeared on disk compared to `expected_fp`.
@@ -890,16 +1261,12 @@ pub fn inspect_external_file_change(
         };
     }
 
-    match read_file_to_string_limited(path, MAX_DOCUMENT_FILE_BYTES) {
-        Ok(text) => {
-            // Re-capture fingerprint after reading so subsequent checks align with what was loaded.
-            let post_read_fp = file_fingerprint(path).unwrap_or(current_fp);
-            ExternalFileChange::Modified {
-                fingerprint: post_read_fp,
-                reloaded_text: Some(text),
-                read_error: None,
-            }
-        }
+    match read_file_to_string_with_handle_fingerprint(path, MAX_DOCUMENT_FILE_BYTES) {
+        Ok((text, handle_fp)) => ExternalFileChange::Modified {
+            fingerprint: handle_fp.unwrap_or(current_fp),
+            reloaded_text: Some(text),
+            read_error: None,
+        },
         Err(err) => ExternalFileChange::Modified {
             fingerprint: current_fp,
             reloaded_text: None,
@@ -914,11 +1281,16 @@ fn can_safely_autosave_to_path(
 ) -> bool {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.permissions().readonly() {
                 return false;
             }
             if let Some((expected_len, expected_mtime)) = expected_fp {
-                meta.len() == expected_len && meta.modified().ok() == expected_mtime
+                let current_mtime = meta.modified().ok();
+                // Treat missing filesystem mtime conservatively to avoid blind overwrites.
+                if expected_mtime.is_none() || current_mtime.is_none() {
+                    return false;
+                }
+                meta.len() == expected_len && current_mtime == expected_mtime
             } else {
                 true
             }
@@ -937,16 +1309,21 @@ fn build_manifest_json(
 ) -> anyhow::Result<Vec<u8>> {
     let entries: Vec<TabSessionEntry> = documents
         .iter()
-        .map(|doc| TabSessionEntry {
-            id: doc.id.clone(),
-            title: doc.title.clone(),
-            file_path: doc.file_path.clone(),
-            syntax_id: doc.syntax_id.clone(),
-            line_ending: doc.line_ending,
-            indent_style: doc.indent_style,
-            indent_spaces: doc.clamped_indent_spaces(),
-            cursor_offset: doc.cursor_offset(),
-            has_unsaved_buffer: doc.file_path.is_none() || doc.is_dirty(),
+        .map(|doc| {
+            let (disk_len, disk_mtime_nanos) = fingerprint_to_parts(doc.disk_fingerprint);
+            TabSessionEntry {
+                id: doc.id.clone(),
+                title: doc.title.clone(),
+                file_path: doc.file_path.clone(),
+                syntax_id: doc.syntax_id.clone(),
+                line_ending: doc.line_ending,
+                indent_style: doc.indent_style,
+                indent_spaces: doc.clamped_indent_spaces(),
+                cursor_offset: doc.cursor_offset(),
+                has_unsaved_buffer: doc.file_path.is_none() || doc.is_dirty(),
+                disk_len,
+                disk_mtime_nanos,
+            }
         })
         .collect();
     let manifest = SessionManifest {
@@ -972,18 +1349,182 @@ fn sanitize_restored_title(raw: &str) -> String {
     }
 }
 
-#[cfg(unix)]
-fn restrict_dir_permissions(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+/// Lightweight, O(1)-cloned snapshot of open tabs captured on the UI thread and written
+/// to private crash-recovery buffers/manifests on a background thread.
+pub struct BackgroundRecoveryTask {
+    pub buffers_to_write: Vec<(String, Rope)>,
+    pub buffers_to_remove: Vec<String>,
+    pub snapshots_to_write: Vec<(String, Rope)>,
+    pub active_ids: Vec<String>,
+    pub manifest: SessionManifest,
 }
 
-#[cfg(not(unix))]
-fn restrict_dir_permissions(_dir: &Path) {}
+impl SessionStore {
+    /// Captures an O(1) `Rope::clone()` snapshot on the UI thread for non-blocking background
+    /// recovery persistence (marking documents autosaved/snapshotted immediately so redundant
+    /// flushes are skipped while disk writes proceed off the UI thread).
+    pub fn prepare_background_recovery_task(
+        &self,
+        settings: &AppSettings,
+        documents: &mut [Document],
+        active_tab_index: usize,
+        next_untitled_index: usize,
+        recent_files: &[PathBuf],
+    ) -> anyhow::Result<BackgroundRecoveryTask> {
+        let mut buffers_to_write = Vec::new();
+        let mut buffers_to_remove = Vec::new();
+        let mut snapshots_to_write = Vec::new();
+        let mut active_ids = Vec::with_capacity(documents.len());
+        let mut entries = Vec::with_capacity(documents.len());
+
+        for doc in documents.iter_mut() {
+            let safe_id = validate_buffer_id(&doc.id)?.to_owned();
+            active_ids.push(safe_id.clone());
+
+            let keep_recovery_buffer = doc.file_path.is_none() || doc.is_dirty();
+            if keep_recovery_buffer {
+                if doc.needs_autosave() {
+                    buffers_to_write.push((safe_id, doc.clone_rope()));
+                    doc.mark_autosaved();
+                }
+            } else {
+                buffers_to_remove.push(safe_id.clone());
+                if doc.needs_snapshot() {
+                    snapshots_to_write.push((safe_id, doc.clone_rope()));
+                    doc.mark_snapshotted();
+                }
+            }
+
+            let (disk_len, disk_mtime_nanos) = fingerprint_to_parts(doc.disk_fingerprint);
+            entries.push(TabSessionEntry {
+                id: doc.id.clone(),
+                title: doc.title.clone(),
+                file_path: doc.file_path.clone(),
+                syntax_id: doc.syntax_id.clone(),
+                line_ending: doc.line_ending,
+                indent_style: doc.indent_style,
+                indent_spaces: doc.clamped_indent_spaces(),
+                cursor_offset: doc.cursor_offset(),
+                has_unsaved_buffer: keep_recovery_buffer,
+                disk_len,
+                disk_mtime_nanos,
+            });
+        }
+
+        let manifest = SessionManifest {
+            settings: settings.clone(),
+            active_tab_index: active_tab_index.min(entries.len().saturating_sub(1)),
+            next_untitled_index,
+            tabs: entries,
+            recent_files: recent_files.to_vec(),
+        };
+
+        Ok(BackgroundRecoveryTask {
+            buffers_to_write,
+            buffers_to_remove,
+            snapshots_to_write,
+            active_ids,
+            manifest,
+        })
+    }
+
+    /// Executes a [`BackgroundRecoveryTask`] off the UI thread by streaming `Rope` chunks
+    /// directly into buffered atomic temp files (avoiding 50 MiB contiguous String clones).
+    pub fn execute_background_recovery_task(
+        &self,
+        task: BackgroundRecoveryTask,
+        prev_manifest_json: Option<&[u8]>,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let json = serde_json::to_vec_pretty(&task.manifest)?;
+        let manifest_unchanged = prev_manifest_json == Some(json.as_slice());
+        let backup_exists = self.backup_manifest_path().exists();
+
+        if task.buffers_to_write.is_empty()
+            && task.snapshots_to_write.is_empty()
+            && manifest_unchanged
+            && backup_exists
+        {
+            return Ok(None);
+        }
+
+        self.ensure_dirs()?;
+
+        for (id, rope) in &task.buffers_to_write {
+            let buf_path = self.buffer_path_for_id(id)?;
+            write_private_rope_atomic(&buf_path, rope)?;
+        }
+        for id in &task.buffers_to_remove {
+            let _ = self.remove_recovery_buffer(id);
+        }
+        for (id, rope) in &task.snapshots_to_write {
+            let snap_path = self.snapshot_path_for_id(id)?;
+            write_private_rope_atomic(&snap_path, rope)?;
+        }
+
+        let updated_json = if !manifest_unchanged || !backup_exists {
+            write_private_file_atomic(&self.manifest_path(), &json)?;
+            let _ = write_private_file_atomic(&self.backup_manifest_path(), &json);
+            Some(json)
+        } else {
+            None
+        };
+
+        self.prune_stale_buffers(&task.active_ids);
+        Ok(updated_json)
+    }
+}
+
+fn write_private_rope_atomic(target: &Path, rope: &Rope) -> anyhow::Result<()> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed creating directory '{}'", parent.display()))?;
+    }
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("oxidepad");
+    let pid = std::process::id();
+    let (tmp_path, tmp_file) = create_unique_temp_file(target, file_name, pid, true)?;
+
+    let write_res: anyhow::Result<()> = (|| {
+        let mut writer = BufWriter::with_capacity(64 * 1024, tmp_file);
+        for chunk in rope.chunks() {
+            writer
+                .write_all(chunk.as_bytes())
+                .with_context(|| format!("failed writing temp file '{}'", tmp_path.display()))?;
+        }
+        writer
+            .flush()
+            .with_context(|| format!("failed flushing temp file '{}'", tmp_path.display()))?;
+        let inner = writer
+            .into_inner()
+            .map_err(|e| anyhow::anyhow!("failed flushing buffered temp file: {}", e.error()))?;
+        inner
+            .sync_all()
+            .with_context(|| format!("failed syncing temp file '{}'", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    restrict_file_permissions(&tmp_path);
+    if let Err(err) = atomic_replace_file(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    restrict_file_permissions(target);
+    Ok(())
+}
 
 /// Writes `bytes` to a uniquely named, exclusively created sibling temporary file (`create_new`)
-/// with `sync_all()` before renaming over `target` so an interrupted write cannot leave a
-/// truncated file and pre-planted symlinks cannot be followed.
+/// with `sync_all()` before atomically replacing `target` (preserving ACLs/metadata via
+/// `ReplaceFileW` on Windows, refusing symlinks, and never falling back to destructive truncation).
 pub fn write_file_atomic(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     write_file_atomic_impl(target, bytes, false)
 }
@@ -1036,62 +1577,19 @@ fn write_file_atomic_impl(target: &Path, bytes: &[u8], private_mode: bool) -> an
         return Err(err);
     }
 
-    let mut rename_res = fs::rename(&tmp_path, target);
-    #[cfg(windows)]
-    if let Err(ref err) = rename_res
-        && err.kind() == ErrorKind::PermissionDenied
-    {
-        // Brief retry handles transient Windows antivirus or cloud-sync locks atomically.
-        for _ in 0..3 {
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            rename_res = fs::rename(&tmp_path, target);
-            if rename_res.is_ok() {
-                break;
-            }
-        }
+    if private_mode {
+        restrict_file_permissions(&tmp_path);
     }
 
-    if let Err(rename_err) = rename_res {
-        // Fallback on Windows filesystems/shares (e.g. network or synced folders) that reject
-        // atomic overwrite rename, refusing to follow symlinks on fallback.
-        let is_symlink = fs::symlink_metadata(target)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false);
-        if is_symlink {
-            let _ = fs::remove_file(&tmp_path);
-            bail!(
-                "refusing fallback overwrite of symlink '{}' after rename error ({})",
-                target.display(),
-                rename_err
-            );
-        }
-
-        let fallback_res = (|| -> anyhow::Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(target)
-                .with_context(|| {
-                    format!(
-                        "failed opening '{}' after rename error ({})",
-                        target.display(),
-                        rename_err
-                    )
-                })?;
-            file.write_all(bytes).with_context(|| {
-                format!(
-                    "failed writing '{}' after rename error ({})",
-                    target.display(),
-                    rename_err
-                )
-            })?;
-            let _ = file.sync_all();
-            Ok(())
-        })();
+    if let Err(err) = atomic_replace_file(&tmp_path, target) {
         let _ = fs::remove_file(&tmp_path);
-        fallback_res?;
+        return Err(err);
     }
+
+    if private_mode {
+        restrict_file_permissions(target);
+    }
+
     Ok(())
 }
 

@@ -1,4 +1,7 @@
+use std::collections::hash_map::RandomState;
 use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,22 +80,37 @@ pub fn verify_dir_writable(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Creates a unique temporary staging folder under the system temp directory for the downloaded zip.
+/// Creates a unique, non-predictable temporary staging folder under the system temp directory
+/// using `fs::create_dir` (refusing pre-existing junctions/symlinks).
 pub fn create_staging_dir() -> Result<PathBuf> {
-    let epoch_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let counter = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "oxidepad-update-{}-{}-{}",
-        std::process::id(),
-        epoch_ms,
-        counter
-    ));
-    fs::create_dir_all(&dir)
-        .with_context(|| format!("failed to create staging folder '{}'", dir.display()))?;
-    Ok(dir)
+    let temp_root = std::env::temp_dir();
+    let pid = std::process::id();
+
+    for _ in 0..32 {
+        let epoch_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let counter = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(pid);
+        hasher.write_u128(epoch_nanos);
+        hasher.write_u64(counter);
+        let nonce = hasher.finish();
+
+        let dir = temp_root.join(format!("oxidepad-update-{pid}-{nonce:016x}"));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to create staging folder '{}'", dir.display())
+                });
+            }
+        }
+    }
+
+    bail!("failed to allocate unique temporary staging directory")
 }
 
 /// Checks whether a single ZIP entry path is safe to extract strictly inside the target directory.
@@ -113,11 +131,49 @@ pub fn is_safe_archive_entry_path(raw_name: &str) -> bool {
     }
 
     for segment in trimmed.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.ends_with('.')
+            || segment.ends_with(' ')
+            || segment
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+            || is_windows_reserved_device_name(segment)
+        {
             return false;
         }
     }
     true
+}
+
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let base = segment.split('.').next().unwrap_or(segment);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Validates a downloaded ZIP archive's structure and Central Directory:
@@ -129,7 +185,7 @@ pub fn validate_update_zip(zip_path: &Path, expected_exe_name: &str) -> Result<(
     validate_zip_archive(zip_path, expected_exe_name)
 }
 
-/// Spawns `UpdateOxidePad.exe` located beside the running `oxidepad.exe` to perform version
+/// Spawns `updateoxidepad.exe` located beside the running `oxidepad.exe` to perform version
 /// verification, download, main-app shutdown, backup, extraction, SHA-256 verification, rollback,
 /// cleanup, and relaunch.
 pub fn launch_external_updater(
@@ -183,7 +239,7 @@ pub fn launch_external_updater(
     })
 }
 
-/// Removes any leftover `UpdateOxidePad.exe.old` renamed aside during a previous self-update.
+/// Removes any leftover `updateoxidepad.exe.old` renamed aside during a previous self-update.
 pub fn cleanup_old_updater_binary() {
     if let Ok((install_dir, _)) = resolve_current_install_target() {
         let old_updater = install_dir.join(UPDATER_OLD_EXE_NAME);

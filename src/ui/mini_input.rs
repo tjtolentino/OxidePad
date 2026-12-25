@@ -361,6 +361,10 @@ impl MiniTextInput {
         cx: &mut Context<Self>,
     ) {
         if self.is_selecting {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.is_selecting = false;
+                return;
+            }
             let idx = self.index_for_mouse(event.position);
             self.select_to(idx, window, cx);
         }

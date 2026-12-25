@@ -12,6 +12,13 @@ const MAX_PLUGIN_FILE_BYTES: u64 = 256 * 1024;
 const MAX_RULES_PER_PLUGIN: usize = 64;
 /// Maximum number of syntax plugins loaded from a single directory.
 const MAX_PLUGINS_PER_DIR: usize = 64;
+/// Manifest field length and count caps to bound untrusted plugin memory and CPU usage.
+const MAX_ID_LEN: usize = 64;
+const MAX_NAME_LEN: usize = 128;
+const MAX_EXTENSIONS_PER_PLUGIN: usize = 32;
+const MAX_LINE_COMMENTS: usize = 8;
+const MAX_PATTERN_LEN: usize = 2048;
+const MAX_DELIMITER_LEN: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyntaxRuleSpec {
@@ -42,6 +49,20 @@ impl PluginSyntaxManifest {
         if trimmed_id.is_empty() || trimmed_name.is_empty() {
             bail!("syntax plugin id and name must not be empty");
         }
+        if trimmed_id.len() > MAX_ID_LEN {
+            bail!(
+                "syntax plugin id '{}' exceeds max length ({} bytes)",
+                trimmed_id,
+                MAX_ID_LEN
+            );
+        }
+        if trimmed_name.len() > MAX_NAME_LEN {
+            bail!(
+                "syntax plugin '{}' name exceeds max length ({} bytes)",
+                trimmed_id,
+                MAX_NAME_LEN
+            );
+        }
         if !trimmed_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -62,6 +83,14 @@ impl PluginSyntaxManifest {
 
         let mut compiled_rules = Vec::with_capacity(self.rules.len());
         for (idx, rule) in self.rules.iter().enumerate() {
+            if rule.pattern.len() > MAX_PATTERN_LEN {
+                bail!(
+                    "rule #{} in syntax plugin '{}' exceeds max pattern length ({} bytes)",
+                    idx + 1,
+                    trimmed_id,
+                    MAX_PATTERN_LEN
+                );
+            }
             let compiled = CompiledRule::compile(&rule.pattern, rule.token).with_context(|| {
                 format!(
                     "failed to compile rule #{} in syntax plugin '{}'",
@@ -73,16 +102,63 @@ impl PluginSyntaxManifest {
         }
 
         let block_comment = match (self.block_comment_start, self.block_comment_end) {
-            (Some(start), Some(end)) if !start.is_empty() && !end.is_empty() => Some((start, end)),
+            (Some(start), Some(end)) if !start.is_empty() && !end.is_empty() => {
+                if start.len() > MAX_DELIMITER_LEN || end.len() > MAX_DELIMITER_LEN {
+                    bail!(
+                        "syntax plugin '{}' block comment delimiter exceeds max length ({} bytes)",
+                        trimmed_id,
+                        MAX_DELIMITER_LEN
+                    );
+                }
+                Some((start, end))
+            }
             _ => None,
         };
 
-        let extensions = self
-            .extensions
-            .into_iter()
-            .map(|ext| ext.trim().trim_start_matches('.').to_ascii_lowercase())
-            .filter(|ext| !ext.is_empty())
-            .collect();
+        let mut line_comments: Vec<String> = Vec::new();
+        for prefix in self.line_comments {
+            if prefix.trim().is_empty() {
+                continue;
+            }
+            if prefix.len() > MAX_DELIMITER_LEN {
+                bail!(
+                    "syntax plugin '{}' line comment '{}' exceeds max length ({} bytes)",
+                    trimmed_id,
+                    prefix,
+                    MAX_DELIMITER_LEN
+                );
+            }
+            if !line_comments.contains(&prefix) {
+                line_comments.push(prefix);
+            }
+        }
+        if line_comments.len() > MAX_LINE_COMMENTS {
+            bail!(
+                "syntax plugin '{}' defines {} line comment prefixes (max {})",
+                trimmed_id,
+                line_comments.len(),
+                MAX_LINE_COMMENTS
+            );
+        }
+
+        let mut extensions: Vec<String> = Vec::new();
+        for ext in self.extensions {
+            let cleaned = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+            if cleaned.is_empty() {
+                continue;
+            }
+            if !extensions.contains(&cleaned) {
+                extensions.push(cleaned);
+            }
+        }
+        if extensions.len() > MAX_EXTENSIONS_PER_PLUGIN {
+            bail!(
+                "syntax plugin '{}' defines {} extensions (max {})",
+                trimmed_id,
+                extensions.len(),
+                MAX_EXTENSIONS_PER_PLUGIN
+            );
+        }
 
         let normalized_id = trimmed_id.to_ascii_lowercase();
         Ok(RegexSyntaxModule {
@@ -90,7 +166,7 @@ impl PluginSyntaxManifest {
             id: normalized_id,
             name: trimmed_name.to_owned(),
             extensions,
-            line_comments: self.line_comments,
+            line_comments,
             block_comment,
             rules: compiled_rules,
             external_plugin: true,
@@ -128,7 +204,11 @@ pub fn load_plugins_from_dir(dir: &Path) -> (Vec<RegexSyntaxModule>, Vec<String>
     };
 
     let mut paths: Vec<_> = entries
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            // Skip symlinks and subdirectories before opening to avoid TOCTOU / UNC leaks.
+            entry.file_type().ok()?.is_file().then(|| entry.path())
+        })
         .filter(|path| {
             path.extension()
                 .and_then(|e| e.to_str())

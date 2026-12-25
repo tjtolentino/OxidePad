@@ -55,8 +55,13 @@ pub fn sanitize_icon_stem(raw: &str) -> Option<String> {
     Some(lower)
 }
 
+/// Executable and shell-handler extensions that OxidePad must never claim in HKCU.
+const DENYLISTED_EXTENSIONS: &[&str] = &[
+    "exe", "com", "dll", "sys", "msi", "msp", "lnk", "pif", "scr", "cpl", "msc",
+];
+
 /// Validates and normalizes a raw syntax extension into a safe lowercase `.<ext>` string.
-/// Rejects wildcards, path separators, whitespace, and non-ASCII characters.
+/// Rejects wildcards, path separators, whitespace, non-ASCII characters, and executable types.
 pub fn sanitize_extension(raw: &str) -> Option<String> {
     let stripped = raw.trim().trim_start_matches('.').to_ascii_lowercase();
     if stripped.is_empty() || stripped.len() > 32 {
@@ -68,22 +73,43 @@ pub fn sanitize_extension(raw: &str) -> Option<String> {
     {
         return None;
     }
+    if DENYLISTED_EXTENSIONS.contains(&stripped.as_str()) {
+        return None;
+    }
     Some(format!(".{stripped}"))
 }
 
-/// Normalizes a syntax ID into a safe ProgID suffix (e.g. `"rust"` -> `"rust"`).
-pub fn sanitize_prog_id_suffix(raw: &str) -> String {
+/// Sanitizes a plugin display name before writing it into Windows registry labels.
+/// Strips control/NUL characters and leading `@` (which Windows Shell treats as an
+/// indirect resource DLL reference) and caps the result at 80 characters.
+pub fn sanitize_display_name(raw: &str) -> String {
     let cleaned: String = raw
-        .trim()
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
+        .filter(|c| !c.is_control() && *c != '\0')
         .collect();
+    let trimmed = cleaned.trim().trim_start_matches('@').trim();
+    if trimmed.is_empty() {
+        "Text".to_owned()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+/// Normalizes a syntax ID into a safe ProgID suffix (e.g. `"rust"` -> `"rust"`,
+/// `"c++"` -> `"c_plus_plus"`, `"c#"` -> `"c_sharp"`).
+pub fn sanitize_prog_id_suffix(raw: &str) -> String {
+    let mut cleaned = String::new();
+    for c in raw.trim().chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            cleaned.push(c.to_ascii_lowercase());
+        } else if c == '+' {
+            cleaned.push_str("_plus");
+        } else if c == '#' {
+            cleaned.push_str("_sharp");
+        } else {
+            cleaned.push('_');
+        }
+    }
     let trimmed = cleaned.trim_matches('_');
     if trimmed.is_empty() {
         "document".to_owned()
@@ -120,9 +146,14 @@ fn normalize_registry_path(path: &Path) -> anyhow::Result<String> {
 }
 
 /// Normalizes an executable path for Windows registry values and extracts its filename.
+/// Rejects `%` so Windows Shell cannot expand placeholders (`%1`, `%*`, `%VAR%`) inside
+/// `shell\open\command`.
 fn normalize_exe_path(exe_path: &Path) -> anyhow::Result<(String, String)> {
     let clean = normalize_registry_path(exe_path)
         .with_context(|| format!("invalid executable path '{}'", exe_path.display()))?;
+    if clean.contains('%') {
+        bail!("executable path '{}' must not contain '%'", clean);
+    }
     let exe_name = Path::new(&clean)
         .file_name()
         .and_then(|n| n.to_str())
@@ -234,22 +265,28 @@ pub fn build_windows_association_plan(
         }
 
         let suffix = sanitize_prog_id_suffix(&group.syntax_id);
-        let prog_id = if suffix.eq_ignore_ascii_case("document") {
+        let base_prog_id = if suffix.eq_ignore_ascii_case("document") {
             "OxidePad.syntax_document".to_owned()
         } else {
             format!("OxidePad.{suffix}")
         };
-        if seen_prog_ids.insert(prog_id.to_ascii_lowercase()) {
-            let icon_stem = if group.icon_name.trim().is_empty() {
-                group.syntax_id.as_str()
-            } else {
-                group.icon_name.as_str()
-            };
-            let group_icon = resolve_icon_location_for_group(icon_stem, icon_dirs, &app_icon);
-            let label = format!("{} File (OxidePad)", group.display_name.trim());
-            push_prog_id_writes(&mut writes, &prog_id, &label, &group_icon, &open_command);
-            prog_ids.push(prog_id.clone());
+        let mut prog_id = base_prog_id.clone();
+        let mut disambiguator = 2usize;
+        while !seen_prog_ids.insert(prog_id.to_ascii_lowercase()) {
+            prog_id = format!("{base_prog_id}_{disambiguator}");
+            disambiguator += 1;
         }
+
+        let icon_stem = if group.icon_name.trim().is_empty() {
+            group.syntax_id.as_str()
+        } else {
+            group.icon_name.as_str()
+        };
+        let group_icon = resolve_icon_location_for_group(icon_stem, icon_dirs, &app_icon);
+        let safe_display = sanitize_display_name(&group.display_name);
+        let label = format!("{safe_display} File (OxidePad)");
+        push_prog_id_writes(&mut writes, &prog_id, &label, &group_icon, &open_command);
+        prog_ids.push(prog_id.clone());
 
         for ext in group_exts {
             writes.push(RegistryWriteOp {
@@ -356,6 +393,7 @@ pub fn register_as_windows_default_handler(
 
 #[cfg(target_os = "windows")]
 mod win_registry {
+    use std::collections::BTreeMap;
     use std::ffi::c_void;
     use std::ptr;
 
@@ -378,6 +416,11 @@ mod win_registry {
     const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
     const SHCNF_IDLIST: u32 = 0x0000;
     const SW_SHOWNORMAL: i32 = 1;
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const S_OK: i32 = 0;
+    const S_FALSE: i32 = 1;
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -419,13 +462,58 @@ mod win_registry {
         ) -> isize;
     }
 
-    fn to_wide_nul(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    /// Ensures COM STA is initialized for `ShellExecuteW` on background threads and cleanly
+    /// paired with `CoUninitialize` only when this call initialized COM.
+    struct ComStaGuard {
+        should_uninit: bool,
+    }
+
+    impl ComStaGuard {
+        fn enter() -> Self {
+            let hr = unsafe {
+                CoInitializeEx(
+                    ptr::null_mut(),
+                    COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                )
+            };
+            Self {
+                should_uninit: hr == S_OK || hr == S_FALSE,
+            }
+        }
+    }
+
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    fn to_wide_nul(s: &str) -> anyhow::Result<Vec<u16>> {
+        if s.contains('\0') {
+            bail!("registry string contains embedded NUL character");
+        }
+        Ok(s.encode_utf16().chain(std::iter::once(0)).collect())
     }
 
     pub(super) fn apply_hkcu_writes(writes: &[RegistryWriteOp]) -> anyhow::Result<()> {
+        // Group writes by subkey so each HKCU key is opened and closed once instead of once per value.
+        let mut grouped: BTreeMap<&str, Vec<&RegistryWriteOp>> = BTreeMap::new();
         for op in writes {
-            let subkey_w = to_wide_nul(&op.subkey);
+            grouped.entry(op.subkey.as_str()).or_default().push(op);
+        }
+
+        for (subkey, ops) in grouped {
+            let subkey_w = to_wide_nul(subkey)?;
             let mut handle: Hkey = ptr::null_mut();
             let create_status = unsafe {
                 RegCreateKeyExW(
@@ -443,39 +531,66 @@ mod win_registry {
             if create_status != ERROR_SUCCESS || handle.is_null() {
                 bail!(
                     "failed to open HKCU\\{} (Win32 error {})",
-                    op.subkey,
+                    subkey,
                     create_status
                 );
             }
 
-            let name_w = op.value_name.as_deref().map(to_wide_nul);
-            let name_ptr = name_w.as_ref().map_or(ptr::null(), |v| v.as_ptr());
-            let data_w = to_wide_nul(&op.value_data);
-            let byte_len = u32::try_from(data_w.len() * std::mem::size_of::<u16>())
-                .context("registry value exceeds u32 byte limit")?;
+            let mut write_result: anyhow::Result<()> = Ok(());
+            for op in ops {
+                let name_w = match op.value_name.as_deref() {
+                    Some(name) => match to_wide_nul(name) {
+                        Ok(w) => Some(w),
+                        Err(err) => {
+                            write_result = Err(err);
+                            break;
+                        }
+                    },
+                    None => None,
+                };
+                let data_w = match to_wide_nul(&op.value_data) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        write_result = Err(err);
+                        break;
+                    }
+                };
+                let byte_len = match u32::try_from(data_w.len() * std::mem::size_of::<u16>())
+                    .context("registry value exceeds u32 byte limit")
+                {
+                    Ok(len) => len,
+                    Err(err) => {
+                        write_result = Err(err);
+                        break;
+                    }
+                };
 
-            let set_status = unsafe {
-                RegSetValueExW(
-                    handle,
-                    name_ptr,
-                    0,
-                    REG_SZ,
-                    data_w.as_ptr() as *const u8,
-                    byte_len,
-                )
-            };
+                let name_ptr = name_w.as_ref().map_or(ptr::null(), |v| v.as_ptr());
+                let set_status = unsafe {
+                    RegSetValueExW(
+                        handle,
+                        name_ptr,
+                        0,
+                        REG_SZ,
+                        data_w.as_ptr() as *const u8,
+                        byte_len,
+                    )
+                };
+                if set_status != ERROR_SUCCESS {
+                    write_result = Err(anyhow::anyhow!(
+                        "failed to write HKCU\\{} value {:?} (Win32 error {})",
+                        op.subkey,
+                        op.value_name,
+                        set_status
+                    ));
+                    break;
+                }
+            }
+
             unsafe {
                 let _ = RegCloseKey(handle);
             }
-
-            if set_status != ERROR_SUCCESS {
-                bail!(
-                    "failed to write HKCU\\{} value {:?} (Win32 error {})",
-                    op.subkey,
-                    op.value_name,
-                    set_status
-                );
-            }
+            write_result?;
         }
         Ok(())
     }
@@ -487,8 +602,9 @@ mod win_registry {
     }
 
     pub(super) fn open_default_apps_settings() -> anyhow::Result<()> {
-        let verb = to_wide_nul("open");
-        let deep_link = to_wide_nul(WINDOWS_DEFAULT_APPS_URI);
+        let _com_guard = ComStaGuard::enter();
+        let verb = to_wide_nul("open")?;
+        let deep_link = to_wide_nul(WINDOWS_DEFAULT_APPS_URI)?;
         let result = unsafe {
             ShellExecuteW(
                 ptr::null_mut(),
@@ -504,7 +620,7 @@ mod win_registry {
         }
 
         // Fallback for older Windows 10 builds that do not support the `registeredAppUser` query.
-        let fallback = to_wide_nul(WINDOWS_DEFAULT_APPS_FALLBACK_URI);
+        let fallback = to_wide_nul(WINDOWS_DEFAULT_APPS_FALLBACK_URI)?;
         let fallback_result = unsafe {
             ShellExecuteW(
                 ptr::null_mut(),

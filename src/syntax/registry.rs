@@ -61,15 +61,17 @@ impl SyntaxRegistry {
         reg
     }
 
-    pub fn register_module(&mut self, module: Box<dyn SyntaxModule>) {
+    pub fn register_module(&mut self, module: Box<dyn SyntaxModule>) -> bool {
         let id = module.id().to_ascii_lowercase();
         if id == "plain" && module.is_external_plugin() {
             self.load_warnings.push(
                 "ignoring external syntax plugin attempting to override built-in 'plain'"
                     .to_owned(),
             );
-            return;
+            return false;
         }
+        // Prune stale extension bindings if this syntax ID is being overridden by a user plugin.
+        self.extension_map.retain(|_, owner| owner != &id);
         for ext in module.extensions() {
             self.extension_map
                 .insert(ext.to_ascii_lowercase(), id.clone());
@@ -78,13 +80,16 @@ impl SyntaxRegistry {
             self.ordered_ids.push(id.clone());
         }
         self.modules_by_id.insert(id, Arc::from(module));
+        true
     }
 
     pub fn load_plugins_dir(&mut self, dir: &Path) -> usize {
         let (modules, warnings) = load_plugins_from_dir(dir);
-        let count = modules.len();
+        let mut count = 0usize;
         for module in modules {
-            self.register_module(Box::new(module));
+            if self.register_module(Box::new(module)) {
+                count += 1;
+            }
         }
         self.load_warnings.extend(warnings);
         count
@@ -256,24 +261,78 @@ impl SyntaxRegistry {
         };
 
         let mut in_block_comment = false;
-        // Advance block-comment state through preceding lines only when the language uses
-        // block comments (capped for responsiveness on huge files).
         if module.has_block_comment() {
             let state_scan_start = clamped_start.saturating_sub(2_000);
-            for line_idx in state_scan_start..clamped_start {
-                let line = doc.line_text(line_idx);
-                in_block_comment = module.advance_block_comment_state(&line, in_block_comment);
-            }
+            in_block_comment = self.advance_document_block_comment_state(
+                doc,
+                state_scan_start,
+                clamped_start,
+                false,
+            );
         }
 
-        let mut result = Vec::with_capacity(clamped_end - clamped_start);
+        let (spans, _) = self.highlight_document_lines_from_state(
+            doc,
+            clamped_start,
+            clamped_end,
+            in_block_comment,
+        );
+        spans
+    }
+
+    /// Advances block-comment state across `from_line..to_line_exclusive` without allocating
+    /// highlight spans, enabling checkpointed incremental syntax caches.
+    pub fn advance_document_block_comment_state(
+        &self,
+        doc: &Document,
+        from_line: usize,
+        to_line_exclusive: usize,
+        mut in_block_comment: bool,
+    ) -> bool {
+        let Some(module) = self.get(&doc.syntax_id).or_else(|| self.get("plain")) else {
+            return false;
+        };
+        if !module.has_block_comment() {
+            return false;
+        }
+        let total = doc.line_count();
+        let start = from_line.min(total);
+        let end = to_line_exclusive.min(total).max(start);
+        for line_idx in start..end {
+            let line = doc.line_text(line_idx);
+            in_block_comment = module.advance_block_comment_state(&line, in_block_comment);
+        }
+        in_block_comment
+    }
+
+    /// Highlights `start_line..end_line_exclusive` starting from a known `start_in_block_comment`
+    /// state and returns both the per-line highlight spans and each line's ending block-comment
+    /// state so callers can cache and extend windows incrementally across 1-line scrolls.
+    pub fn highlight_document_lines_from_state(
+        &self,
+        doc: &Document,
+        start_line: usize,
+        end_line_exclusive: usize,
+        mut in_block_comment: bool,
+    ) -> (Vec<Vec<HighlightSpan>>, Vec<bool>) {
+        let total = doc.line_count();
+        let clamped_start = start_line.min(total);
+        let clamped_end = end_line_exclusive.min(total).max(clamped_start);
+        let Some(module) = self.get(&doc.syntax_id).or_else(|| self.get("plain")) else {
+            return (Vec::new(), Vec::new());
+        };
+
+        let len = clamped_end - clamped_start;
+        let mut result = Vec::with_capacity(len);
+        let mut end_states = Vec::with_capacity(len);
         for line_idx in clamped_start..clamped_end {
             let line = doc.line_text(line_idx);
             let (spans, next_state) = module.highlight_line(&line, in_block_comment);
             in_block_comment = next_state;
             result.push(spans);
+            end_states.push(in_block_comment);
         }
-        result
+        (result, end_states)
     }
 }
 

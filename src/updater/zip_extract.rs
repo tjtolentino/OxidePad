@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -8,6 +8,7 @@ use crc32fast::Hasher as Crc32Hasher;
 use flate2::read::DeflateDecoder;
 
 use crate::updater::installer::is_safe_archive_entry_path;
+use crate::updater::runner::UPDATER_EXE_NAME;
 
 const ZIP_LOCAL_FILE_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
 const ZIP_CENTRAL_DIR_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
@@ -18,7 +19,53 @@ const COMPRESSION_DEFLATE: u16 = 8;
 
 pub const MAX_ZIP_ENTRIES: usize = 2_000;
 pub const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_CENTRAL_DIR_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_EOCD_SEARCH_WINDOW: usize = 65_557;
+const WIN_FILE_ATTR_REPARSE_POINT: u32 = 0x0400;
+
+/// Strict allowlist for release archive payload files (relative to payload root, forward-slash
+/// normalized). Prevents untrusted or side-loaded binaries/DLLs/scripts from being extracted.
+pub fn is_allowed_release_entry_path(rel_path: &str, expected_exe_name: &str) -> bool {
+    let normalized = rel_path.replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    match segments.as_slice() {
+        [file] => {
+            file.eq_ignore_ascii_case(expected_exe_name)
+                || file.eq_ignore_ascii_case(UPDATER_EXE_NAME)
+        }
+        [dir, sub, file] if dir.eq_ignore_ascii_case("plugins") => {
+            let lower_file = file.to_ascii_lowercase();
+            if sub.eq_ignore_ascii_case("syntax") || sub.eq_ignore_ascii_case("themes") {
+                lower_file.ends_with(".toml") && lower_file.len() > 5
+            } else if sub.eq_ignore_ascii_case("icons") {
+                lower_file.ends_with(".ico") && lower_file.len() > 4
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_allowed_release_dir_path(rel_path: &str) -> bool {
+    let normalized = rel_path.replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    match segments.as_slice() {
+        [dir] => dir.eq_ignore_ascii_case("plugins"),
+        [dir, sub] if dir.eq_ignore_ascii_case("plugins") => {
+            sub.eq_ignore_ascii_case("syntax")
+                || sub.eq_ignore_ascii_case("themes")
+                || sub.eq_ignore_ascii_case("icons")
+        }
+        _ => false,
+    }
+}
 
 /// Result of safely extracting a validated release ZIP archive into a staging directory.
 #[derive(Debug, Clone)]
@@ -171,6 +218,9 @@ fn parse_central_directory(
     if entry_count > MAX_ZIP_ENTRIES {
         bail!("ZIP archive exceeds maximum allowed entry count ({MAX_ZIP_ENTRIES})");
     }
+    if cd_size > MAX_CENTRAL_DIR_BYTES {
+        bail!("ZIP Central Directory exceeds maximum allowed size ({MAX_CENTRAL_DIR_BYTES} bytes)");
+    }
     if cd_offset.saturating_add(cd_size) > file_len {
         bail!("ZIP Central Directory points past end of file");
     }
@@ -186,6 +236,7 @@ fn parse_central_directory(
     let mut top_level_dirs: HashSet<String> = HashSet::new();
     let mut wrapper_candidate_exact: Option<String> = None;
     let mut nested_exe_parents: HashSet<String> = HashSet::new();
+    let mut seen_normalized_entries: HashSet<String> = HashSet::new();
     let mut entries = Vec::with_capacity(entry_count);
 
     for _ in 0..entry_count {
@@ -246,11 +297,14 @@ fn parse_central_directory(
             bail!("encrypted ZIP entries are not supported");
         }
 
-        // Reject Unix symlinks (host OS == 3 and mode S_IFLNK == 0o120000).
+        // Reject Unix/macOS symlinks (host OS 3 or 19, S_IFLNK == 0o120000) and Windows reparse points.
         let host_os = version_made_by >> 8;
         let unix_mode = (external_attrs >> 16) & 0o170000;
-        if host_os == 3 && unix_mode == 0o120000 {
+        if matches!(host_os, 3 | 19) && unix_mode == 0o120000 {
             bail!("ZIP archive contains disallowed symbolic link entry");
+        }
+        if matches!(host_os, 0 | 10 | 14) && (external_attrs & WIN_FILE_ATTR_REPARSE_POINT) != 0 {
+            bail!("ZIP archive contains disallowed Windows reparse point entry");
         }
 
         let name = std::str::from_utf8(&cd_bytes[name_start..name_end])
@@ -259,6 +313,14 @@ fn parse_central_directory(
 
         if !is_safe_archive_entry_path(&name) {
             bail!("ZIP archive contains unsafe entry path '{name}'");
+        }
+
+        let normalized_key = name
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if !seen_normalized_entries.insert(normalized_key) {
+            bail!("ZIP archive contains duplicate or case-colliding entry '{name}'");
         }
 
         if compressed_size == u32::MAX as u64
@@ -337,6 +399,46 @@ fn parse_central_directory(
         wrapper_candidate_exact
     };
 
+    // Enforce strict payload allowlist on every entry relative to the payload root so
+    // untrusted DLLs, scripts, or unexpected executables cannot be dropped into install_dir.
+    for entry in &entries {
+        let normalized = entry.name.replace('\\', "/");
+        let trimmed = normalized.trim_end_matches('/');
+        let rel = match wrapper_dir.as_deref() {
+            Some(wrapper) => {
+                if trimmed.eq_ignore_ascii_case(wrapper) && entry.is_dir {
+                    continue;
+                }
+                let prefix = format!("{wrapper}/");
+                if trimmed.len() >= prefix.len()
+                    && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+                {
+                    &trimmed[prefix.len()..]
+                } else {
+                    bail!(
+                        "ZIP archive entry '{}' is outside wrapper folder '{}'",
+                        entry.name,
+                        wrapper
+                    );
+                }
+            }
+            None => trimmed,
+        };
+
+        if entry.is_dir {
+            if !is_allowed_release_dir_path(rel) {
+                bail!("ZIP archive contains disallowed directory '{}'", entry.name);
+            }
+        } else if !is_allowed_release_entry_path(rel, expected_exe_name) {
+            bail!(
+                "ZIP archive contains disallowed file '{}' (only {}, {}, and plugins/{{syntax,themes,icons}} assets are permitted)",
+                entry.name,
+                expected_exe_name,
+                UPDATER_EXE_NAME
+            );
+        }
+    }
+
     Ok((entries, wrapper_dir))
 }
 
@@ -365,8 +467,9 @@ fn extract_single_entry(
         .context("ZIP local header offset overflow")?;
 
     file.seek(SeekFrom::Start(data_offset))?;
-    let mut out = File::create(dest_path)
+    let out_file = File::create(dest_path)
         .with_context(|| format!("failed to create extracted file '{}'", dest_path.display()))?;
+    let mut out = BufWriter::with_capacity(64 * 1024, out_file);
 
     let mut crc = Crc32Hasher::new();
     let written = match entry.compression_method {
@@ -377,10 +480,12 @@ fn extract_single_entry(
                     entry.name
                 );
             }
-            copy_limited_with_crc(file.take(entry.compressed_size), &mut out, &mut crc, entry.uncompressed_size)?
+            let reader = BufReader::with_capacity(64 * 1024, file.take(entry.compressed_size));
+            copy_limited_with_crc(reader, &mut out, &mut crc, entry.uncompressed_size)?
         }
         COMPRESSION_DEFLATE => {
-            let compressed_reader = file.take(entry.compressed_size);
+            let compressed_reader =
+                BufReader::with_capacity(64 * 1024, file.take(entry.compressed_size));
             let decoder = DeflateDecoder::new(compressed_reader);
             copy_limited_with_crc(decoder, &mut out, &mut crc, entry.uncompressed_size)?
         }
@@ -453,10 +558,17 @@ fn build_safe_child_path(root: &Path, normalized_rel: &str) -> Result<PathBuf> {
 fn collect_relative_files(root: &Path, current: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(current)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            bail!(
+                "refusing to traverse symlink '{}' inside staging directory",
+                entry.path().display()
+            );
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             collect_relative_files(root, &path, out)?;
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .context("extracted file escaped payload root")?;

@@ -231,7 +231,11 @@ pub fn render_update_modal(
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(palette.tab_hover_bg))
                                 .on_mouse_up(MouseButton::Left, move |_, _window, cx| {
-                                    cx.open_url(&release_url);
+                                    if crate::updater::validate_https_github_url(&release_url)
+                                        .is_ok()
+                                    {
+                                        cx.open_url(&release_url);
+                                    }
                                 })
                                 .child("View Release"),
                         )
@@ -293,18 +297,43 @@ pub fn render_update_modal(
                                         )
                                 })
                                 .when(is_busy, |actions| {
-                                    actions.child(
-                                        div()
-                                            .px(px(14.0))
-                                            .py(px(6.0))
-                                            .rounded(px(5.0))
-                                            .border_1()
-                                            .border_color(palette.border_subtle)
-                                            .bg(palette.tab_bar_bg)
-                                            .text_size(px(12.0))
-                                            .text_color(palette.text_muted)
-                                            .child("Working..."),
-                                    )
+                                    actions
+                                        .child(
+                                            div()
+                                                .id("update-busy-close-button")
+                                                .px(px(12.0))
+                                                .py(px(6.0))
+                                                .rounded(px(5.0))
+                                                .border_1()
+                                                .border_color(palette.border)
+                                                .bg(palette.tab_bar_bg)
+                                                .text_size(px(12.0))
+                                                .text_color(palette.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.bg(palette.tab_hover_bg)
+                                                        .text_color(palette.text_primary)
+                                                })
+                                                .on_mouse_up(
+                                                    MouseButton::Left,
+                                                    cx.listener(|ws, _, window, cx| {
+                                                        ws.dismiss_update_prompt(window, cx);
+                                                    }),
+                                                )
+                                                .child("Dismiss"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(14.0))
+                                                .py(px(6.0))
+                                                .rounded(px(5.0))
+                                                .border_1()
+                                                .border_color(palette.border_subtle)
+                                                .bg(palette.tab_bar_bg)
+                                                .text_size(px(12.0))
+                                                .text_color(palette.text_muted)
+                                                .child("Working..."),
+                                        )
                                 }),
                         ),
                 ),

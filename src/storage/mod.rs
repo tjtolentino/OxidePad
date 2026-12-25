@@ -1,4 +1,5 @@
 mod file_associations;
+mod os_fs;
 mod session;
 mod status_log;
 
@@ -6,16 +7,18 @@ pub use file_associations::{
     DEFAULT_FILE_ICON_FILENAME, FileAssociationPlan, RegistryWriteOp, WINDOWS_APP_DESCRIPTION,
     WINDOWS_CAPABILITIES_SUBKEY, WINDOWS_DEFAULT_APPS_FALLBACK_URI, WINDOWS_DEFAULT_APPS_URI,
     WINDOWS_GENERIC_PROG_ID, WINDOWS_REGISTERED_APP_NAME, build_windows_association_plan,
-    register_as_windows_default_handler, resolve_icon_location_for_group, sanitize_extension,
-    sanitize_icon_stem, sanitize_prog_id_suffix,
+    register_as_windows_default_handler, resolve_icon_location_for_group, sanitize_display_name,
+    sanitize_extension, sanitize_icon_stem, sanitize_prog_id_suffix,
 };
+pub use os_fs::{InstanceLock, open_regular_file_no_follow};
 pub use session::{
-    AppSettings, ExternalFileChange, FileFingerprint, LoadedSession, MAX_DOCUMENT_FILE_BYTES,
-    MAX_RECENT_FILES, MAX_SESSION_FILE_BYTES, RestoredTab, SessionManifest, SessionStore,
-    TabPosition, TabSessionEntry, default_editor_font_family, file_fingerprint,
-    inspect_external_file_change, is_status_log_path, normalize_startup_untitled, paths_match,
-    read_file_to_string_limited, read_regular_file_with_fingerprint, record_recent_file,
-    strip_status_log_documents, write_file_atomic,
+    AppSettings, AutosaveOutcome, BackgroundRecoveryTask, ExternalFileChange, FileFingerprint,
+    LoadedSession, MAX_DOCUMENT_FILE_BYTES, MAX_RECENT_FILES, MAX_SESSION_FILE_BYTES, RestoredTab,
+    SessionManifest, SessionStore, TabPosition, TabSessionEntry, default_editor_font_family,
+    file_fingerprint, inspect_external_file_change, is_status_log_path,
+    normalize_startup_untitled, paths_match, read_file_to_string_limited,
+    read_regular_file_with_fingerprint, record_recent_file, strip_status_log_documents,
+    write_file_atomic,
 };
 pub use status_log::{
     MAX_STATUS_LOG_ENTRIES, STATUS_LOG_FILENAME, StatusLog, current_local_timestamp,

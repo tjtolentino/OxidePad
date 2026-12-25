@@ -184,10 +184,27 @@ pub struct ThemePluginManifest {
 
 impl ThemePluginManifest {
     pub fn compile(self) -> anyhow::Result<(ThemeInfo, ThemePalette)> {
+        const MAX_THEME_ID_LEN: usize = 64;
+        const MAX_THEME_NAME_LEN: usize = 128;
+
         let trimmed_id = self.id.trim();
         let trimmed_name = self.name.trim();
         if trimmed_id.is_empty() || trimmed_name.is_empty() {
             bail!("theme plugin id and name must not be empty");
+        }
+        if trimmed_id.len() > MAX_THEME_ID_LEN {
+            bail!(
+                "theme plugin id '{}' exceeds max length ({} bytes)",
+                trimmed_id,
+                MAX_THEME_ID_LEN
+            );
+        }
+        if trimmed_name.len() > MAX_THEME_NAME_LEN {
+            bail!(
+                "theme plugin '{}' name exceeds max length ({} bytes)",
+                trimmed_id,
+                MAX_THEME_NAME_LEN
+            );
         }
         if !trimmed_id
             .chars()
@@ -251,6 +268,9 @@ impl ThemePluginManifest {
 
 pub fn parse_hex_color(raw: &str) -> anyhow::Result<Rgba> {
     let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("expected #RRGGBB or #RRGGBBAA hex color, got '{}'", raw);
+    }
     match hex.len() {
         6 => {
             let rgb_val = u32::from_str_radix(hex, 16)
@@ -304,7 +324,11 @@ impl ThemeRegistry {
             return 0;
         };
         let mut paths: Vec<_> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter_map(|e| {
+                let entry = e.ok()?;
+                // Skip symlinks and subdirectories before opening.
+                entry.file_type().ok()?.is_file().then(|| entry.path())
+            })
             .filter(|p| {
                 p.extension()
                     .and_then(|e| e.to_str())

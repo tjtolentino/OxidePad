@@ -10,11 +10,12 @@ use oxidepad::storage::{AppSettings, SessionStore};
 use oxidepad::syntax::SyntaxRegistry;
 use oxidepad::updater::{
     LATEST_RELEASE_API_URL, UPDATER_EXE_NAME, UPDATER_LOG_FILE_NAME, UPDATER_OLD_EXE_NAME,
-    UpdateCheckOutcome, UpdateConfig, UpdateRunOutcome, UpdateSource, compute_file_sha256,
-    evaluate_release_update, extract_update_zip, format_release_notes_tab, format_sha256_manifest,
+    UpdateCheckOutcome, UpdateConfig, UpdateLogger, UpdateRunOutcome, UpdateSource,
+    compute_file_sha256, evaluate_release_update, extract_update_zip, format_multi_sha256_manifest,
+    format_release_notes_tab, format_sha256_manifest, is_allowed_release_entry_path,
     is_newer_version, is_safe_archive_entry_path, parse_release_update, parse_sha256_manifest,
-    parse_version, run_update_workflow, validate_https_github_url, validate_update_zip,
-    verify_dir_writable, verify_file_sha256,
+    parse_version, resolve_redirect_url, run_update_workflow, validate_https_github_url,
+    validate_update_zip, verify_dir_writable, verify_file_sha256,
 };
 
 /// Minimal IEEE CRC-32 for building valid uncompressed (STORE) ZIP archives in tests
@@ -659,12 +660,22 @@ fn update_workflow_verifies_hash_replaces_files_logs_and_cleans_up() {
     fs::write(install_dir.join("plugins/syntax/rust.toml"), b"old-rust").unwrap();
 
     let new_exe_bytes = b"new-verified-oxidepad-binary-v2";
-    let temp_hash_file = root.path().join("new_exe_for_hash.bin");
-    fs::write(&temp_hash_file, new_exe_bytes).unwrap();
-    let expected_hash = compute_file_sha256(&temp_hash_file).unwrap();
+    let new_updater_bytes = b"new-updater-v2";
+    let temp_exe_file = root.path().join("new_exe_for_hash.bin");
+    let temp_updater_file = root.path().join("new_updater_for_hash.bin");
+    fs::write(&temp_exe_file, new_exe_bytes).unwrap();
+    fs::write(&temp_updater_file, new_updater_bytes).unwrap();
+    let expected_hash = compute_file_sha256(&temp_exe_file).unwrap();
+    let expected_updater_hash = compute_file_sha256(&temp_updater_file).unwrap();
 
-    let checksum_manifest =
-        format_sha256_manifest("26.12.25", "oxidepad.exe", &expected_hash).unwrap();
+    let checksum_manifest = format_multi_sha256_manifest(
+        "26.12.25",
+        &[
+            ("oxidepad.exe", &expected_hash),
+            (UPDATER_EXE_NAME, &expected_updater_hash),
+        ],
+    )
+    .unwrap();
     let release_json = br###"{
         "tag_name": "v26.12.25",
         "name": "OxidePad v26.12.25",
@@ -746,14 +757,18 @@ fn update_workflow_verifies_hash_replaces_files_logs_and_cleans_up() {
 }
 
 #[test]
-fn update_workflow_restores_old_binary_on_hash_mismatch() {
+fn update_workflow_aborts_before_modifying_install_dir_on_hash_mismatch() {
     let root = tempfile::tempdir().expect("tempdir");
     let install_dir = root.path().join("app_folder");
     let notes_dest = root.path().join("app_data/pending_update_notes.md");
-    fs::create_dir_all(&install_dir).unwrap();
+    fs::create_dir_all(install_dir.join("plugins/syntax")).unwrap();
 
     let original_exe_bytes = b"trusted-original-oxidepad-v1";
+    let original_updater_bytes = b"trusted-original-updater-v1";
+    let original_plugin_bytes = b"id = \"rust\"";
     fs::write(install_dir.join("oxidepad.exe"), original_exe_bytes).unwrap();
+    fs::write(install_dir.join(UPDATER_EXE_NAME), original_updater_bytes).unwrap();
+    fs::write(install_dir.join("plugins/syntax/rust.toml"), original_plugin_bytes).unwrap();
 
     // Checksum manifest expects a different hash than the tampered exe inside the zip.
     let expected_hash = "A".repeat(64);
@@ -769,7 +784,11 @@ fn update_workflow_restores_old_binary_on_hash_mismatch() {
     }"#
     .to_vec();
 
-    let zip_bytes = build_deflated_zip(&[("oxidepad.exe", b"tampered-binary-v2")]);
+    let zip_bytes = build_deflated_zip(&[
+        ("oxidepad.exe", b"tampered-binary-v2"),
+        (UPDATER_EXE_NAME, b"tampered-updater-v2"),
+        ("plugins/syntax/rust.toml", b"tampered-plugin"),
+    ]);
     let source = MockUpdateSource {
         release_json,
         checksum_text: checksum_manifest,
@@ -781,21 +800,149 @@ fn update_workflow_restores_old_binary_on_hash_mismatch() {
     config.skip_relaunch = true;
 
     let err = run_update_workflow(&config, &source)
-        .expect_err("hash mismatch must fail and trigger rollback");
+        .expect_err("hash mismatch must abort before modifying install_dir");
     assert!(err.to_string().contains("SHA-256 mismatch"));
 
-    // Original binary was restored intact, backup was moved back, and notes were NOT delivered.
+    // Original binary, updater, and plugins remain completely untouched, and notes were NOT delivered.
     assert_eq!(
         fs::read(install_dir.join("oxidepad.exe")).unwrap(),
         original_exe_bytes
     );
+    assert_eq!(
+        fs::read(install_dir.join(UPDATER_EXE_NAME)).unwrap(),
+        original_updater_bytes
+    );
+    assert_eq!(
+        fs::read(install_dir.join("plugins/syntax/rust.toml")).unwrap(),
+        original_plugin_bytes
+    );
     assert!(!install_dir.join("oxidepad.exe.bak").exists());
     assert!(!notes_dest.exists());
 
-    // UpdateOxidePad.log recorded the mismatch and rollback.
+    // UpdateOxidePad.log recorded the staging mismatch.
     let log_content = fs::read_to_string(install_dir.join(UPDATER_LOG_FILE_NAME)).unwrap();
-    assert!(log_content.contains("SHA-256 verification FAILED"));
-    assert!(log_content.contains("Restored previous executable"));
+    assert!(log_content.contains("SHA-256 verification FAILED in staging"));
+}
+
+#[test]
+fn sha256_manifest_handles_multibyte_utf8_without_panicking_and_rejects_conflicts() {
+    let valid_hash = "A".repeat(64);
+    let other_hash = "B".repeat(64);
+
+    // Multi-byte UTF-8 lines where byte offset 8 falls inside a multi-byte char must never panic.
+    let utf8_manifest = format!(
+        "# 日本語テスト\n# Version: 26.12.25\n🚀🔥✨\n{valid_hash}  oxidepad.exe\n{other_hash}  updateoxidepad.exe\n"
+    );
+    let parsed = parse_sha256_manifest(&utf8_manifest).expect("UTF-8 comments should parse safely");
+    assert_eq!(parsed.version.as_deref(), Some("26.12.25"));
+    assert_eq!(parsed.hash_for("oxidepad.exe"), Some(valid_hash.as_str()));
+    assert_eq!(
+        parsed.hash_for("updateoxidepad.exe"),
+        Some(other_hash.as_str())
+    );
+
+    // Conflicting duplicate hashes for the same filename must be rejected.
+    let conflicting = format!("{valid_hash}  oxidepad.exe\n{other_hash}  OXIDEPAD.EXE\n");
+    assert!(parse_sha256_manifest(&conflicting).is_err());
+}
+
+#[test]
+fn zip_allowlist_blocks_dlls_scripts_and_duplicate_entries() {
+    assert!(is_allowed_release_entry_path("oxidepad.exe", "oxidepad.exe"));
+    assert!(is_allowed_release_entry_path(
+        "updateoxidepad.exe",
+        "oxidepad.exe"
+    ));
+    assert!(is_allowed_release_entry_path(
+        "plugins/syntax/rust.toml",
+        "oxidepad.exe"
+    ));
+    assert!(is_allowed_release_entry_path(
+        "plugins/themes/nord.toml",
+        "oxidepad.exe"
+    ));
+    assert!(is_allowed_release_entry_path(
+        "plugins/icons/rust.ico",
+        "oxidepad.exe"
+    ));
+
+    // Disallowed DLLs, scripts, unexpected exes, and nested paths must be rejected.
+    for blocked in [
+        "winhttp.dll",
+        "d3d11.dll",
+        "evil.bat",
+        "payload.ps1",
+        "other.exe",
+        "plugins/syntax/evil.dll",
+        "plugins/syntax/nested/rust.toml",
+        "plugins/unknown/foo.toml",
+    ] {
+        assert!(
+            !is_allowed_release_entry_path(blocked, "oxidepad.exe"),
+            "should block disallowed archive path '{blocked}'"
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Archive containing a side-loaded DLL must be rejected before extraction.
+    let dll_zip = dir.path().join("dll.zip");
+    fs::write(
+        &dll_zip,
+        build_stored_zip(&[
+            ("oxidepad.exe", b"legit"),
+            ("winhttp.dll", b"hijack"),
+        ]),
+    )
+    .unwrap();
+    assert!(validate_update_zip(&dll_zip, "oxidepad.exe").is_err());
+
+    // Archive containing duplicate / case-colliding entries must be rejected.
+    let dup_zip = dir.path().join("dup.zip");
+    fs::write(
+        &dup_zip,
+        build_stored_zip(&[
+            ("oxidepad.exe", b"first"),
+            ("OXIDEPAD.EXE", b"second"),
+        ]),
+    )
+    .unwrap();
+    assert!(validate_update_zip(&dup_zip, "oxidepad.exe").is_err());
+}
+
+#[test]
+fn redirect_url_resolution_blocks_untrusted_hosts_and_non_443_ports() {
+    let base = validate_https_github_url(
+        "https://github.com/tjtolentino/OxidePad/releases/download/v26.12.25/oxidepad_261225a.zip",
+    )
+    .unwrap();
+
+    // Redirect to trusted GitHub CDN succeeds.
+    assert!(
+        resolve_redirect_url(
+            &base,
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        )
+        .is_ok()
+    );
+    // Relative redirect on trusted host succeeds.
+    assert_eq!(
+        resolve_redirect_url(&base, "/tjtolentino/OxidePad/releases/latest").unwrap(),
+        "https://github.com/tjtolentino/OxidePad/releases/latest"
+    );
+
+    // Redirect to arbitrary external host, HTTP downgrade, untrusted githubusercontent subdomain, or non-443 port fails.
+    for bad in [
+        "https://evil.example.com/payload.zip",
+        "http://github.com/tjtolentino/OxidePad/releases/latest",
+        "https://gist.githubusercontent.com/attacker/1/raw/oxidepad.zip",
+        "https://github.com:8443/tjtolentino/OxidePad/releases/latest",
+    ] {
+        assert!(
+            resolve_redirect_url(&base, bad).is_err(),
+            "should block redirect target '{bad}'"
+        );
+    }
 }
 
 #[test]
@@ -849,4 +996,42 @@ fn update_workflow_skips_when_up_to_date_and_rejects_checksum_version_mismatch()
         fs::read(install_dir.join("oxidepad.exe")).unwrap(),
         b"current-exe"
     );
+}
+
+#[test]
+fn archive_entry_guard_blocks_windows_device_names_and_updater_log_rotates_past_limit() {
+    for unsafe_path in [
+        "CON",
+        "plugins/NUL.toml",
+        "plugins/COM1.ico",
+        "LPT9",
+        "oxidepad.exe.",
+        "oxidepad.exe ",
+        "plugins/bad*name.toml",
+        "plugins/bad?name.toml",
+        "plugins/bad|name.toml",
+        "plugins/ctrl\x07.toml",
+    ] {
+        assert!(
+            !is_safe_archive_entry_path(unsafe_path),
+            "expected unsafe ZIP entry path '{unsafe_path}' to be rejected"
+        );
+    }
+    assert!(is_safe_archive_entry_path("plugins/syntax/rust.toml"));
+
+    // UpdateLogger rotates logs >= 1 MiB to `<log>.1` before appending new entries.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log_path = dir.path().join(UPDATER_LOG_FILE_NAME);
+    fs::write(&log_path, vec![b'x'; 1024 * 1024 + 16]).unwrap();
+
+    let mut logger = UpdateLogger::open(log_path.clone());
+    logger.info("fresh session after rotation");
+    drop(logger);
+
+    let rotated = dir.path().join(format!("{UPDATER_LOG_FILE_NAME}.1"));
+    assert!(rotated.is_file(), "expected rotated .1 backup log");
+    assert!(fs::metadata(&rotated).unwrap().len() >= 1024 * 1024);
+    let fresh = fs::read_to_string(&log_path).unwrap();
+    assert!(fresh.contains("fresh session after rotation"));
+    assert!(fresh.len() < 1024);
 }

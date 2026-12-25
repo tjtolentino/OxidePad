@@ -3311,7 +3311,7 @@ dependencies = [
 
 [[package]]
 name = "oxidepad"
-version = "26.12.24"
+version = "26.12.25"
 dependencies = [
  "anyhow",
  "crc32fast",

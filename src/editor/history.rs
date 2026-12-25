@@ -7,7 +7,7 @@ pub struct HistoryEntry {
     pub rope: Rope,
     pub anchor: usize,
     pub head: usize,
-    pub revision: u64,
+    pub content_id: u64,
 }
 
 #[derive(Debug, Clone)]

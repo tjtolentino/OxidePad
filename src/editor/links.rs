@@ -96,7 +96,11 @@ pub fn sanitize_openable_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > MAX_OPENABLE_URL_BYTES
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '"' | '\'' | '`' | '<' | '>' | '\\')
+        })
     {
         return None;
     }
@@ -179,17 +183,11 @@ fn authority_slice(after_scheme: &str) -> &str {
 
 fn has_valid_authority(after_scheme: &str) -> bool {
     let authority = authority_slice(after_scheme);
-    if authority.is_empty() {
+    // Reject empty authorities and `userinfo@` phishing forms such as `https://trusted.com@evil.com`.
+    if authority.is_empty() || authority.contains('@') {
         return false;
     }
-
-    // Strip optional `userinfo@` prefix.
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, right)| right);
-    if host_port.is_empty() {
-        return false;
-    }
+    let host_port = authority;
 
     // Bracketed IPv6 literal, e.g. `[::1]` or `[::1]:5173`.
     if let Some(rest) = host_port.strip_prefix('[') {
@@ -293,14 +291,42 @@ fn is_valid_tld(tld: &str) -> bool {
 }
 
 /// Strips trailing sentence punctuation and unmatched closing brackets/parentheses/braces
-/// so URLs wrapped in prose, Markdown (`[text](url)`), or code stay clean.
+/// in O(N) time so URLs wrapped in prose, Markdown (`[text](url)`), or code stay clean.
 fn trim_trailing_url_punctuation(mut s: &str) -> &str {
+    let mut open_paren = 0usize;
+    let mut close_paren = 0usize;
+    let mut open_bracket = 0usize;
+    let mut close_bracket = 0usize;
+    let mut open_brace = 0usize;
+    let mut close_brace = 0usize;
+
+    for ch in s.chars() {
+        match ch {
+            '(' => open_paren += 1,
+            ')' => close_paren += 1,
+            '[' => open_bracket += 1,
+            ']' => close_bracket += 1,
+            '{' => open_brace += 1,
+            '}' => close_brace += 1,
+            _ => {}
+        }
+    }
+
     while let Some(last) = s.chars().next_back() {
         let should_trim = match last {
             '.' | ',' | ';' | ':' | '!' | '?' => true,
-            ')' => count_char(s, ')') > count_char(s, '('),
-            ']' => count_char(s, ']') > count_char(s, '['),
-            '}' => count_char(s, '}') > count_char(s, '{'),
+            ')' if close_paren > open_paren => {
+                close_paren -= 1;
+                true
+            }
+            ']' if close_bracket > open_bracket => {
+                close_bracket -= 1;
+                true
+            }
+            '}' if close_brace > open_brace => {
+                close_brace -= 1;
+                true
+            }
             _ => false,
         };
 
@@ -311,8 +337,4 @@ fn trim_trailing_url_punctuation(mut s: &str) -> &str {
         }
     }
     s
-}
-
-fn count_char(s: &str, target: char) -> usize {
-    s.chars().filter(|&ch| ch == target).count()
 }

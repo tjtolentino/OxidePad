@@ -33,6 +33,8 @@ fn parses_rgb_and_rgba_hex_and_rejects_invalid_themes() {
     assert!(parse_hex_color("#181b21").is_ok());
     assert!(parse_hex_color("#4c8dff3d").is_ok());
     assert!(parse_hex_color("#12345").is_err());
+    assert!(parse_hex_color("#+12345").is_err());
+    assert!(parse_hex_color("+123456").is_err());
 
     let temp = tempfile::tempdir().expect("tempdir");
     fs::write(
@@ -43,10 +45,30 @@ name = "Broken"
 "#,
     )
     .unwrap();
+    let long_id = "t".repeat(70);
+    fs::write(
+        temp.path().join("too_long.toml"),
+        format!(
+            "id = \"{long_id}\"\nname = \"Too Long\"\n\
+             [ui]\napp_bg=\"#000000\"\ntoolbar_bg=\"#000000\"\ntab_bar_bg=\"#000000\"\n\
+             tab_active_bg=\"#000000\"\ntab_hover_bg=\"#000000\"\neditor_bg=\"#000000\"\n\
+             gutter_bg=\"#000000\"\nactive_line_bg=\"#000000\"\nstatus_bar_bg=\"#000000\"\n\
+             elevated_bg=\"#000000\"\nborder=\"#000000\"\nborder_subtle=\"#000000\"\n\
+             text_primary=\"#ffffff\"\ntext_secondary=\"#ffffff\"\ntext_muted=\"#ffffff\"\n\
+             accent=\"#ffffff\"\naccent_soft=\"#ffffff\"\nselection_bg=\"#ffffff\"\n\
+             find_match_bg=\"#ffffff\"\ncursor=\"#ffffff\"\ndirty_dot=\"#ffffff\"\n\
+             saved_badge=\"#ffffff\"\n\
+             [syntax]\nplain=\"#ffffff\"\nkeyword=\"#ffffff\"\ntype_name=\"#ffffff\"\n\
+             function=\"#ffffff\"\nstring=\"#ffffff\"\nnumber=\"#ffffff\"\n\
+             comment=\"#ffffff\"\noperator=\"#ffffff\"\nattribute=\"#ffffff\"\n\
+             heading=\"#ffffff\"\nconstant=\"#ffffff\"\n"
+        ),
+    )
+    .unwrap();
 
     let mut reg = ThemeRegistry::empty();
     let count = reg.load_themes_dir(temp.path());
     assert_eq!(count, 0);
-    assert_eq!(reg.load_warnings.len(), 1);
+    assert_eq!(reg.load_warnings.len(), 2);
 }
 

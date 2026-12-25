@@ -1,34 +1,47 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use anyhow::bail;
 
+use crate::storage::os_fs::InstanceLock;
 use crate::storage::{SessionStore, read_file_to_string_limited, write_file_atomic};
 
 pub const MAX_STATUS_LOG_ENTRIES: usize = 100;
 pub const STATUS_LOG_FILENAME: &str = "oxidepad.log";
 const MAX_STATUS_LOG_READ_BYTES: u64 = 512 * 1024;
+const STATUS_LOG_LOCK_TIMEOUT_MS: u64 = 500;
 
-/// Persists the latest 100 timestamped status bar messages next to the executable.
+type AsyncLogSender = Arc<Mutex<Option<mpsc::Sender<(String, String)>>>>;
+
+/// Persists the latest 100 timestamped status bar messages next to the executable (or in
+/// the per-user app-data directory when the install folder is read-only).
 #[derive(Debug, Clone)]
 pub struct StatusLog {
     path: PathBuf,
+    async_tx: AsyncLogSender,
 }
 
 impl StatusLog {
-    /// Returns `<executable_dir>/oxidepad.log`, falling back to the app data directory
-    /// only if the current executable path cannot be resolved.
+    /// Returns `<executable_dir>/oxidepad.log` when the executable directory is writable,
+    /// falling back to the private per-user app data directory (e.g. under `Program Files`).
     pub fn default_path() -> PathBuf {
-        let dir = std::env::current_exe()
+        let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf))
-            .unwrap_or_else(SessionStore::default_app_dir);
-        dir.join(STATUS_LOG_FILENAME)
+            .filter(|dir| is_dir_writable(dir));
+        exe_dir
+            .unwrap_or_else(SessionStore::default_app_dir)
+            .join(STATUS_LOG_FILENAME)
     }
 
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            async_tx: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn with_default_path() -> Self {
@@ -37,6 +50,34 @@ impl StatusLog {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Queues a timestamped status message onto a dedicated background writer thread so UI
+    /// status updates never block the GPUI render thread with disk I/O or `FlushFileBuffers`.
+    pub fn record_async(&self, message: &str) {
+        let cleaned = sanitize_log_message(message);
+        if cleaned.is_empty() {
+            return;
+        }
+        let ts = current_local_timestamp();
+        let Ok(mut guard) = self.async_tx.lock() else {
+            return;
+        };
+        if guard.is_none() {
+            let (tx, rx) = mpsc::channel::<(String, String)>();
+            let writer_log = StatusLog::new(self.path.clone());
+            let _ = std::thread::Builder::new()
+                .name("oxidepad-status-log".to_owned())
+                .spawn(move || {
+                    while let Ok((msg, timestamp)) = rx.recv() {
+                        let _ = writer_log.record_with_timestamp(&msg, &timestamp);
+                    }
+                });
+            *guard = Some(tx);
+        }
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send((cleaned, ts));
+        }
     }
 
     /// Creates an empty log file if one does not exist yet, refusing symlinks.
@@ -63,11 +104,22 @@ impl StatusLog {
     }
 
     /// Appends `message` prefixed with an explicit `timestamp` and trims to the latest 100 lines.
+    /// Uses a sibling OS lockfile so concurrent OxidePad instances never clobber log entries.
     pub fn record_with_timestamp(&self, message: &str, timestamp: &str) -> anyhow::Result<()> {
         let cleaned = sanitize_log_message(message);
         if cleaned.is_empty() {
             return Ok(());
         }
+        let clean_ts = sanitize_log_message(timestamp);
+        if clean_ts.is_empty() {
+            return Ok(());
+        }
+
+        let lock_path = self.lock_path();
+        let _guard = InstanceLock::acquire_with_timeout(
+            &lock_path,
+            Duration::from_millis(STATUS_LOG_LOCK_TIMEOUT_MS),
+        )?;
 
         let mut entries = match fs::symlink_metadata(&self.path) {
             Ok(meta) => {
@@ -77,20 +129,17 @@ impl StatusLog {
                         self.path.display()
                     );
                 }
-                read_file_to_string_limited(&self.path, MAX_STATUS_LOG_READ_BYTES)
-                    .map(|raw| {
-                        raw.lines()
-                            .filter(|line| !line.trim().is_empty())
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default()
+                let raw = read_file_to_string_limited(&self.path, MAX_STATUS_LOG_READ_BYTES)?;
+                raw.lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect()
             }
             Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
             Err(err) => return Err(err.into()),
         };
 
-        entries.push(format!("[{timestamp}] {cleaned}"));
+        entries.push(format!("[{clean_ts}] {cleaned}"));
         if entries.len() > MAX_STATUS_LOG_ENTRIES {
             let excess = entries.len() - MAX_STATUS_LOG_ENTRIES;
             entries.drain(..excess);
@@ -99,6 +148,25 @@ impl StatusLog {
         let mut payload = entries.join("\n");
         payload.push('\n');
         write_file_atomic(&self.path, payload.as_bytes())
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        let mut os = self.path.as_os_str().to_os_string();
+        os.push(".lock");
+        PathBuf::from(os)
+    }
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".oxidepad_log_probe_{}", std::process::id()));
+    let created = OpenOptions::new().write(true).create_new(true).open(&probe);
+    match created {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
     }
 }
 

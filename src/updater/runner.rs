@@ -21,9 +21,9 @@ use crate::updater::version::{
 };
 use crate::updater::zip_extract::extract_update_zip;
 
-pub const UPDATER_EXE_NAME: &str = "UpdateOxidePad.exe";
+pub const UPDATER_EXE_NAME: &str = "updateoxidepad.exe";
 pub const UPDATER_LOG_FILE_NAME: &str = "UpdateOxidePad.log";
-pub const UPDATER_OLD_EXE_NAME: &str = "UpdateOxidePad.exe.old";
+pub const UPDATER_OLD_EXE_NAME: &str = "updateoxidepad.exe.old";
 pub const DEFAULT_MAIN_EXE_NAME: &str = "oxidepad.exe";
 
 /// Configuration passed into the standalone `UpdateOxidePad` workflow.
@@ -98,10 +98,25 @@ pub struct UpdateLogger {
     file: Option<File>,
 }
 
+/// Maximum `UpdateOxidePad.log` size (1 MiB) before rotating to `UpdateOxidePad.log.1`.
+const MAX_UPDATER_LOG_BYTES: u64 = 1024 * 1024;
+
 impl UpdateLogger {
     pub fn open(log_path: PathBuf) -> Self {
-        if let Some(parent) = log_path.parent() {
-            let _ = fs::create_dir_all(parent);
+        if let Ok(meta) = fs::symlink_metadata(&log_path) {
+            if meta.file_type().is_symlink() {
+                return Self {
+                    path: log_path,
+                    file: None,
+                };
+            }
+            if meta.is_file() && meta.len() >= MAX_UPDATER_LOG_BYTES {
+                let mut rotated_os = log_path.as_os_str().to_os_string();
+                rotated_os.push(".1");
+                let rotated = PathBuf::from(rotated_os);
+                let _ = fs::remove_file(&rotated);
+                let _ = fs::rename(&log_path, &rotated);
+            }
         }
         let file = OpenOptions::new()
             .create(true)
@@ -158,6 +173,12 @@ pub fn run_update_workflow(
     config: &UpdateConfig,
     source: &dyn UpdateSource,
 ) -> Result<UpdateRunOutcome> {
+    if !config.install_dir.is_dir() {
+        bail!(
+            "installation directory '{}' does not exist",
+            config.install_dir.display()
+        );
+    }
     let install_dir = strip_windows_verbatim_prefix(
         fs::canonicalize(&config.install_dir).unwrap_or_else(|_| config.install_dir.clone()),
     );
@@ -254,6 +275,19 @@ fn execute_update_steps(
     let expected_checksum =
         parse_sha256_manifest(&checksum_raw).context("failed to parse oxidepad.exe.sha256")?;
 
+    let expected_exe_hash = expected_checksum
+        .hash_for(&config.exe_name)
+        .with_context(|| {
+            format!(
+                "oxidepad.exe.sha256 does not contain a SHA-256 entry for '{}'",
+                config.exe_name
+            )
+        })?
+        .to_owned();
+    let expected_updater_hash = expected_checksum
+        .hash_for(UPDATER_EXE_NAME)
+        .map(ToOwned::to_owned);
+
     if let Some(checksum_ver) = expected_checksum.version.as_deref() {
         let same_version =
             match (parse_version(checksum_ver), parse_version(&update_info.latest_version)) {
@@ -268,13 +302,13 @@ fn execute_update_steps(
             );
         }
         log.info(&format!(
-            "Checksum manifest verified for version v{checksum_ver} (expected SHA-256: {})",
-            expected_checksum.sha256
+            "Checksum manifest verified for version v{checksum_ver} ({} SHA-256: {})",
+            config.exe_name, expected_exe_hash
         ));
     } else {
         log.info(&format!(
-            "Checksum manifest loaded (expected SHA-256: {})",
-            expected_checksum.sha256
+            "Checksum manifest loaded ({} SHA-256: {})",
+            config.exe_name, expected_exe_hash
         ));
     }
 
@@ -320,18 +354,88 @@ fn execute_update_steps(
         }
     };
 
-    // Step 4: Terminate running main app instances in `install_dir`.
+    // Step 4: Verify SHA-256 hashes inside staging BEFORE terminating OxidePad or mutating install_dir.
+    let staged_exe = extracted.payload_root.join(&config.exe_name);
+    log.info(&format!(
+        "Step 4/8: Pre-verifying SHA-256 hash of staged '{}' before touching install folder...",
+        staged_exe.display()
+    ));
+    let (staged_exe_ok, staged_exe_hash) = match verify_file_sha256(&staged_exe, &expected_exe_hash)
+    {
+        Ok(res) => res,
+        Err(err) => {
+            cleanup_staging_dir(&staging_dir, log);
+            return Err(err).context("failed to hash staged executable");
+        }
+    };
+    log.info(&format!(
+        "Staged {} SHA-256 — expected: {}, actual: {}",
+        config.exe_name, expected_exe_hash, staged_exe_hash
+    ));
+    if !staged_exe_ok {
+        log.error(
+            "SHA-256 verification FAILED in staging! Aborting update without modifying the existing installation.",
+        );
+        cleanup_staging_dir(&staging_dir, log);
+        bail!(
+            "SHA-256 mismatch for '{}' (expected {}, got {}); existing installation left untouched",
+            config.exe_name,
+            expected_exe_hash,
+            staged_exe_hash
+        );
+    }
+
+    let mut files_to_install = extracted.relative_files.clone();
+    let staged_updater = extracted.payload_root.join(UPDATER_EXE_NAME);
+    if staged_updater.is_file() {
+        if let Some(expected_upd) = expected_updater_hash.as_deref() {
+            let (upd_ok, actual_upd) = match verify_file_sha256(&staged_updater, expected_upd) {
+                Ok(res) => res,
+                Err(err) => {
+                    cleanup_staging_dir(&staging_dir, log);
+                    return Err(err).context("failed to hash staged updater executable");
+                }
+            };
+            log.info(&format!(
+                "Staged {UPDATER_EXE_NAME} SHA-256 — expected: {expected_upd}, actual: {actual_upd}"
+            ));
+            if !upd_ok {
+                log.error(
+                    "SHA-256 verification FAILED for staged updateoxidepad.exe! Aborting update.",
+                );
+                cleanup_staging_dir(&staging_dir, log);
+                bail!(
+                    "SHA-256 mismatch for '{UPDATER_EXE_NAME}' (expected {expected_upd}, got {actual_upd}); existing installation left untouched"
+                );
+            }
+        } else {
+            log.warn(&format!(
+                "oxidepad.exe.sha256 has no entry for {UPDATER_EXE_NAME}; skipping unauthenticated updater binary replacement."
+            ));
+            files_to_install.retain(|rel| {
+                !(rel.components().count() == 1
+                    && rel
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(UPDATER_EXE_NAME)))
+            });
+        }
+    }
+    log.info("Pre-install staging SHA-256 verification PASSED.");
+
+    // Step 5: Terminate running main app instances in `install_dir`.
     let target_exe = install_dir.join(&config.exe_name);
     log.info(&format!(
-        "Step 4/8: Closing any running instances of '{}'",
+        "Step 5/8: Closing any running instances of '{}'",
         target_exe.display()
     ));
     terminate_main_app_instances(&target_exe, config.parent_pid, log);
 
-    // Step 5: Back up the existing executable.
+    // Step 6: Back up the existing executable and replace files with a full rollback journal.
     let backup_exe = install_dir.join(format!("{}.bak", config.exe_name));
+    let backup_dir = staging_dir.join("rollback_backups");
     log.info(&format!(
-        "Step 5/8: Backing up existing executable to '{}'",
+        "Step 6/8: Backing up existing executable to '{}' and installing verified files...",
         backup_exe.display()
     ));
     let had_backup = match backup_existing_executable(&target_exe, &backup_exe, log) {
@@ -342,23 +446,24 @@ fn execute_update_steps(
         }
     };
 
-    // Step 6: Copy extracted files into `install_dir`.
-    log.info(&format!(
-        "Step 6/8: Replacing files in '{}'",
-        install_dir.display()
-    ));
+    let mut journal = RollbackJournal::new();
+    if had_backup {
+        journal.record_replaced(target_exe.clone(), backup_exe.clone());
+    }
+
     if let Err(err) = install_extracted_files(
         &extracted.payload_root,
-        &extracted.relative_files,
+        &files_to_install,
         install_dir,
+        &config.exe_name,
+        &backup_dir,
+        &mut journal,
         log,
     ) {
         log.error(&format!(
             "Failed while copying extracted files into install directory: {err:#}"
         ));
-        if had_backup {
-            restore_backup_executable(&backup_exe, &target_exe, log);
-        }
+        journal.rollback_all(log);
         cleanup_staging_dir(&staging_dir, log);
         if !config.skip_relaunch && target_exe.is_file() {
             relaunch_main_app(&target_exe, install_dir, log);
@@ -366,19 +471,16 @@ fn execute_update_steps(
         return Err(err);
     }
 
-    // Step 7: Verify SHA-256 hash of the newly installed `oxidepad.exe`.
+    // Step 7: Defense-in-depth post-install SHA-256 verification on the final installed executable.
     log.info(&format!(
-        "Step 7/8: Verifying SHA-256 hash of '{}'",
+        "Step 7/8: Verifying SHA-256 hash of installed '{}'",
         target_exe.display()
     ));
-    let (hash_matches, actual_hash) = match verify_file_sha256(&target_exe, &expected_checksum.sha256)
-    {
+    let (hash_matches, actual_hash) = match verify_file_sha256(&target_exe, &expected_exe_hash) {
         Ok(res) => res,
         Err(err) => {
             log.error(&format!("Failed to hash replaced binary: {err:#}"));
-            if had_backup {
-                restore_backup_executable(&backup_exe, &target_exe, log);
-            }
+            journal.rollback_all(log);
             cleanup_staging_dir(&staging_dir, log);
             if !config.skip_relaunch && target_exe.is_file() {
                 relaunch_main_app(&target_exe, install_dir, log);
@@ -388,27 +490,23 @@ fn execute_update_steps(
     };
 
     log.info(&format!(
-        "SHA-256 comparison — expected: {}, actual: {}",
-        expected_checksum.sha256, actual_hash
+        "Installed SHA-256 comparison — expected: {}, actual: {}",
+        expected_exe_hash, actual_hash
     ));
 
     if !hash_matches {
         log.error(
-            "SHA-256 verification FAILED! The extracted executable does not match oxidepad.exe.sha256.",
+            "Post-install SHA-256 verification FAILED! Rolling back all modified files...",
         );
-        if had_backup {
-            restore_backup_executable(&backup_exe, &target_exe, log);
-        } else {
-            let _ = fs::remove_file(&target_exe);
-        }
+        journal.rollback_all(log);
         cleanup_staging_dir(&staging_dir, log);
         if !config.skip_relaunch && target_exe.is_file() {
             relaunch_main_app(&target_exe, install_dir, log);
         }
         bail!(
-            "SHA-256 mismatch for '{}' (expected {}, got {}); previous binary was restored",
+            "SHA-256 mismatch for '{}' after install (expected {}, got {}); previous files were restored",
             config.exe_name,
-            expected_checksum.sha256,
+            expected_exe_hash,
             actual_hash
         );
     }
@@ -553,10 +651,87 @@ fn restore_backup_executable(backup_exe: &Path, target_exe: &Path, log: &mut Upd
     }
 }
 
+enum RollbackEntry {
+    Replaced { target: PathBuf, backup: PathBuf },
+    Created { target: PathBuf },
+}
+
+/// Tracks every file overwritten or created during installation so a failure at any step
+/// can atomically restore the entire installation folder to its pre-update state.
+struct RollbackJournal {
+    entries: Vec<RollbackEntry>,
+}
+
+impl RollbackJournal {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn record_replaced(&mut self, target: PathBuf, backup: PathBuf) {
+        self.entries.push(RollbackEntry::Replaced { target, backup });
+    }
+
+    fn record_created(&mut self, target: PathBuf) {
+        self.entries.push(RollbackEntry::Created { target });
+    }
+
+    fn rollback_all(&mut self, log: &mut UpdateLogger) {
+        for entry in self.entries.drain(..).rev() {
+            match entry {
+                RollbackEntry::Replaced { target, backup } => {
+                    restore_backup_executable(&backup, &target, log);
+                }
+                RollbackEntry::Created { target } => {
+                    if target.exists() {
+                        match fs::remove_file(&target) {
+                            Ok(()) => log.info(&format!(
+                                "Rollback removed newly created file '{}'",
+                                target.display()
+                            )),
+                            Err(err) => log.warn(&format!(
+                                "Rollback could not remove newly created file '{}': {err}",
+                                target.display()
+                            )),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn copy_file_with_retries(src: &Path, dst: &Path) -> Result<()> {
+    let mut last_err = None;
+    for attempt in 1..=5 {
+        match fs::copy(src, dst) {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 5 {
+                    thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
+    }
+    let err = last_err.expect("retry loop ran at least once");
+    Err(err).with_context(|| {
+        format!(
+            "failed to install '{}' -> '{}'",
+            src.display(),
+            dst.display()
+        )
+    })
+}
+
 fn install_extracted_files(
     payload_root: &Path,
     relative_files: &[PathBuf],
     install_dir: &Path,
+    main_exe_name: &str,
+    backup_dir: &Path,
+    journal: &mut RollbackJournal,
     log: &mut UpdateLogger,
 ) -> Result<()> {
     let canonical_install =
@@ -579,9 +754,16 @@ fn install_extracted_files(
             fs::create_dir_all(parent)?;
         }
 
-        // Handle self-updating `UpdateOxidePad.exe`: Windows allows renaming a running .exe
+        let is_root_single = rel_path.components().count() == 1;
+        let is_main_exe = is_root_single
+            && rel_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(main_exe_name));
+
+        // Handle self-updating `updateoxidepad.exe`: Windows allows renaming a running .exe
         // in place so the new version can be written to the original filename cleanly.
-        let is_updater_self = rel_path.components().count() == 1
+        let is_updater_self = is_root_single
             && rel_path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -597,6 +779,7 @@ fn install_extracted_files(
                         dst_path.display(),
                         old_updater_path.display()
                     ));
+                    journal.record_replaced(dst_path.clone(), old_updater_path);
                 }
                 Err(err) => {
                     log.warn(&format!(
@@ -606,15 +789,33 @@ fn install_extracted_files(
                     continue;
                 }
             }
+        } else if !is_main_exe {
+            if dst_path.exists() {
+                let plugin_backup = backup_dir.join(rel_path);
+                if let Some(parent) = plugin_backup.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&dst_path, &plugin_backup).with_context(|| {
+                    format!(
+                        "failed to back up existing file '{}' before replacement",
+                        dst_path.display()
+                    )
+                })?;
+                journal.record_replaced(dst_path.clone(), plugin_backup);
+            } else {
+                journal.record_created(dst_path.clone());
+            }
+        } else if !dst_path.exists() {
+            // Only record main exe as created if there wasn't already a backup entry for it.
+            let already_backed_up = journal.entries.iter().any(|e| {
+                matches!(e, RollbackEntry::Replaced { target, .. } if target == &dst_path)
+            });
+            if !already_backed_up {
+                journal.record_created(dst_path.clone());
+            }
         }
 
-        fs::copy(&src_path, &dst_path).with_context(|| {
-            format!(
-                "failed to install '{}' -> '{}'",
-                src_path.display(),
-                dst_path.display()
-            )
-        })?;
+        copy_file_with_retries(&src_path, &dst_path)?;
         log.info(&format!("Installed '{}'", rel_path.display()));
     }
 
@@ -711,6 +912,8 @@ mod win32_proc {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const WM_CLOSE: u32 = 0x0010;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     const MAX_PATH: usize = 260;
     const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
 
@@ -748,6 +951,7 @@ mod win32_proc {
         fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
         fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
     }
 
     #[link(name = "user32")]
@@ -809,20 +1013,38 @@ mod win32_proc {
             .to_ascii_lowercase()
     }
 
+    fn query_handle_image_path(handle: *mut c_void) -> Option<String> {
+        // Use a 1 KiB stack buffer for typical paths and fall back to 32 KiB only for long paths.
+        let mut stack_buf = [0u16; 512];
+        let mut len = stack_buf.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(handle, 0, stack_buf.as_mut_ptr(), &mut len)
+        };
+        if ok != 0 && len > 0 && (len as usize) <= stack_buf.len() {
+            let raw = String::from_utf16_lossy(&stack_buf[..len as usize]);
+            return Some(normalize_win_path(Path::new(&raw)));
+        }
+        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+
+        let mut heap_buf = vec![0u16; 32_768];
+        let mut heap_len = heap_buf.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(handle, 0, heap_buf.as_mut_ptr(), &mut heap_len)
+        };
+        if ok == 0 || heap_len == 0 || (heap_len as usize) > heap_buf.len() {
+            return None;
+        }
+        let raw = String::from_utf16_lossy(&heap_buf[..heap_len as usize]);
+        Some(normalize_win_path(Path::new(&raw)))
+    }
+
     fn query_process_image_path(pid: u32) -> Option<String> {
         let handle = WinHandle::new(unsafe {
             OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
         })?;
-        let mut buf = vec![0u16; 32_768];
-        let mut len = buf.len() as u32;
-        let ok = unsafe {
-            QueryFullProcessImageNameW(handle.as_raw(), 0, buf.as_mut_ptr(), &mut len)
-        };
-        if ok == 0 || len == 0 {
-            return None;
-        }
-        let raw = String::from_utf16_lossy(&buf[..len as usize]);
-        Some(normalize_win_path(Path::new(&raw)))
+        query_handle_image_path(handle.as_raw())
     }
 
     fn find_matching_pids(target_exe_normalized: &str, exe_name_lower: &str) -> Vec<u32> {
@@ -873,7 +1095,7 @@ mod win32_proc {
         let Some(handle) = WinHandle::new(unsafe { OpenProcess(SYNCHRONIZE, 0, pid) }) else {
             return false;
         };
-        unsafe { WaitForSingleObject(handle.as_raw(), 0) != 0 }
+        unsafe { WaitForSingleObject(handle.as_raw(), 0) == WAIT_TIMEOUT }
     }
 
     pub(super) fn close_and_terminate_matching_instances(
@@ -930,8 +1152,21 @@ mod win32_proc {
                 "PID {pid} did not exit within grace period; terminating process..."
             ));
             if let Some(handle) = WinHandle::new(unsafe {
-                OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid)
+                OpenProcess(
+                    PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                    0,
+                    pid,
+                )
             }) {
+                // Re-verify the opened process handle's image path right before termination
+                // to guard against PID reuse races.
+                if query_handle_image_path(handle.as_raw()).as_deref() != Some(target_norm.as_str())
+                {
+                    log.warn(&format!(
+                        "Skipping termination of PID {pid}: executable path no longer matches target."
+                    ));
+                    continue;
+                }
                 let terminated = unsafe { TerminateProcess(handle.as_raw(), 1) };
                 if terminated != 0 {
                     unsafe {

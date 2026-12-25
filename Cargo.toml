@@ -1,6 +1,6 @@
 [package]
 name = "oxidepad"
-version = "26.12.24"
+version = "26.12.25"
 edition = "2024"
 authors = ["tjtolentino"]
 description = "Clean, GPU-accelerated tabbed notepad replacement built with Rust and GPUI"
@@ -11,7 +11,7 @@ name = "oxidepad"
 path = "src/main.rs"
 
 [[bin]]
-name = "UpdateOxidePad"
+name = "updateoxidepad"
 path = "src/bin/update_oxidepad.rs"
 
 [dependencies]
@@ -23,7 +23,7 @@ gpui = "0.3.0"
 gpui_platform = "0.3.0"
 regex = "1.11"
 rfd = "0.15"
-ropey = "1.6"
+ropey = { version = "1.6", default-features = false, features = ["simd"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"

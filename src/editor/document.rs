@@ -11,6 +11,9 @@ use crate::editor::history::{EditHistory, HistoryEntry};
 
 /// Safety cap on total byte output of a single `replace_all` operation (128 MiB).
 const MAX_REPLACE_ALL_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum document byte budget enforced on clipboard pastes (matches `MAX_DOCUMENT_FILE_BYTES`).
+pub const MAX_DOCUMENT_BYTES: usize = 50 * 1024 * 1024;
+const MAX_FIND_MATCHES: usize = 100_000;
 
 /// Allowed bounds and default width for space-based indentation.
 pub const MIN_INDENT_SPACES: usize = 1;
@@ -199,8 +202,12 @@ pub struct Document {
     pub marked_range: Option<Range<usize>>,
     pub scroll_offset_lines: f32,
     revision: u64,
-    saved_revision: u64,
+    content_id: u64,
+    next_content_id: u64,
+    saved_content_id: u64,
+    saved_line_ending: LineEnding,
     autosaved_revision: u64,
+    last_direct_save_failed_revision: Option<u64>,
     snapshot_revision: Option<u64>,
     cached_word_count: Cell<Option<(u64, usize)>>,
     history: EditHistory,
@@ -208,12 +215,13 @@ pub struct Document {
 
 impl Document {
     pub fn new_untitled(id: impl Into<String>, untitled_index: usize) -> Self {
+        let default_line_ending = LineEnding::default();
         Self {
             id: id.into(),
             title: format!("Untitled {}", untitled_index),
             file_path: None,
             syntax_id: "plain".to_owned(),
-            line_ending: LineEnding::default(),
+            line_ending: default_line_ending,
             indent_style: IndentStyle::default(),
             indent_spaces: DEFAULT_INDENT_SPACES,
             disk_fingerprint: None,
@@ -224,8 +232,12 @@ impl Document {
             marked_range: None,
             scroll_offset_lines: 0.0,
             revision: 0,
-            saved_revision: 0,
+            content_id: 0,
+            next_content_id: 0,
+            saved_content_id: 0,
+            saved_line_ending: default_line_ending,
             autosaved_revision: 0,
+            last_direct_save_failed_revision: None,
             snapshot_revision: None,
             cached_word_count: Cell::new(Some((0, 0))),
             history: EditHistory::default(),
@@ -257,8 +269,12 @@ impl Document {
             marked_range: None,
             scroll_offset_lines: 0.0,
             revision: 0,
-            saved_revision: 0,
+            content_id: 0,
+            next_content_id: 0,
+            saved_content_id: 0,
+            saved_line_ending: line_ending,
             autosaved_revision: 0,
+            last_direct_save_failed_revision: None,
             snapshot_revision: None,
             cached_word_count: Cell::new(None),
             history: EditHistory::default(),
@@ -324,8 +340,12 @@ impl Document {
         let max_scroll = self.line_count().saturating_sub(1) as f32;
         self.scroll_offset_lines = self.scroll_offset_lines.clamp(0.0, max_scroll);
         self.revision = self.revision.wrapping_add(1);
-        self.saved_revision = self.revision;
+        self.next_content_id = self.next_content_id.wrapping_add(1);
+        self.content_id = self.next_content_id;
+        self.saved_content_id = self.content_id;
+        self.saved_line_ending = self.line_ending;
         self.autosaved_revision = self.revision;
+        self.last_direct_save_failed_revision = None;
         self.snapshot_revision = None;
         self.cached_word_count.set(None);
         self.history.clear();
@@ -411,7 +431,7 @@ impl Document {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.revision != self.saved_revision
+        self.content_id != self.saved_content_id || self.line_ending != self.saved_line_ending
     }
 
     /// Returns `true` when closing this tab could lose unsaved work:
@@ -455,17 +475,33 @@ impl Document {
     }
 
     pub fn mark_saved(&mut self) {
-        self.saved_revision = self.revision;
+        self.saved_content_id = self.content_id;
+        self.saved_line_ending = self.line_ending;
         self.autosaved_revision = self.revision;
+        self.last_direct_save_failed_revision = None;
     }
 
     pub fn mark_autosaved(&mut self) {
         self.autosaved_revision = self.revision;
     }
 
+    /// Returns `true` when direct file autosave has not already failed/blocked at this revision.
+    pub fn should_attempt_direct_autosave(&self) -> bool {
+        self.last_direct_save_failed_revision != Some(self.revision)
+    }
+
+    /// Records that direct disk autosave failed or was blocked at the current revision so
+    /// the periodic autosave timer backs off until the user edits or manually saves.
+    pub fn mark_direct_save_failed(&mut self) {
+        self.last_direct_save_failed_revision = Some(self.revision);
+    }
+
     pub fn mark_dirty_recovered(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        self.next_content_id = self.next_content_id.wrapping_add(1);
+        self.content_id = self.next_content_id;
         self.autosaved_revision = self.revision;
+        self.last_direct_save_failed_revision = None;
     }
 
     pub fn cursor_offset(&self) -> usize {
@@ -649,7 +685,9 @@ impl Document {
     }
 
     pub fn utf16_range_to_utf8(&self, range: &Range<usize>) -> Range<usize> {
-        self.utf16_to_utf8_offset(range.start)..self.utf16_to_utf8_offset(range.end)
+        let a = self.utf16_to_utf8_offset(range.start);
+        let b = self.utf16_to_utf8_offset(range.end);
+        a.min(b)..a.max(b)
     }
 
     pub fn set_cursor(&mut self, byte_offset: usize) {
@@ -681,7 +719,7 @@ impl Document {
             rope: self.rope.clone(),
             anchor: self.anchor,
             head: self.head,
-            revision: self.revision,
+            content_id: self.content_id,
         }
     }
 
@@ -696,7 +734,9 @@ impl Document {
             self.rope = prev.rope;
             self.anchor = prev.anchor;
             self.head = prev.head;
-            self.revision = prev.revision;
+            self.content_id = prev.content_id;
+            self.revision = self.revision.wrapping_add(1);
+            self.cached_word_count.set(None);
             self.marked_range = None;
             self.preferred_column = None;
             true
@@ -711,7 +751,9 @@ impl Document {
             self.rope = next.rope;
             self.anchor = next.anchor;
             self.head = next.head;
-            self.revision = next.revision;
+            self.content_id = next.content_id;
+            self.revision = self.revision.wrapping_add(1);
+            self.cached_word_count.set(None);
             self.marked_range = None;
             self.preferred_column = None;
             true
@@ -720,12 +762,71 @@ impl Document {
         }
     }
 
+    /// Returns `true` when replacing `range` with `replacement` keeps the document within
+    /// `MAX_DOCUMENT_BYTES` (preventing clipboard OOM and crash-recovery truncation).
+    pub fn can_accept_replacement(&self, range: Range<usize>, replacement: &str) -> bool {
+        let start = self.clamp_to_char_boundary(range.start.min(range.end));
+        let end = self.clamp_to_char_boundary(range.start.max(range.end));
+        let removed_bytes = end.saturating_sub(start);
+        let projected = self
+            .len_bytes()
+            .saturating_sub(removed_bytes)
+            .saturating_add(replacement.len());
+        projected <= MAX_DOCUMENT_BYTES
+    }
+
+    /// Returns a cloned `Rope` (`O(1)` Arc reference count bump) for lock-free background I/O.
+    pub fn clone_rope(&self) -> Rope {
+        self.rope.clone()
+    }
+
+    /// Returns the first `max_chars` characters of `line_idx` (excluding trailing `\n`) without
+    /// allocating or copying the remainder of multi-megabyte minified lines.
+    pub fn line_text_prefix(&self, line_idx: usize, max_chars: usize) -> String {
+        let range = self.line_byte_range(line_idx);
+        if range.is_empty() || max_chars == 0 {
+            return String::new();
+        }
+        let slice = self.rope.byte_slice(range);
+        let mut out = String::with_capacity(slice.len_bytes().min(max_chars.saturating_mul(2)));
+        for ch in slice.chars().take(max_chars) {
+            out.push(ch);
+        }
+        out
+    }
+
     pub fn replace_byte_range(&mut self, range: Range<usize>, replacement: &str) {
         self.replace_byte_range_internal(range, replacement, true);
     }
 
     pub fn replace_byte_range_without_history(&mut self, range: Range<usize>, replacement: &str) {
         self.replace_byte_range_internal(range, replacement, false);
+    }
+
+    /// Replaces `range` with normalized `replacement` text and sets `marked_range` to the exact
+    /// inserted byte range (or `None` when `replacement` is empty). Returns the inserted range.
+    pub fn replace_and_mark_byte_range(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        record_history: bool,
+    ) -> Range<usize> {
+        let start = self.clamp_to_char_boundary(range.start.min(range.end));
+        let end = self.clamp_to_char_boundary(range.start.max(range.end));
+        let normalized = normalize_line_endings(replacement);
+        let inserted_len = normalized.len();
+
+        if start != end || inserted_len > 0 {
+            self.replace_byte_range_internal(start..end, &normalized, record_history);
+        }
+
+        let inserted_end = start.saturating_add(inserted_len);
+        if inserted_len > 0 {
+            self.marked_range = Some(start..inserted_end);
+        } else {
+            self.marked_range = None;
+        }
+        start..inserted_end
     }
 
     fn replace_byte_range_internal(
@@ -748,6 +849,30 @@ impl Document {
 
         let start_char = self.rope.byte_to_char(start);
         let end_char = self.rope.byte_to_char(end);
+
+        // Update cached word count incrementally in O(removed + inserted) instead of rescanning
+        // the entire document on every keystroke.
+        let next_cached_words = if let Some((rev, prev_words)) = self.cached_word_count.get()
+            && rev == self.revision
+        {
+            let left_char = (start_char > 0).then(|| self.rope.char(start_char - 1));
+            let right_char =
+                (end_char < self.rope.len_chars()).then(|| self.rope.char(end_char));
+            let before_window = count_words_in_window(
+                left_char,
+                self.rope.slice(start_char..end_char).chars(),
+                right_char,
+            );
+            let after_window = count_words_in_window(left_char, normalized.chars(), right_char);
+            Some(
+                prev_words
+                    .saturating_sub(before_window)
+                    .saturating_add(after_window),
+            )
+        } else {
+            None
+        };
+
         if start_char < end_char {
             self.rope.remove(start_char..end_char);
         }
@@ -760,7 +885,11 @@ impl Document {
         self.head = new_cursor;
         self.marked_range = None;
         self.preferred_column = None;
+        self.next_content_id = self.next_content_id.wrapping_add(1);
+        self.content_id = self.next_content_id;
         self.revision = self.revision.wrapping_add(1);
+        self.cached_word_count
+            .set(next_cached_words.map(|count| (self.revision, count)));
     }
 
     pub fn insert_text(&mut self, text: &str) {
@@ -775,6 +904,13 @@ impl Document {
     /// (placing the cursor between the pair so the user can keep typing its contents) and
     /// smart skip-over when typing an already-present closing delimiter.
     pub fn insert_typed_text(&mut self, text: &str) {
+        // Bypass bracket auto-close / skip-over during active IME composition so preedit
+        // replacement replaces `marked_range` directly without corrupting IME state.
+        if self.marked_range.is_some() {
+            self.insert_text(text);
+            return;
+        }
+
         let mut chars = text.chars();
         let single_char = match (chars.next(), chars.next()) {
             (Some(ch), None) => Some(ch),
@@ -935,8 +1071,7 @@ impl Document {
 
         let mut any_removals = false;
         for line_idx in start_line..=end_line {
-            let line = self.line_text(line_idx);
-            if line.starts_with(' ') || line.starts_with('\t') {
+            if matches!(self.rope.line(line_idx).chars().next(), Some(' ' | '\t')) {
                 any_removals = true;
                 break;
             }
@@ -951,14 +1086,16 @@ impl Document {
 
         for line_idx in start_line..=end_line {
             let line_start = self.rope.line_to_byte(line_idx);
-            let line = self.line_text(line_idx);
-            let remove_bytes = if line.starts_with('\t') {
-                1
-            } else {
-                line.chars()
-                    .take(step)
-                    .take_while(|ch| *ch == ' ')
-                    .count()
+            let mut chars = self.rope.line(line_idx).chars();
+            let remove_bytes = match chars.next() {
+                Some('\t') => 1,
+                Some(' ') => {
+                    1 + chars
+                        .take(step.saturating_sub(1))
+                        .take_while(|ch| *ch == ' ')
+                        .count()
+                }
+                _ => 0,
             };
 
             if remove_bytes > 0 {
@@ -1091,7 +1228,13 @@ impl Document {
             }
             (s_line, e_line)
         } else {
-            (0, self.line_count().saturating_sub(1))
+            let mut last = self.line_count().saturating_sub(1);
+            // Exclude the trailing empty sentinel line when the file ends with `\n` so sorting
+            // does not move a blank line to the top of the document.
+            if last > 0 && self.len_bytes() > 0 && self.rope.byte(self.len_bytes() - 1) == b'\n' {
+                last -= 1;
+            }
+            (0, last)
         };
 
         if end_line <= start_line {
@@ -1128,7 +1271,12 @@ impl Document {
             }
             (s_line, e_line)
         } else {
-            (0, self.line_count().saturating_sub(1))
+            let mut last = self.line_count().saturating_sub(1);
+            // Skip the trailing empty sentinel line when the document ends with `\n`.
+            if last > 0 && self.len_bytes() > 0 && self.rope.byte(self.len_bytes() - 1) == b'\n' {
+                last -= 1;
+            }
+            (0, last)
         };
 
         let mut trimmed_count = 0usize;
@@ -1305,16 +1453,92 @@ impl Document {
         if query.is_empty() {
             return Vec::new();
         }
+        let normalized_query = if query.contains('\r') {
+            std::borrow::Cow::Owned(normalize_line_endings(query))
+        } else {
+            std::borrow::Cow::Borrowed(query)
+        };
+        if normalized_query.is_empty() {
+            return Vec::new();
+        }
+
+        // Fast line-by-line scan avoids cloning a 50 MiB Rope into a contiguous String and keeps
+        // non-ASCII case-folding offset tables line-sized (~KiB instead of ~400 MiB).
+        if !normalized_query.contains('\n') {
+            let mut results = Vec::new();
+            let mut line_buf = String::new();
+            let mut line_byte_start = 0usize;
+            for line in self.rope.lines() {
+                let line_len = line.len_bytes();
+                let content_len = if line_len > 0 && line.byte(line_len - 1) == b'\n' {
+                    line_len - 1
+                } else {
+                    line_len
+                };
+                if content_len > 0 {
+                    line_buf.clear();
+                    for chunk in line.byte_slice(0..content_len).chunks() {
+                        line_buf.push_str(chunk);
+                    }
+                    find_matches_in_str_into(
+                        &line_buf,
+                        &normalized_query,
+                        case_sensitive,
+                        line_byte_start,
+                        MAX_FIND_MATCHES,
+                        &mut results,
+                    );
+                    if results.len() >= MAX_FIND_MATCHES {
+                        break;
+                    }
+                }
+                line_byte_start += line_len;
+            }
+            return results;
+        }
+
         let haystack = self.text();
-        find_matches_in_str(&haystack, query, case_sensitive)
+        let mut results = Vec::new();
+        find_matches_in_str_into(
+            &haystack,
+            &normalized_query,
+            case_sensitive,
+            0,
+            MAX_FIND_MATCHES,
+            &mut results,
+        );
+        results
     }
 
     pub fn find_next(&mut self, query: &str, case_sensitive: bool) -> Option<Range<usize>> {
-        let matches = self.find_all(query, case_sensitive);
+        if query.is_empty() {
+            return None;
+        }
+        let normalized_query = if query.contains('\r') {
+            std::borrow::Cow::Owned(normalize_line_endings(query))
+        } else {
+            std::borrow::Cow::Borrowed(query)
+        };
+        if normalized_query.is_empty() {
+            return None;
+        }
+
+        let search_from = self.selected_range().end;
+        if !normalized_query.contains('\n') {
+            let found = self.find_single_line_directional(
+                &normalized_query,
+                case_sensitive,
+                search_from,
+                true,
+            )?;
+            self.set_selection(found.start, found.end);
+            return Some(found);
+        }
+
+        let matches = self.find_all(&normalized_query, case_sensitive);
         if matches.is_empty() {
             return None;
         }
-        let search_from = self.selected_range().end;
         let found = matches
             .iter()
             .find(|m| m.start >= search_from)
@@ -1325,11 +1549,34 @@ impl Document {
     }
 
     pub fn find_previous(&mut self, query: &str, case_sensitive: bool) -> Option<Range<usize>> {
-        let matches = self.find_all(query, case_sensitive);
+        if query.is_empty() {
+            return None;
+        }
+        let normalized_query = if query.contains('\r') {
+            std::borrow::Cow::Owned(normalize_line_endings(query))
+        } else {
+            std::borrow::Cow::Borrowed(query)
+        };
+        if normalized_query.is_empty() {
+            return None;
+        }
+
+        let search_before = self.selected_range().start;
+        if !normalized_query.contains('\n') {
+            let found = self.find_single_line_directional(
+                &normalized_query,
+                case_sensitive,
+                search_before,
+                false,
+            )?;
+            self.set_selection(found.start, found.end);
+            return Some(found);
+        }
+
+        let matches = self.find_all(&normalized_query, case_sensitive);
         if matches.is_empty() {
             return None;
         }
-        let search_before = self.selected_range().start;
         let found = matches
             .iter()
             .rev()
@@ -1338,6 +1585,87 @@ impl Document {
             .clone();
         self.set_selection(found.start, found.end);
         Some(found)
+    }
+
+    /// Streams line-by-line from the cursor's line (wrapping once) and stops on the first match.
+    fn find_single_line_directional(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        pivot_byte: usize,
+        forward: bool,
+    ) -> Option<Range<usize>> {
+        let total_lines = self.line_count();
+        if total_lines == 0 {
+            return None;
+        }
+        let start_line = self
+            .rope
+            .byte_to_line(pivot_byte.min(self.len_bytes()))
+            .min(total_lines - 1);
+        let mut line_buf = String::new();
+        let mut line_matches = Vec::new();
+
+        if forward {
+            for step in 0..=total_lines {
+                let line_idx = (start_line + step) % total_lines;
+                let line_range = self.line_byte_range(line_idx);
+                if line_range.is_empty() {
+                    continue;
+                }
+                line_buf.clear();
+                for chunk in self.rope.byte_slice(line_range.clone()).chunks() {
+                    line_buf.push_str(chunk);
+                }
+                line_matches.clear();
+                find_matches_in_str_into(
+                    &line_buf,
+                    query,
+                    case_sensitive,
+                    line_range.start,
+                    MAX_FIND_MATCHES,
+                    &mut line_matches,
+                );
+                let hit = if step == 0 {
+                    line_matches.iter().find(|m| m.start >= pivot_byte)
+                } else {
+                    line_matches.first()
+                };
+                if let Some(m) = hit {
+                    return Some(m.clone());
+                }
+            }
+        } else {
+            for step in 0..=total_lines {
+                let line_idx = (start_line + total_lines - (step % total_lines)) % total_lines;
+                let line_range = self.line_byte_range(line_idx);
+                if line_range.is_empty() {
+                    continue;
+                }
+                line_buf.clear();
+                for chunk in self.rope.byte_slice(line_range.clone()).chunks() {
+                    line_buf.push_str(chunk);
+                }
+                line_matches.clear();
+                find_matches_in_str_into(
+                    &line_buf,
+                    query,
+                    case_sensitive,
+                    line_range.start,
+                    MAX_FIND_MATCHES,
+                    &mut line_matches,
+                );
+                let hit = if step == 0 {
+                    line_matches.iter().rev().find(|m| m.end <= pivot_byte)
+                } else {
+                    line_matches.last()
+                };
+                if let Some(m) = hit {
+                    return Some(m.clone());
+                }
+            }
+        }
+        None
     }
 
     pub fn replace_current_or_next(
@@ -1349,23 +1677,28 @@ impl Document {
         if query.is_empty() {
             return false;
         }
+        let normalized_query = if query.contains('\r') {
+            std::borrow::Cow::Owned(normalize_line_endings(query))
+        } else {
+            std::borrow::Cow::Borrowed(query)
+        };
         let current_sel = self.selected_range();
         let selected_str = self.slice_bytes(current_sel.clone());
         let matches_current = if case_sensitive {
-            selected_str == query
+            selected_str == normalized_query.as_ref()
         } else {
-            selected_str.to_lowercase() == query.to_lowercase()
+            selected_str.to_lowercase() == normalized_query.to_lowercase()
         };
 
         if matches_current {
             self.replace_byte_range(current_sel, replacement);
-            let _ = self.find_next(query, case_sensitive);
+            let _ = self.find_next(&normalized_query, case_sensitive);
             return true;
         }
 
-        if let Some(found) = self.find_next(query, case_sensitive) {
+        if let Some(found) = self.find_next(&normalized_query, case_sensitive) {
             self.replace_byte_range(found, replacement);
-            let _ = self.find_next(query, case_sensitive);
+            let _ = self.find_next(&normalized_query, case_sensitive);
             return true;
         }
         false
@@ -1377,11 +1710,10 @@ impl Document {
             return 0;
         }
         let count = matches.len();
-        let source = self.text();
         let normalized_replacement = normalize_line_endings(replacement);
         let matched_bytes: usize = matches.iter().map(|m| m.end - m.start).sum();
-        let estimated_len = source
-            .len()
+        let total_bytes = self.len_bytes();
+        let estimated_len = total_bytes
             .saturating_sub(matched_bytes)
             .saturating_add(count.saturating_mul(normalized_replacement.len()));
         if estimated_len > MAX_REPLACE_ALL_OUTPUT_BYTES {
@@ -1392,18 +1724,25 @@ impl Document {
         let mut last_end = 0usize;
 
         for m in &matches {
-            rebuilt.push_str(&source[last_end..m.start]);
+            for chunk in self.rope.byte_slice(last_end..m.start).chunks() {
+                rebuilt.push_str(chunk);
+            }
             rebuilt.push_str(&normalized_replacement);
             last_end = m.end;
         }
-        rebuilt.push_str(&source[last_end..]);
+        for chunk in self.rope.byte_slice(last_end..total_bytes).chunks() {
+            rebuilt.push_str(chunk);
+        }
 
         self.record_undo_snapshot();
         self.rope = Rope::from_str(&rebuilt);
         let clamped_cursor = self.head.min(self.len_bytes());
         self.set_cursor(clamped_cursor);
         self.marked_range = None;
+        self.next_content_id = self.next_content_id.wrapping_add(1);
+        self.content_id = self.next_content_id;
         self.revision = self.revision.wrapping_add(1);
+        self.cached_word_count.set(None);
         count
     }
 
@@ -1430,15 +1769,43 @@ fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-fn find_matches_in_str(haystack: &str, needle: &str, case_sensitive: bool) -> Vec<Range<usize>> {
-    if needle.is_empty() {
-        return Vec::new();
+fn count_words_in_window<I: Iterator<Item = char>>(
+    left: Option<char>,
+    middle: I,
+    right: Option<char>,
+) -> usize {
+    let mut count = 0usize;
+    let mut in_word = false;
+    for ch in left.into_iter().chain(middle).chain(right) {
+        if ch.is_whitespace() {
+            in_word = false;
+        } else if !in_word {
+            in_word = true;
+            count += 1;
+        }
+    }
+    count
+}
+
+fn find_matches_in_str_into(
+    haystack: &str,
+    needle: &str,
+    case_sensitive: bool,
+    base_offset: usize,
+    max_total_results: usize,
+    results: &mut Vec<Range<usize>>,
+) {
+    if needle.is_empty() || results.len() >= max_total_results {
+        return;
     }
     if case_sensitive {
-        return haystack
-            .match_indices(needle)
-            .map(|(idx, s)| idx..(idx + s.len()))
-            .collect();
+        for (idx, s) in haystack.match_indices(needle) {
+            results.push((base_offset + idx)..(base_offset + idx + s.len()));
+            if results.len() >= max_total_results {
+                break;
+            }
+        }
+        return;
     }
 
     // Fast path for ASCII text: ASCII case folding preserves 1:1 byte offsets,
@@ -1446,10 +1813,13 @@ fn find_matches_in_str(haystack: &str, needle: &str, case_sensitive: bool) -> Ve
     if haystack.is_ascii() && needle.is_ascii() {
         let lowered_haystack = haystack.to_ascii_lowercase();
         let lowered_needle = needle.to_ascii_lowercase();
-        return lowered_haystack
-            .match_indices(&lowered_needle)
-            .map(|(idx, s)| idx..(idx + s.len()))
-            .collect();
+        for (idx, s) in lowered_haystack.match_indices(&lowered_needle) {
+            results.push((base_offset + idx)..(base_offset + idx + s.len()));
+            if results.len() >= max_total_results {
+                break;
+            }
+        }
+        return;
     }
 
     // Build a char-by-char lowercase mapping back to original UTF-8 byte offsets so
@@ -1470,62 +1840,95 @@ fn find_matches_in_str(haystack: &str, needle: &str, case_sensitive: bool) -> Ve
 
     let lowered_needle = needle.to_lowercase();
     if lowered_needle.is_empty() {
-        return Vec::new();
+        return;
     }
 
-    let mut results = Vec::new();
     let mut search_pos = 0usize;
     while let Some(rel) = lowered[search_pos..].find(&lowered_needle) {
         let lower_start = search_pos + rel;
         let lower_end = lower_start + lowered_needle.len();
-        let orig_start = lower_to_orig[lower_start];
-        let orig_end = if lower_end < lowered.len() {
-            lower_to_orig[lower_end]
+        // Reject partial matches inside multi-char lowercase expansions (e.g. 'İ' -> "i\u{0307}").
+        let valid_start =
+            lower_start == 0 || lower_to_orig[lower_start] != lower_to_orig[lower_start - 1];
+        let valid_end =
+            lower_end == lowered.len() || lower_to_orig[lower_end] != lower_to_orig[lower_end - 1];
+        if valid_start && valid_end {
+            let orig_start = lower_to_orig[lower_start];
+            let orig_end = if lower_end < lowered.len() {
+                lower_to_orig[lower_end]
+            } else {
+                haystack.len()
+            };
+            if orig_end > orig_start {
+                results.push((base_offset + orig_start)..(base_offset + orig_end));
+                if results.len() >= max_total_results {
+                    break;
+                }
+            }
+            search_pos = lower_end.max(search_pos + 1);
         } else {
-            haystack.len()
-        };
-        if orig_end > orig_start {
-            results.push(orig_start..orig_end);
+            search_pos = lower_start + 1;
         }
-        search_pos = lower_end.max(search_pos + 1);
         while search_pos < lowered.len() && !lowered.is_char_boundary(search_pos) {
             search_pos += 1;
         }
     }
-    results
 }
 
 /// Splits an LF-normalized line into wrapped visual byte ranges of at most `max_cols`
 /// characters, breaking after whitespace when possible while preserving UTF-8 boundaries.
 pub fn split_line_for_wrap(line: &str, max_cols: usize) -> Vec<Range<usize>> {
+    split_line_for_wrap_max(line, max_cols, usize::MAX)
+}
+
+/// Like [`split_line_for_wrap`], but stops immediately after producing `max_segments` visual
+/// rows and tracks trailing-character counts in O(1) per character so huge single-line files
+/// never stall viewport rendering.
+pub fn split_line_for_wrap_max(
+    line: &str,
+    max_cols: usize,
+    max_segments: usize,
+) -> Vec<Range<usize>> {
+    if max_segments == 0 {
+        return Vec::new();
+    }
     if line.is_empty() {
         return std::iter::once(0..0).collect();
     }
     let limit = max_cols.max(1);
-    let mut ranges = Vec::new();
+    let mut ranges = Vec::with_capacity(max_segments.min(64));
     let mut seg_start = 0usize;
     let mut col_count = 0usize;
     let mut last_ws_end: Option<usize> = None;
+    let mut chars_since_ws = 0usize;
 
     for (byte_idx, ch) in line.char_indices() {
         let next_idx = byte_idx + ch.len_utf8();
+        col_count += 1;
         if ch.is_whitespace() {
             last_ws_end = Some(next_idx);
+            chars_since_ws = 0;
+        } else if last_ws_end.is_some() {
+            chars_since_ws += 1;
         }
-        col_count += 1;
 
         if col_count >= limit {
-            let split_at = last_ws_end
-                .filter(|&ws| ws > seg_start && ws <= next_idx)
-                .unwrap_or(next_idx);
+            let (split_at, carry_cols) = match last_ws_end {
+                Some(ws) if ws > seg_start && ws <= next_idx => (ws, chars_since_ws),
+                _ => (next_idx, 0),
+            };
             ranges.push(seg_start..split_at);
+            if ranges.len() >= max_segments {
+                return ranges;
+            }
             seg_start = split_at;
-            col_count = line[seg_start..next_idx].chars().count();
+            col_count = carry_cols;
             last_ws_end = None;
+            chars_since_ws = 0;
         }
     }
 
-    if seg_start < line.len() {
+    if seg_start < line.len() && ranges.len() < max_segments {
         ranges.push(seg_start..line.len());
     }
     if ranges.is_empty() {
