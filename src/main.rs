@@ -14,6 +14,7 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::actions::*;
+use crate::storage::{SessionStore, StartupAction, coordinate_startup, resolve_cli_paths};
 use crate::ui::OxideWorkspace;
 
 #[cfg(target_os = "macos")]
@@ -174,7 +175,15 @@ fn register_system_menus(cx: &mut App) {
 }
 
 fn main() {
-    let cli_files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let cli_files = resolve_cli_paths(std::env::args_os().skip(1).map(PathBuf::from).collect());
+
+    // When opening document(s) (e.g. from Windows Explorer), hand them off to an already-running
+    // OxidePad instance instead of spawning a duplicate window whenever possible.
+    let single_instance = match coordinate_startup(&SessionStore::default_app_dir(), &cli_files) {
+        StartupAction::ForwardedToExisting => return,
+        StartupAction::RunApp(handle) => handle,
+    };
+    let mut single_instance = Some(single_instance);
 
     application().run(move |cx: &mut App| {
         // Fallback when no workspace window handles QuitApp (OxideWorkspace flushes autosave first).
@@ -184,6 +193,7 @@ fn main() {
 
         let bounds = Bounds::centered(None, size(px(1080.0), px(720.0)), cx);
         let cli_files_for_window = cli_files.clone();
+        let single_instance_for_window = single_instance.take();
 
         cx.open_window(
             WindowOptions {
@@ -194,7 +204,16 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| OxideWorkspace::new(cli_files_for_window, window, cx)),
+            move |window, cx| {
+                cx.new(|cx| {
+                    OxideWorkspace::new(
+                        cli_files_for_window,
+                        single_instance_for_window,
+                        window,
+                        cx,
+                    )
+                })
+            },
         )
         .detach_and_log_err(cx);
 

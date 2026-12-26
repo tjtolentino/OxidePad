@@ -1,6 +1,7 @@
 mod file_associations;
 mod os_fs;
 mod session;
+mod single_instance;
 mod status_log;
 
 pub use file_associations::{
@@ -19,6 +20,11 @@ pub use session::{
     normalize_startup_untitled, paths_match, read_file_to_string_limited,
     read_regular_file_with_fingerprint, record_recent_file, strip_status_log_documents,
     write_file_atomic,
+};
+pub use single_instance::{
+    MAX_IPC_PATHS_PER_REQUEST, MAX_IPC_PAYLOAD_BYTES, OpenRequestReceiver, SingleInstanceHandle,
+    StartupAction, bring_current_process_window_to_foreground, coordinate_startup,
+    resolve_cli_paths, validate_and_decode_request,
 };
 pub use status_log::{
     MAX_STATUS_LOG_ENTRIES, STATUS_LOG_FILENAME, StatusLog, current_local_timestamp,

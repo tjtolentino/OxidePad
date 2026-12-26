@@ -2,45 +2,50 @@
 
 ## 2026-12-15
 
-- Enforced a single active native file dialog instance via `FileDialogGuard` and parented `rfd::AsyncFileDialog` for Open File.
-- Improved Open File dialog startup responsiveness by moving off `background_executor` onto `rfd::AsyncFileDialog` (dedicated STA thread) and pre-warming both `CLSID_FileOpenDialog` and `CLSID_FileSaveDialog` along with System32 shell dialog DLLs (`comdlg32.dll`, `ExplorerFrame.dll`, `propsys.dll`).
-- Added unit tests for single-instance dialog locking and Windows COM file dialog pre-warming.
-- Added `package.ps1` to sync the `Cargo.toml` version to the current date (`yy.M.d` / `YY.MM.DD`), compile the release binary (halting with an error notification on build failure), and package `target\release\oxidepad.exe` and `target\release\plugins` into `release\oxidepad_YYMMDD<a-z>.zip` with automatic `a`–`z` suffixes.
-- Added a standalone, interactive `codemap.html` visual diagram of the OxidePad codebase with clickable module details, guided workflow traces, live search, light/dark themes, and a searchable file directory to make the project easy for newcomers to explore.
-- Added a Batch / CMD syntax plugin to highlight Windows `.bat` and `.cmd` scripts (including comments, labels, strings, variables, commands, and operators) and automatically list them in Save dialogs, along with tests and updated documentation.
+- Prevented multiple Open/Save file dialogs from opening at once.
+- Made the Open File dialog launch faster on Windows.
+- Added automated tests for file dialog locking and fast startup.
+- Added a release packaging script to build, version, and zip OxidePad.
+- Added an interactive visual codebase map (`codemap.html`).
+- Added Batch / CMD (`.bat`, `.cmd`) syntax highlighting and Save dialog support.
 
 ## 2026-12-20
 
-- Added per-tab indentation settings (defaulting to Tabs) so each tab can independently use Tabs or Spaces—with quick presets (2, 4, 8) or a custom number of spaces (1–16)—accessible from the status bar and the View menu and remembered across restarts.
+- Added per-tab Tabs/Spaces indentation settings (1–16 spaces), remembered across restarts.
 
 ## 2026-12-21
 
-- Added a startup self-update feature that checks GitHub once when OxidePad opens, asks for confirmation if a newer version is available, saves open tabs, closes running OxidePad windows from the same folder, extracts the update strictly into that same folder, and relaunches automatically; also added a `Check for Updates on Startup` toggle in the Help menu so it can be turned off and remembered across restarts.
+- Added optional startup self-updates from GitHub with confirmation, tab saving, and relaunch.
 
 ## 2026-12-23
 
-- Created a SQLite3 project memory database at `assets/memory.db` to store OxidePad's structure, key design decisions, conventions, and work history so future development sessions can quickly look up and update project knowledge.
-- Improved untitled tab numbering so new scratch tabs start at `Untitled 1` and automatically reuse the lowest available number when earlier untitled tabs are closed.
-- Added clickable web links in the editor: valid web URLs containing a domain and top-level domain (with optional scheme and subdomain) are highlighted and underlined, show a `"Ctrl+left click to open"` tooltip on hover (with a hand cursor while holding `Ctrl`), and open in your default browser on `Ctrl+Click`.
-- Added automatic bracket closing for `()`, `[]`, and `{}` with cursor placement inside the pair, selection wrapping, smart skip-over on closing brackets, single-step empty-pair `Backspace`, and indented `Enter` expansion.
-- Strengthened crash and incident recovery so open tabs and their contents are saved to private recovery storage within ~500ms of edits (and on tab switches, window focus loss, and app exit), protected by a backup session manifest, clean file-backed fallback snapshots for missing/offline files, and automatic orphan buffer recovery on startup.
+- Added a local project memory database (`assets/memory.db`) for development continuity.
+- Improved untitled tab numbering to start at `Untitled 1` and reuse closed numbers.
+- Added clickable web links in the editor (`Ctrl+Click` to open in browser).
+- Added automatic bracket closing for `()`, `[]`, and `{}` with smart editing support.
+- Strengthened crash recovery with rapid autosave snapshots, backup sessions, and orphan tab recovery.
 
 ## 2026-12-24
 
-- Aligned tabs to shared column tab stops across all lines (in both Tabs and Spaces modes, and across monospace and proportional fonts), with matching status-bar column numbers and straight vertical arrow-key navigation across tabbed lines.
-- Fixed Windows self-updates silently exiting without installing when clicking **Update Now**, tightened updater temp-folder cleanup and error logging, retained descriptive startup update status messages and flexible version detection for `latest`-tagged GitHub releases, and opened GitHub release notes in a new `"New Updates"` tab once an update finishes and relaunches.
-- Expanded clickable editor links so local development and network URLs—such as `http://localhost:5173`, `localhost:5173`, local server names (`http://intranet/docs`), and IPv4/IPv6 addresses (`http://127.0.0.1:8080`, `http://[::1]:3000`)—highlight and open in your default browser on `Ctrl+Click`.
-- Logged the latest 100 status bar messages with timestamps to `oxidepad.log` in the same folder as the OxidePad executable (while keeping the status bar itself clean without timestamps), made the green status message clickable to open `oxidepad.log` directly in OxidePad, and automatically closed any open `oxidepad.log` tab when opening or closing the app.
-- Added external file change detection and auto-reload for already-open files (enabled by default, with an **Auto-Reload Changed Files** toggle under **File** right below **Open...**): unchanged tabs reload automatically, and if an open file changes on disk while you have unsaved edits, OxidePad prompts you to **Reload File** (overwriting your unsaved session), **Save & Overwrite** (overwriting the file on disk), or **Keep Session**—automatically disabling **Auto-Reload Changed Files** whenever you choose not to reload.
-- Added a **Set as Default File Handler...** option under **Help** (on Windows) to register OxidePad as a per-user Windows file handler for all supported file types and open Windows Default Apps directly to OxidePad, using multi-resolution `.ico` icons from `plugins/icons/` (matching each syntax plugin filename such as `html.toml` → `html.ico`, with `plain.ico` for Plain Text, `default.ico` as the fallback, and optional user overrides in `%LOCALAPPDATA%\OxidePad\plugins\icons\`).
-- Added a Windows SmartScreen warning with safe launch and checksum verification instructions to `README.md`, and updated `build-package.ps1` to bundle `UpdateOxidePad.exe` alongside `oxidepad.exe` and `plugins/` and automatically record the latest `oxidepad.exe` version and SHA-256 hash in both `README.md` and `oxidepad.exe.sha256`.
-- Replaced the PowerShell-based self-updater with a dedicated standalone `UpdateOxidePad.exe` utility invoked by OxidePad when a newer release is found: it verifies the release version, fetches `oxidepad.exe.sha256` from GitHub, downloads and extracts the latest release zip, closes running OxidePad instances in the same folder, backs up and replaces `oxidepad.exe`, verifies the new binary's SHA-256 hash (automatically restoring the previous binary if the hash does not match), logs every step to `UpdateOxidePad.log`, cleans up temporary/backup files, and relaunches OxidePad.
+- Aligned tab stops evenly across lines and fonts for clean vertical navigation.
+- Fixed Windows self-update failures and opened release notes in a `"New Updates"` tab after updating.
+- Extended clickable links to support `localhost`, local network names, and IP addresses.
+- Logged the latest 100 status messages to clickable `oxidepad.log` (auto-closed on launch/exit).
+- Added auto-reload for files changed on disk, with a conflict prompt when you have unsaved edits.
+- Added a Windows **Set as Default File Handler...** option with custom file-type icons.
+- Added SmartScreen verification guidance to `README.md` and automated SHA-256 checksum updates in release builds.
+- Replaced the PowerShell updater with a standalone `UpdateOxidePad.exe` featuring hash checks and rollback.
 
 ## 2026-12-25
 
-- Hardened self-update security and renamed the standalone updater executable to lowercase `updateoxidepad.exe`: verified SHA-256 hashes of both `oxidepad.exe` and `updateoxidepad.exe` in staging before closing or modifying the installed app, added a full multi-file rollback journal, restricted release ZIP extraction to an explicit file allowlist (blocking DLLs, scripts, duplicate entries, and symlinks), enforced manual host-validated HTTPS redirects (port 443 and exact GitHub domains only), validated all updater CLI arguments, and fixed a UTF-8 crash in checksum manifest parsing.
-- Fixed critical editor data-safety bugs: prevented Save → Undo → Edit from falsely clearing unsaved status or colliding with caches, fixed IME text composition range handling on empty updates, and disabled non-LF Unicode line splitting so form-feed and Unicode separator characters do not corrupt line edits.
-- Added isolated multi-instance session support with full crash recoverability: concurrent OxidePad windows acquire OS-locked per-instance session folders (inheriting user preferences without overwriting each other's tabs or recovery buffers), and crashed secondary windows are automatically recovered and merged on the next launch.
-- Hardened Windows file durability, privacy, and binary metadata: replaced fallback truncation with atomic `ReplaceFileW`/`MoveFileExW` and sharing-lock retries, applied Windows user-only DACL permissions to private session/recovery folders, blocked symlink/reparse-point traversal across file/plugin/theme/updater reads, persisted disk fingerprints for recovered dirty tabs, added autosave failure backoff and locked `oxidepad.log` writes, and embedded Windows `VS_VERSION_INFO` metadata into both `oxidepad.exe` and `updateoxidepad.exe`.
-- Optimized large-file editing, scrolling, and UI responsiveness: bounded per-frame line shaping and word-wrapping to the visible viewport, switched word counting to incremental updates per edit, moved Find/Replace to line-by-line streaming scans with Unicode expansion safety, added span-free checkpointed syntax/URL sliding caches and cached tab-stop metrics, offloaded status-log and recovery buffer disk I/O to background threads, skipped redundant disk reads when switching to already-open unchanged files, replaced coarse editor observation with targeted workspace events, trapped keyboard focus and shortcuts behind active modals (with a dismiss option on the update modal), and enforced a 50 MB clipboard paste limit.
-- Completed plugin, URL, Windows integration, UI, and packaging polish: added strict syntax/theme plugin manifest caps and linear-time regex highlighting against crafted lines, tightened clickable URL validation and trailing-punctuation trimming, hardened Windows file-association registration (blocking executable extensions, sanitizing labels/paths, disambiguating ProgIDs, batching registry key writes, and initializing COM for Default Apps), added updater log rotation (1 MiB) and Windows reserved-name checks in ZIP archives, updated `build-package.ps1` to use `--locked` builds with forward-slash ZIP paths and rollback on checksum failure, prevented duplicate tabs on Save As, capped open tabs at 200, clamped submenu flyouts to the window, paused external-file polling while unfocused, and fixed trailing-newline line sorting, IME bracket bypass, and stale tab rename/menu references.
+- Hardened self-updater security (renamed to `updateoxidepad.exe`) with pre-install checksum checks, strict file rules, and full rollback.
+- Fixed editor data-safety bugs in undo tracking, international text input (IME), and special line breaks.
+- Added multi-window session isolation so concurrent windows do not overwrite each other and crashed windows still recover.
+- Hardened Windows file safety, private folder permissions, symlink protection, and executable version metadata.
+- Improved large-file editing, scrolling, search, and UI responsiveness with background saving and modal focus protection.
+- Polished plugins, link detection, Windows file associations, packaging safety, tab limits (200), and minor editor/UI bugs.
+
+## 2026-12-27
+
+- Opening files from Explorer now reuses an existing open OxidePad window instead of launching a new one.
+- Cleanup history.md

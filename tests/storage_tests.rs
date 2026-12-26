@@ -3,14 +3,15 @@ use std::path::{Path, PathBuf};
 
 use oxidepad::editor::{Document, IndentStyle};
 use oxidepad::storage::{
-    AppSettings, DEFAULT_FILE_ICON_FILENAME, ExternalFileChange, MAX_RECENT_FILES,
-    MAX_STATUS_LOG_ENTRIES, SessionStore, StatusLog, TabPosition, WINDOWS_CAPABILITIES_SUBKEY,
-    WINDOWS_GENERIC_PROG_ID, WINDOWS_REGISTERED_APP_NAME, build_windows_association_plan,
+    AppSettings, DEFAULT_FILE_ICON_FILENAME, ExternalFileChange, MAX_IPC_PATHS_PER_REQUEST,
+    MAX_IPC_PAYLOAD_BYTES, MAX_RECENT_FILES, MAX_STATUS_LOG_ENTRIES, SessionStore, StartupAction,
+    StatusLog, TabPosition, WINDOWS_CAPABILITIES_SUBKEY, WINDOWS_GENERIC_PROG_ID,
+    WINDOWS_REGISTERED_APP_NAME, build_windows_association_plan, coordinate_startup,
     current_local_timestamp, file_fingerprint, format_unix_timestamp_utc,
     inspect_external_file_change, is_status_log_path, normalize_startup_untitled,
-    read_regular_file_with_fingerprint, record_recent_file, resolve_icon_location_for_group,
-    sanitize_display_name, sanitize_extension, sanitize_icon_stem, sanitize_prog_id_suffix,
-    strip_status_log_documents,
+    read_regular_file_with_fingerprint, record_recent_file, resolve_cli_paths,
+    resolve_icon_location_for_group, sanitize_display_name, sanitize_extension, sanitize_icon_stem,
+    sanitize_prog_id_suffix, strip_status_log_documents, validate_and_decode_request,
 };
 use oxidepad::syntax::{SyntaxFileTypeGroup, SyntaxRegistry};
 
@@ -1211,5 +1212,212 @@ fn file_associations_harden_names_exe_paths_executable_extensions_and_prog_id_co
             && w.value_data == "C# File (OxidePad)"
     }));
 }
+
+#[test]
+fn single_instance_forwards_explorer_documents_to_existing_leader() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_root = dir.path().join("app_root");
+
+    let mut leader = match coordinate_startup(&app_root, &[]) {
+        StartupAction::RunApp(handle) => handle,
+        StartupAction::ForwardedToExisting => panic!("first instance must become leader"),
+    };
+
+    let doc_a = dir.path().join("notes.txt");
+    let doc_b = dir.path().join("readme.md");
+    let action = coordinate_startup(&app_root, &[doc_a.clone(), doc_b.clone()]);
+    assert!(
+        matches!(action, StartupAction::ForwardedToExisting),
+        "opening files while an instance is running should forward instead of spawning a new window"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let received = loop {
+        if let Some(batch) = leader.try_recv() {
+            break batch;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for forwarded paths"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(received, vec![doc_a, doc_b]);
+    leader.shutdown();
+}
+
+#[test]
+fn single_instance_concurrent_multi_file_launch_elects_one_leader_and_collects_all_files() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_root = dir.path().join("concurrent_root");
+    let total_clients = 6usize;
+    let barrier = Arc::new(Barrier::new(total_clients));
+
+    let mut threads = Vec::with_capacity(total_clients);
+    let mut expected_paths = HashSet::new();
+
+    for idx in 0..total_clients {
+        let root = app_root.clone();
+        let file = dir.path().join(format!("doc_{idx}.txt"));
+        expected_paths.insert(file.clone());
+        let b = barrier.clone();
+        threads.push(std::thread::spawn(move || {
+            b.wait();
+            let action = coordinate_startup(&root, std::slice::from_ref(&file));
+            (file, action)
+        }));
+    }
+
+    let mut leaders = Vec::new();
+    let mut forwarded_count = 0usize;
+
+    for handle in threads {
+        let (own_file, action) = handle.join().expect("worker thread should not panic");
+        match action {
+            StartupAction::RunApp(si) => leaders.push((own_file, si)),
+            StartupAction::ForwardedToExisting => forwarded_count += 1,
+        }
+    }
+
+    assert_eq!(
+        leaders.len(),
+        1,
+        "exactly one process must win IPC leadership on simultaneous Explorer opens"
+    );
+    assert_eq!(forwarded_count, total_clients - 1);
+
+    let (leader_file, mut leader_handle) = leaders.pop().unwrap();
+    let mut collected = HashSet::new();
+    collected.insert(leader_file);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while collected.len() < total_clients {
+        if let Some(batch) = leader_handle.try_recv() {
+            for p in batch {
+                collected.insert(p);
+            }
+            continue;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for all forwarded paths (got {} of {})",
+            collected.len(),
+            total_clients
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    assert_eq!(collected, expected_paths);
+    leader_handle.shutdown();
+}
+
+#[test]
+fn single_instance_standby_window_promotes_to_leader_when_primary_closes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_root = dir.path().join("failover_root");
+
+    // Window 1 starts with no CLI args and becomes the IPC leader.
+    let mut window1 = match coordinate_startup(&app_root, &[]) {
+        StartupAction::RunApp(handle) => handle,
+        StartupAction::ForwardedToExisting => panic!("window1 should run"),
+    };
+
+    // Window 2 also starts with no CLI args (user intentionally opened a second window) -> standby.
+    let mut window2 = match coordinate_startup(&app_root, &[]) {
+        StartupAction::RunApp(handle) => handle,
+        StartupAction::ForwardedToExisting => panic!("no-arg launch must still open a new window"),
+    };
+
+    // First document goes to Window 1.
+    let first_doc = dir.path().join("first.txt");
+    assert!(matches!(
+        coordinate_startup(&app_root, std::slice::from_ref(&first_doc)),
+        StartupAction::ForwardedToExisting
+    ));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let w1_received = loop {
+        if let Some(batch) = window1.try_recv() {
+            break batch;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(w1_received, vec![first_doc]);
+
+    // Window 1 closes: Window 2 should automatically promote to leader and serve the next file.
+    window1.shutdown();
+
+    let second_doc = dir.path().join("second.txt");
+    assert!(matches!(
+        coordinate_startup(&app_root, std::slice::from_ref(&second_doc)),
+        StartupAction::ForwardedToExisting
+    ));
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let w2_received = loop {
+        if let Some(batch) = window2.try_recv() {
+            break batch;
+        }
+        assert!(
+            std::time::Instant::now() < deadline2,
+            "window2 should have taken over IPC leadership after window1 closed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(w2_received, vec![second_doc]);
+    window2.shutdown();
+}
+
+#[test]
+fn single_instance_resolve_cli_paths_filters_empty_and_resolves_relative() {
+    let cwd = std::env::current_dir().expect("current_dir");
+    let abs = cwd.join("absolute_sample.txt");
+    let resolved = resolve_cli_paths(vec![
+        PathBuf::new(),
+        PathBuf::from("relative_doc.rs"),
+        abs.clone(),
+    ]);
+    assert_eq!(resolved.len(), 2);
+    assert_eq!(resolved[0], cwd.join("relative_doc.rs"));
+    assert_eq!(resolved[1], abs);
+}
+
+#[test]
+fn single_instance_request_validation_enforces_security_bounds() {
+    // Reject empty or malformed JSON.
+    assert!(validate_and_decode_request(b"").is_err());
+    assert!(validate_and_decode_request(b"not-json").is_err());
+
+    // Reject unsupported protocol version.
+    assert!(validate_and_decode_request(br#"{"version":99,"paths":["a.txt"]}"#).is_err());
+
+    // Reject empty path list and empty/NUL-containing paths.
+    assert!(validate_and_decode_request(br#"{"version":1,"paths":[]}"#).is_err());
+    assert!(validate_and_decode_request(br#"{"version":1,"paths":[""]}"#).is_err());
+    assert!(validate_and_decode_request(br#"{"version":1,"paths":["bad\u0000path.txt"]}"#).is_err());
+
+    // Reject payloads exceeding MAX_IPC_PAYLOAD_BYTES.
+    let huge = vec![b' '; MAX_IPC_PAYLOAD_BYTES + 1];
+    assert!(validate_and_decode_request(&huge).is_err());
+
+    // Reject path lists exceeding MAX_IPC_PATHS_PER_REQUEST.
+    let too_many: Vec<String> = (0..=MAX_IPC_PATHS_PER_REQUEST)
+        .map(|i| format!("f{i}.txt"))
+        .collect();
+    let too_many_json = serde_json::json!({
+        "version": 1,
+        "paths": too_many,
+    })
+    .to_string();
+    assert!(validate_and_decode_request(too_many_json.as_bytes()).is_err());
+
+    // Accept valid request.
+    let valid = br#"{"version":1,"paths":["C:\\docs\\hello.txt"]}"#;
+    let parsed = validate_and_decode_request(valid).expect("valid payload should decode");
+    assert_eq!(parsed, vec![PathBuf::from(r"C:\docs\hello.txt")]);
+}
+
 
 

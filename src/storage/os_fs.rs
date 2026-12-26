@@ -73,6 +73,19 @@ pub fn open_regular_file_no_follow(path: &Path) -> Result<File> {
     }
 }
 
+/// Returns the current Windows user's SID string (e.g. `S-1-5-21-...`) for user-only ACLs.
+#[cfg(windows)]
+pub(crate) fn current_user_sid_string() -> Result<String> {
+    win32_fs::current_user_sid_string()
+}
+
+/// Returns `true` when the current Windows process runs inside an AppContainer or Restricted
+/// Token sandbox (where explicit non-AppContainer DACLs would block the process itself).
+#[cfg(windows)]
+pub(crate) fn is_process_token_restricted_or_appcontainer() -> bool {
+    win32_fs::is_process_token_restricted_or_appcontainer()
+}
+
 /// Restricts `dir` permissions so only the current user (and SYSTEM on Windows) has access.
 pub fn restrict_dir_permissions(dir: &Path) {
     #[cfg(windows)]
@@ -218,6 +231,7 @@ mod win32_fs {
     const REPLACEFILE_IGNORE_ACL_ERRORS: u32 = 0x0000_0004;
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_INFO_CLASS: u32 = 1;
+    const TOKEN_IS_APP_CONTAINER_INFO_CLASS: u32 = 29;
     const SDDL_REVISION_1: u32 = 1;
     const SE_FILE_OBJECT: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
@@ -313,6 +327,7 @@ mod win32_fs {
             token_information_length: u32,
             return_length: *mut u32,
         ) -> i32;
+        fn IsTokenRestricted(token_handle: *mut c_void) -> i32;
         fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
             string_security_descriptor: *const u16,
@@ -548,7 +563,7 @@ mod win32_fs {
         })
     }
 
-    fn current_user_sid_string() -> Result<String> {
+    pub(super) fn current_user_sid_string() -> Result<String> {
         let mut token_raw: *mut c_void = ptr::null_mut();
         let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_raw) };
         if opened == 0 || token_raw.is_null() {
@@ -603,6 +618,32 @@ mod win32_fs {
             let slice = std::slice::from_raw_parts(wide_sid_ptr, len);
             Ok(String::from_utf16_lossy(slice))
         }
+    }
+
+    pub(super) fn is_process_token_restricted_or_appcontainer() -> bool {
+        let mut token_raw: *mut c_void = ptr::null_mut();
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_raw) };
+        if opened == 0 || token_raw.is_null() {
+            return false;
+        }
+        let _token = HandleGuard(token_raw);
+
+        if unsafe { IsTokenRestricted(token_raw) } != 0 {
+            return true;
+        }
+
+        let mut is_app_container: u32 = 0;
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token_raw,
+                TOKEN_IS_APP_CONTAINER_INFO_CLASS,
+                (&mut is_app_container as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+                &mut returned,
+            )
+        };
+        ok != 0 && is_app_container != 0
     }
 
     /// Applies a protected DACL granting Full Control strictly to the current user SID and SYSTEM,

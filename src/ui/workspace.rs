@@ -22,7 +22,8 @@ use crate::editor::{
     Document, IndentStyle, MAX_INDENT_SPACES, MIN_INDENT_SPACES, is_default_untitled_title,
 };
 use crate::storage::{
-    AppSettings, ExternalFileChange, FileFingerprint, SessionStore, StatusLog, TabPosition,
+    AppSettings, ExternalFileChange, FileFingerprint, OpenRequestReceiver, SessionStore,
+    SingleInstanceHandle, StatusLog, TabPosition, bring_current_process_window_to_foreground,
     file_fingerprint, inspect_external_file_change, is_status_log_path, normalize_startup_untitled,
     paths_match, read_regular_file_with_fingerprint, record_recent_file,
     register_as_windows_default_handler, strip_status_log_documents, write_file_atomic,
@@ -128,6 +129,7 @@ pub struct OxideWorkspace {
     preferred_fonts: Vec<String>,
     other_fonts: Vec<String>,
     session_store: SessionStore,
+    single_instance: Option<SingleInstanceHandle>,
     last_manifest_json: Option<Vec<u8>>,
     recovery_flush_scheduled: bool,
     bundled_syntax_dir: PathBuf,
@@ -139,7 +141,15 @@ pub struct OxideWorkspace {
 }
 
 impl OxideWorkspace {
-    pub fn new(cli_files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        cli_files: Vec<PathBuf>,
+        mut single_instance: Option<SingleInstanceHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let external_open_rx = single_instance
+            .as_mut()
+            .and_then(SingleInstanceHandle::take_receiver);
         let session_store = SessionStore::with_default_instance_slot();
         let _ = session_store.ensure_dirs();
         let status_log = StatusLog::with_default_path();
@@ -430,6 +440,7 @@ impl OxideWorkspace {
             preferred_fonts,
             other_fonts,
             session_store,
+            single_instance,
             last_manifest_json: None,
             recovery_flush_scheduled: false,
             bundled_syntax_dir,
@@ -493,6 +504,9 @@ impl OxideWorkspace {
         }
         workspace.scroll_active_tab_into_view(cx);
         prewarm_file_dialogs();
+        if let Some(rx) = external_open_rx {
+            workspace.start_external_open_listener(rx, window, cx);
+        }
         workspace.start_autosave_loop(cx);
         workspace.start_external_change_watch_loop(cx);
         if workspace.editor.read(cx).settings.check_updates_on_startup {
@@ -517,9 +531,14 @@ impl OxideWorkspace {
             || self.update_prompt.is_some()
     }
 
-    /// Closes any open `oxidepad.log` tabs (and removes their recovery files/notices),
-    /// then saves the remaining session before the application exits.
+    /// Stops accepting forwarded open requests, closes any open `oxidepad.log` tabs (and removes
+    /// their recovery files/notices), then saves the remaining session before the app exits.
     pub fn prepare_for_app_close(&mut self, cx: &mut Context<Self>) {
+        // Release IPC leadership first so a closing window never swallows incoming Explorer opens
+        // and any other open OxidePad window can take over immediately.
+        if let Some(single_instance) = self.single_instance.as_mut() {
+            single_instance.shutdown();
+        }
         self.close_status_log_tabs(cx);
         self.run_autosave_pass(false, cx);
         let store = self.session_store.clone();
@@ -1483,6 +1502,62 @@ impl OxideWorkspace {
 
         if !opened_any && skipped_dirs > 0 {
             self.set_status_notice("Cannot open folder — drop one or more text files");
+            cx.notify();
+        }
+    }
+
+    /// Listens on the zero-polling single-instance IPC queue for documents opened externally
+    /// (e.g. from Windows Explorer) and opens them inside this window.
+    fn start_external_open_listener(
+        &self,
+        rx: OpenRequestReceiver,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |weak_ws, cx| {
+            while let Some(paths) = rx.recv().await {
+                let keep_running = weak_ws
+                    .update_in(cx, |ws, window, cx| {
+                        ws.handle_external_open_paths(&paths, window, cx);
+                    })
+                    .is_ok();
+                if !keep_running {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Opens document paths forwarded from another OxidePad launch and brings this window to the
+    /// foreground (restoring it first if minimized).
+    pub fn handle_external_open_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_rename_tab(window, cx);
+        self.close_menus(cx);
+        self.show_about = false;
+
+        bring_current_process_window_to_foreground();
+        window.activate_window();
+        cx.activate(true);
+
+        let mut opened_any = false;
+        let mut skipped_dirs = 0usize;
+        for path in paths {
+            if path.is_dir() {
+                skipped_dirs += 1;
+                continue;
+            }
+            self.open_path(path.clone(), window, cx);
+            opened_any = true;
+        }
+
+        if !opened_any && skipped_dirs > 0 {
+            self.set_status_notice("Cannot open folder — select one or more text files");
             cx.notify();
         }
     }
