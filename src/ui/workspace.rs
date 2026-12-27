@@ -16,18 +16,21 @@ use crate::actions::{
     QuitApp, ReloadPlugins, RenameTab, ReopenClosedTab, SaveFile, SaveFileAs,
     SetDefaultFileHandler, SetTabsLeft, SetTabsRight, SetTabsTop, ShowAbout, ShowFind,
     ShowGoToLine, ShowReplace, ToggleAutoReloadChangedFiles, ToggleAutosave,
-    ToggleCheckUpdatesOnStartup, ToggleLineNumbers, ToggleWordWrap, UseSpacesIndentation,
-    UseTabsIndentation, ZoomIn, ZoomOut, ZoomReset,
+    ToggleCheckUpdatesOnStartup, ToggleLineNumbers, ToggleShowWhitespace, ToggleWordWrap,
+    UseSpacesIndentation, UseTabsIndentation, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::editor::{
     Document, IndentStyle, MAX_INDENT_SPACES, MIN_INDENT_SPACES, is_default_untitled_title,
 };
 use crate::storage::{
-    AppSettings, ExternalFileChange, FileFingerprint, OpenRequestReceiver, SessionStore,
-    SingleInstanceHandle, StatusLog, TabPosition, bring_current_process_window_to_foreground,
-    file_fingerprint, inspect_external_file_change, is_status_log_path, normalize_startup_untitled,
-    paths_match, read_regular_file_with_fingerprint, record_recent_file,
-    register_as_windows_default_handler, strip_status_log_documents, write_file_atomic,
+    AppSettings, DEFAULT_ZOOM_PERCENT, ExternalFileChange, FileFingerprint,
+    MAX_STARRED_RECENT_FILES, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, OpenRequestReceiver,
+    RecentFilesRef, SessionStore, SingleInstanceHandle, StarToggleOutcome, StatusLog, TabPosition,
+    ZOOM_STEP_PERCENT, bring_current_process_window_to_foreground, file_fingerprint,
+    inspect_external_file_change, is_recent_file_starred, is_status_log_path,
+    normalize_startup_untitled, paths_match, read_regular_file_with_fingerprint,
+    record_recent_file, register_as_windows_default_handler, strip_status_log_documents,
+    toggle_starred_recent_file, write_file_atomic,
 };
 use crate::syntax::{SyntaxInfo, SyntaxRegistry};
 use crate::theme::{ThemePalette, ThemeRegistry};
@@ -131,6 +134,7 @@ pub struct OxideWorkspace {
     registering_default_handler: bool,
     is_window_active: bool,
     recent_files: Vec<PathBuf>,
+    starred_recent_files: Vec<PathBuf>,
     preferred_fonts: Vec<String>,
     other_fonts: Vec<String>,
     session_store: SessionStore,
@@ -176,6 +180,7 @@ impl OxideWorkspace {
             mut active_idx,
             mut next_untitled,
             mut recent_files,
+            starred_recent_files,
             recovered_from_incident,
             recovered_secondary_slots,
         ) = if let Some(loaded) = session_store.load_session_with_report(&syntax_registry) {
@@ -186,6 +191,7 @@ impl OxideWorkspace {
                 loaded.manifest.active_tab_index,
                 loaded.manifest.next_untitled_index.max(1),
                 loaded.manifest.recent_files,
+                loaded.manifest.starred_recent_files,
                 loaded.recovered_from_incident,
                 loaded.recovered_secondary_slots,
             )
@@ -195,6 +201,7 @@ impl OxideWorkspace {
                 Vec::new(),
                 0,
                 1,
+                Vec::new(),
                 Vec::new(),
                 false,
                 Vec::new(),
@@ -209,7 +216,7 @@ impl OxideWorkspace {
             let _ = session_store.remove_tab_recovery_files(&id);
         }
 
-        if recent_files.is_empty() {
+        if recent_files.is_empty() && starred_recent_files.is_empty() {
             for doc in &docs {
                 if let Some(path) = doc.file_path.clone() {
                     record_recent_file(&mut recent_files, path);
@@ -327,6 +334,9 @@ impl OxideWorkspace {
                 ws.set_status_notice(msg.clone());
                 cx.notify();
             }
+            EditorViewEvent::ZoomScroll(direction) => {
+                ws.adjust_zoom_percent_from_scroll(i16::from(*direction) * ZOOM_STEP_PERCENT, cx);
+            }
         })
         .detach();
 
@@ -443,6 +453,7 @@ impl OxideWorkspace {
             registering_default_handler: false,
             is_window_active: window.is_window_active(),
             recent_files,
+            starred_recent_files,
             preferred_fonts,
             other_fonts,
             session_store,
@@ -957,14 +968,18 @@ impl OxideWorkspace {
                         ws.recovery_flush_scheduled = false;
                         let store = ws.session_store.clone();
                         let recent = ws.recent_files.clone();
+                        let starred = ws.starred_recent_files.clone();
                         let prev_manifest = ws.last_manifest_json.clone();
                         let task = ws.editor.update(cx, |ed, _| {
-                            store.prepare_background_recovery_task(
+                            store.prepare_background_recovery_task_with_recent(
                                 &ed.settings,
                                 &mut ed.documents,
                                 ed.active_index,
                                 ed.next_untitled_counter,
-                                &recent,
+                                RecentFilesRef {
+                                    recent: &recent,
+                                    starred: &starred,
+                                },
                             )
                         });
                         task.ok().map(|t| (store, t, prev_manifest))
@@ -1000,14 +1015,18 @@ impl OxideWorkspace {
     pub fn run_recovery_flush(&mut self, cx: &mut Context<Self>) {
         let store = self.session_store.clone();
         let recent = self.recent_files.clone();
+        let starred = self.starred_recent_files.clone();
         let mut last_manifest = self.last_manifest_json.take();
         self.editor.update(cx, |ed, _| {
-            let _ = store.perform_recovery_flush_cached(
+            let _ = store.perform_recovery_flush_cached_with_recent(
                 &ed.settings,
                 &mut ed.documents,
                 ed.active_index,
                 ed.next_untitled_counter,
-                &recent,
+                RecentFilesRef {
+                    recent: &recent,
+                    starred: &starred,
+                },
                 &mut last_manifest,
             );
         });
@@ -1017,15 +1036,19 @@ impl OxideWorkspace {
     pub fn run_autosave_pass(&mut self, force_notice: bool, cx: &mut Context<Self>) {
         let store = self.session_store.clone();
         let recent = self.recent_files.clone();
+        let starred = self.starred_recent_files.clone();
         let mut last_manifest = self.last_manifest_json.take();
         let mut outcome = crate::storage::AutosaveOutcome::default();
         self.editor.update(cx, |ed, cx| {
-            if let Ok(res) = store.perform_autosave_detailed_cached(
+            if let Ok(res) = store.perform_autosave_detailed_cached_with_recent(
                 &ed.settings,
                 &mut ed.documents,
                 ed.active_index,
                 ed.next_untitled_counter,
-                &recent,
+                RecentFilesRef {
+                    recent: &recent,
+                    starred: &starred,
+                },
                 &mut last_manifest,
             ) {
                 outcome = res;
@@ -1926,9 +1949,47 @@ impl OxideWorkspace {
         self.run_autosave_pass(false, cx);
     }
 
+    pub fn toggle_recent_file_star(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        match toggle_starred_recent_file(&mut self.starred_recent_files, path) {
+            StarToggleOutcome::Starred => {
+                self.set_status_notice(format!("Starred {file_name}"));
+                self.run_recovery_flush(cx);
+            }
+            StarToggleOutcome::Unstarred => {
+                self.set_status_notice(format!("Unstarred {file_name}"));
+                self.run_recovery_flush(cx);
+            }
+            StarToggleOutcome::LimitReached => {
+                self.set_status_notice(format!(
+                    "Starred files limit ({MAX_STARRED_RECENT_FILES}) reached — unstar an item first"
+                ));
+            }
+        }
+        cx.notify();
+    }
+
     pub fn clear_recent_files(&mut self, cx: &mut Context<Self>) {
+        let had_unstarred = self
+            .recent_files
+            .iter()
+            .any(|p| !is_recent_file_starred(&self.starred_recent_files, p));
         self.recent_files.clear();
-        self.set_status_notice("Cleared recent file history");
+        let starred_count = self.starred_recent_files.len();
+        let notice = if !had_unstarred && starred_count > 0 {
+            "No unstarred recent files to clear".to_owned()
+        } else if starred_count == 0 {
+            "Cleared recent file history".to_owned()
+        } else if starred_count == 1 {
+            "Cleared recent files (kept 1 starred)".to_owned()
+        } else {
+            format!("Cleared recent files (kept {starred_count} starred)")
+        };
+        self.set_status_notice(notice);
         self.run_autosave_pass(true, cx);
     }
 
@@ -2203,6 +2264,13 @@ impl OxideWorkspace {
     pub fn toggle_word_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |ed, cx| {
             ed.settings.word_wrap = !ed.settings.word_wrap;
+            if ed.settings.word_wrap {
+                for doc in &mut ed.documents {
+                    doc.scroll_offset_x = 0.0;
+                }
+            } else {
+                ed.ensure_cursor_visible();
+            }
             cx.notify();
         });
         self.focus_editor(window, cx);
@@ -2215,6 +2283,20 @@ impl OxideWorkspace {
             cx.notify();
         });
         self.run_autosave_pass(false, cx);
+    }
+
+    pub fn toggle_show_whitespace(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.editor.update(cx, |ed, cx| {
+            ed.settings.show_whitespace = !ed.settings.show_whitespace;
+            cx.notify();
+            ed.settings.show_whitespace
+        });
+        self.set_status_notice(if enabled {
+            "Showing hidden characters"
+        } else {
+            "Hidden characters off"
+        });
+        self.run_autosave_pass(true, cx);
     }
 
     pub fn toggle_autosave(&mut self, cx: &mut Context<Self>) {
@@ -2684,12 +2766,47 @@ impl OxideWorkspace {
         cx.notify();
     }
 
-    pub fn adjust_zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
+    pub fn adjust_zoom_percent(&mut self, delta_percent: i16, cx: &mut Context<Self>) {
+        let next = self.apply_zoom_delta(delta_percent, cx);
+        self.set_status_notice(format!("Zoom: {}%", next));
+        self.run_autosave_pass(true, cx);
+    }
+
+    /// Applies a `Ctrl+Mouse Scroll` zoom tick with debounced background persistence so rapid
+    /// wheel/trackpad zooming stays fluid without blocking the UI thread on disk writes.
+    fn adjust_zoom_percent_from_scroll(&mut self, delta_percent: i16, cx: &mut Context<Self>) {
+        let next = self.apply_zoom_delta(delta_percent, cx);
+        self.set_status_notice(format!("Zoom: {}%", next));
+        self.schedule_recovery_flush(cx);
+        cx.notify();
+    }
+
+    fn apply_zoom_delta(&mut self, delta_percent: i16, cx: &mut Context<Self>) -> u16 {
         self.editor.update(cx, |ed, cx| {
-            ed.settings.font_size = (ed.settings.font_size + delta).clamp(10.0, 32.0);
+            let current = i32::from(ed.settings.clamped_zoom_percent());
+            let next = (current + i32::from(delta_percent))
+                .clamp(i32::from(MIN_ZOOM_PERCENT), i32::from(MAX_ZOOM_PERCENT))
+                as u16;
+            ed.settings.zoom_percent = next;
+            cx.notify();
+            next
+        })
+    }
+
+    pub fn set_zoom_percent(
+        &mut self,
+        percent: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = percent.clamp(MIN_ZOOM_PERCENT, MAX_ZOOM_PERCENT);
+        self.editor.update(cx, |ed, cx| {
+            ed.settings.zoom_percent = clamped;
             cx.notify();
         });
-        self.run_autosave_pass(false, cx);
+        self.set_status_notice(format!("Zoom: {}%", clamped));
+        self.focus_editor(window, cx);
+        self.run_autosave_pass(true, cx);
     }
 
     pub fn set_font_size(&mut self, size_pt: f32, window: &mut Window, cx: &mut Context<Self>) {
@@ -2720,10 +2837,11 @@ impl OxideWorkspace {
 
     pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
         self.editor.update(cx, |ed, cx| {
-            ed.settings.font_size = 14.0;
+            ed.settings.zoom_percent = DEFAULT_ZOOM_PERCENT;
             cx.notify();
         });
-        self.run_autosave_pass(false, cx);
+        self.set_status_notice(format!("Zoom: {}%", DEFAULT_ZOOM_PERCENT));
+        self.run_autosave_pass(true, cx);
     }
 
     pub fn toggle_syntax_picker(&mut self, cx: &mut Context<Self>) {
@@ -3271,7 +3389,7 @@ impl Render for OxideWorkspace {
             let active = ed.active_doc();
             let (line, col) = active.cursor_line_col_1based();
             let sel_chars = active.selected_char_count();
-            let zoom_percent = ((ed.settings.clamped_font_size() / 14.0) * 100.0).round() as usize;
+            let zoom_percent = usize::from(ed.settings.clamped_zoom_percent());
             let syntax_name = ed.syntax_registry.display_name(&active.syntax_id);
             let match_count = ed.find_match_count();
 
@@ -3515,6 +3633,12 @@ impl Render for OxideWorkspace {
                 }
                 ws.toggle_line_numbers(cx);
             }))
+            .on_action(cx.listener(|ws, _: &ToggleShowWhitespace, _window, cx| {
+                if ws.has_active_modal() {
+                    return;
+                }
+                ws.toggle_show_whitespace(cx);
+            }))
             .on_action(cx.listener(|ws, _: &UseTabsIndentation, window, cx| {
                 if ws.has_active_modal() {
                     return;
@@ -3561,13 +3685,13 @@ impl Render for OxideWorkspace {
                 if ws.has_active_modal() {
                     return;
                 }
-                ws.adjust_zoom(1.0, cx);
+                ws.adjust_zoom_percent(ZOOM_STEP_PERCENT, cx);
             }))
             .on_action(cx.listener(|ws, _: &ZoomOut, _window, cx| {
                 if ws.has_active_modal() {
                     return;
                 }
-                ws.adjust_zoom(-1.0, cx);
+                ws.adjust_zoom_percent(-ZOOM_STEP_PERCENT, cx);
             }))
             .on_action(cx.listener(|ws, _: &ZoomReset, _window, cx| {
                 if ws.has_active_modal() {
@@ -3761,6 +3885,7 @@ impl Render for OxideWorkspace {
                             themes: &themes,
                             resolved_theme_id: &resolved_theme_id,
                             recent_files: &self.recent_files,
+                            starred_recent_files: &self.starred_recent_files,
                             preferred_fonts: &self.preferred_fonts,
                             other_fonts: &self.other_fonts,
                             palette,

@@ -4,12 +4,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Corners, CursorStyle, Element, ElementId,
+    App, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, InspectorElementId, LayoutId, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent,
-    ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
-    div, fill, point, prelude::*, px, relative, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Rgba, ScrollDelta,
+    ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, div, fill, point, prelude::*, px, relative, size,
 };
 
 use crate::actions::{
@@ -110,6 +110,7 @@ struct RenderedRowHitbox {
     top: Pixels,
     bottom: Pixels,
     text_left: Pixels,
+    clip_left: Pixels,
     chunks: Vec<ShapedChunk>,
     url_hitboxes: Vec<UrlHitbox>,
 }
@@ -185,6 +186,72 @@ struct FindMatchCache {
 const CACHE_OVERSCAN_LINES: usize = 32;
 const BLOCK_COMMENT_CHECKPOINT_STRIDE: usize = 64;
 
+const SCROLL_ZOOM_PIXEL_THRESHOLD: f32 = 24.0;
+
+/// Converts a `Ctrl+Scroll` delta into a discrete zoom direction (`+1` in, `-1` out, or `0`),
+/// handling both notched wheel events (`Lines`) and smooth high-DPI trackpad gestures (`Pixels`).
+fn consume_zoom_scroll_delta(accum_px: &mut f32, delta: ScrollDelta) -> i8 {
+    match delta {
+        ScrollDelta::Lines(pt) => {
+            *accum_px = 0.0;
+            if pt.y > f32::EPSILON {
+                1
+            } else if pt.y < -f32::EPSILON {
+                -1
+            } else {
+                0
+            }
+        }
+        ScrollDelta::Pixels(pt) => {
+            let y = f32::from(pt.y);
+            if !y.is_finite() || y.abs() <= f32::EPSILON {
+                return 0;
+            }
+            if (*accum_px > 0.0 && y < 0.0) || (*accum_px < 0.0 && y > 0.0) {
+                *accum_px = 0.0;
+            }
+            *accum_px += y;
+            if *accum_px >= SCROLL_ZOOM_PIXEL_THRESHOLD {
+                *accum_px -= SCROLL_ZOOM_PIXEL_THRESHOLD;
+                1
+            } else if *accum_px <= -SCROLL_ZOOM_PIXEL_THRESHOLD {
+                *accum_px += SCROLL_ZOOM_PIXEL_THRESHOLD;
+                -1
+            } else {
+                0
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HiddenCharKind {
+    Space,
+    SpecialSpace,
+    InvisibleControl,
+}
+
+/// Classifies characters inside a visual text chunk that should display an overlay marker
+/// when "Show Hidden Characters" is enabled (`\t` and `\n` are rendered at chunk/line boundaries).
+fn classify_hidden_char(ch: char) -> Option<HiddenCharKind> {
+    match ch {
+        ' ' => Some(HiddenCharKind::Space),
+        '\u{00A0}'
+        | '\u{1680}'
+        | '\u{2000}'..='\u{200A}'
+        | '\u{202F}'
+        | '\u{205F}'
+        | '\u{3000}' => Some(HiddenCharKind::SpecialSpace),
+        '\u{200B}'..='\u{200F}'
+        | '\u{2028}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{FEFF}'
+        | '\u{00AD}' => Some(HiddenCharKind::InvisibleControl),
+        c if c.is_control() && c != '\t' && c != '\n' => Some(HiddenCharKind::InvisibleControl),
+        _ => None,
+    }
+}
+
 /// Events emitted by [`EditorView`] to [`OxideWorkspace`] so scroll ticks and hover updates
 /// never force a full workspace chrome rebuild.
 #[derive(Debug, Clone)]
@@ -193,6 +260,7 @@ pub enum EditorViewEvent {
     SelectionChanged,
     ContextMenuRequested(Point<Pixels>),
     StatusNotice(String),
+    ZoomScroll(i8),
 }
 
 #[derive(Default)]
@@ -231,6 +299,57 @@ const SCROLLBAR_TRACK_PADDING_Y: f32 = 4.0;
 const SCROLLBAR_MIN_THUMB_HEIGHT: f32 = 28.0;
 const SCROLLBAR_THUMB_WIDTH_IDLE: f32 = 6.0;
 const SCROLLBAR_THUMB_WIDTH_ACTIVE: f32 = 8.0;
+
+const HSCROLLBAR_TRACK_HEIGHT: f32 = 14.0;
+const HSCROLLBAR_TRACK_PADDING_X: f32 = 4.0;
+const HSCROLLBAR_MIN_THUMB_WIDTH: f32 = 28.0;
+const HSCROLLBAR_THUMB_HEIGHT_IDLE: f32 = 6.0;
+const HSCROLLBAR_THUMB_HEIGHT_ACTIVE: f32 = 8.0;
+/// Small right breathing room once text actually overflows horizontally so the last char,
+/// caret, and optional EOL badge are never obscured by the vertical scrollbar.
+const HSCROLLBAR_END_BREATHING_PX: f32 = 24.0;
+/// Upper bound on materialized characters per visible unwrapped line to guard against
+/// multi-megabyte minified blobs while still supporting very long source/log lines.
+const MAX_UNWRAPPED_RENDER_CHARS: usize = 16_384;
+
+/// Estimates the horizontal pixel offset of a line prefix up to the cursor (handling tabs
+/// via `next_tab_stop_px`) so `ensure_cursor_visible` can scroll immediately before prepaint.
+fn estimate_line_prefix_width_px(prefix: &str, cell_px: f32, tab_stop_px: f32) -> f32 {
+    let cell = cell_px.max(1.0);
+    let min_adv = (cell * 0.25).max(0.25);
+    let mut x = 0.0f32;
+    for ch in prefix.chars() {
+        if ch == '\t' {
+            x = next_tab_stop_px(x, tab_stop_px, min_adv);
+        } else {
+            x += cell;
+        }
+    }
+    x
+}
+
+/// Computes the next horizontal scroll offset (in pixels) needed to keep `cursor_local_x`
+/// comfortably visible within `[scroll_x, scroll_x + viewport_width]`.
+fn compute_horizontal_scroll_for_cursor(
+    current_scroll_x: f32,
+    cursor_local_x: f32,
+    viewport_width: f32,
+    cell_px: f32,
+) -> f32 {
+    let viewport = viewport_width.max(16.0);
+    let current = current_scroll_x.max(0.0);
+    let cursor_x = cursor_local_x.max(0.0);
+    let right_pad = (cell_px * 3.0).clamp(16.0, 48.0).min(viewport * 0.25);
+    let left_pad = (cell_px * 2.0).clamp(8.0, 32.0).min(viewport * 0.25);
+
+    if cursor_x < current {
+        (cursor_x - left_pad).max(0.0)
+    } else if cursor_x > current + (viewport - right_pad).max(4.0) {
+        (cursor_x + right_pad - viewport).max(0.0)
+    } else {
+        current
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ScrollbarMetrics {
@@ -380,6 +499,141 @@ struct ScrollbarDrag {
     grab_offset_y: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HorizontalScrollbarMetrics {
+    track_left: f32,
+    track_top: f32,
+    track_right: f32,
+    track_bottom: f32,
+    travel_left: f32,
+    travel_range: f32,
+    thumb_left: f32,
+    thumb_width: f32,
+    max_scroll: f32,
+}
+
+impl HorizontalScrollbarMetrics {
+    /// Builds horizontal scrollbar geometry only when content overflows the viewport
+    /// (`content_width_px > viewport_width_px + 1.0`) or the view is already scrolled right.
+    fn from_rect(
+        left: f32,
+        top: f32,
+        right: f32,
+        bottom: f32,
+        content_width_px: f32,
+        viewport_width_px: f32,
+        scroll_offset_x: f32,
+    ) -> Option<Self> {
+        let viewport = viewport_width_px.max(1.0);
+        let has_offscreen_text = content_width_px > viewport + 1.0;
+        if !has_offscreen_text && scroll_offset_x <= 0.5 {
+            return None;
+        }
+        let width = right - left;
+        let height = bottom - top;
+        if width <= 1.0 || height < HSCROLLBAR_TRACK_HEIGHT {
+            return None;
+        }
+
+        let max_scroll = if has_offscreen_text {
+            (content_width_px + HSCROLLBAR_END_BREATHING_PX - viewport)
+                .max(scroll_offset_x)
+                .max(1.0)
+        } else {
+            scroll_offset_x.max(1.0)
+        };
+
+        let pad_x = HSCROLLBAR_TRACK_PADDING_X.min(width * 0.1);
+        let travel_left = left + pad_x;
+        let track_width = (width - 2.0 * pad_x).max(1.0);
+        let total_span = (viewport + max_scroll).max(viewport);
+        let ratio = (viewport / total_span).clamp(0.05, 0.85);
+        let thumb_width = (track_width * ratio)
+            .max(HSCROLLBAR_MIN_THUMB_WIDTH)
+            .min(track_width);
+        let travel_range = (track_width - thumb_width).max(0.0);
+        let progress = (scroll_offset_x / max_scroll).clamp(0.0, 1.0);
+        let thumb_left = travel_left + progress * travel_range;
+        let track_top = (bottom - HSCROLLBAR_TRACK_HEIGHT).max(top);
+
+        Some(Self {
+            track_left: left,
+            track_top,
+            track_right: right,
+            track_bottom: bottom,
+            travel_left,
+            travel_range,
+            thumb_left,
+            thumb_width,
+            max_scroll,
+        })
+    }
+
+    fn contains_track(&self, pos: Point<Pixels>) -> bool {
+        self.contains_track_xy(f32::from(pos.x), f32::from(pos.y))
+    }
+
+    fn contains_track_xy(&self, x: f32, y: f32) -> bool {
+        x >= self.track_left
+            && x <= self.track_right
+            && y >= self.track_top
+            && y <= self.track_bottom
+    }
+
+    fn contains_thumb(&self, pos: Point<Pixels>) -> bool {
+        self.contains_thumb_xy(f32::from(pos.x), f32::from(pos.y))
+    }
+
+    fn contains_thumb_xy(&self, x: f32, y: f32) -> bool {
+        self.contains_track_xy(x, y) && x >= self.thumb_left && x <= self.thumb_left + self.thumb_width
+    }
+
+    fn clamp_thumb_left(&self, desired_thumb_left: f32) -> f32 {
+        desired_thumb_left.clamp(self.travel_left, self.travel_left + self.travel_range)
+    }
+
+    fn scroll_offset_for_thumb_left(&self, desired_thumb_left: f32) -> f32 {
+        if self.travel_range <= f32::EPSILON {
+            return 0.0;
+        }
+        let clamped_left = self.clamp_thumb_left(desired_thumb_left);
+        let progress = (clamped_left - self.travel_left) / self.travel_range;
+        (progress * self.max_scroll).clamp(0.0, self.max_scroll)
+    }
+
+    fn click_on_track(&self, click_x: f32) -> (f32, f32) {
+        let new_thumb_left = self.clamp_thumb_left(click_x - self.thumb_width * 0.5);
+        let new_scroll = self.scroll_offset_for_thumb_left(new_thumb_left);
+        let grab_offset_x = click_x - new_thumb_left;
+        (new_scroll, grab_offset_x)
+    }
+
+    fn track_bounds(&self) -> Bounds<Pixels> {
+        Bounds::from_corners(
+            point(px(self.track_left), px(self.track_top)),
+            point(px(self.track_right), px(self.track_bottom)),
+        )
+    }
+
+    fn thumb_bounds(&self, active: bool) -> Bounds<Pixels> {
+        let height = if active {
+            HSCROLLBAR_THUMB_HEIGHT_ACTIVE
+        } else {
+            HSCROLLBAR_THUMB_HEIGHT_IDLE
+        };
+        let bottom_margin = if active { 3.0 } else { 4.0 };
+        Bounds::new(
+            point(px(self.thumb_left), px(self.track_bottom - bottom_margin - height)),
+            size(px(self.thumb_width), px(height)),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HorizontalScrollbarDrag {
+    grab_offset_x: f32,
+}
+
 pub struct EditorView {
     focus_handle: FocusHandle,
     pub documents: Vec<Document>,
@@ -399,14 +653,23 @@ pub struct EditorView {
     last_bounds: Option<Bounds<Pixels>>,
     last_rows: Vec<RenderedRowHitbox>,
     last_visible_lines: usize,
+    last_viewport_text_width: f32,
+    last_cell_px: f32,
+    last_tab_stop_px: f32,
+    last_max_scroll_x: f32,
     last_scrollbar: Option<ScrollbarMetrics>,
     scrollbar_drag: Option<ScrollbarDrag>,
     is_scrollbar_hovered: bool,
+    last_h_scrollbar: Option<HorizontalScrollbarMetrics>,
+    h_scrollbar_drag: Option<HorizontalScrollbarDrag>,
+    is_h_scrollbar_hovered: bool,
+    pending_scroll_cursor_x: bool,
     last_mouse_pos: Option<Point<Pixels>>,
     ctrl_held: bool,
     hovered_url_active: bool,
     hovered_url_tooltip: Option<UrlTooltipAnchor>,
     is_mouse_selecting: bool,
+    scroll_zoom_accum_px: f32,
 }
 
 impl EditorView {
@@ -450,14 +713,23 @@ impl EditorView {
             last_bounds: None,
             last_rows: Vec::new(),
             last_visible_lines: 24,
+            last_viewport_text_width: 640.0,
+            last_cell_px: 8.4,
+            last_tab_stop_px: 33.6,
+            last_max_scroll_x: 0.0,
             last_scrollbar: None,
             scrollbar_drag: None,
             is_scrollbar_hovered: false,
+            last_h_scrollbar: None,
+            h_scrollbar_drag: None,
+            is_h_scrollbar_hovered: false,
+            pending_scroll_cursor_x: false,
             last_mouse_pos: None,
             ctrl_held: false,
             hovered_url_active: false,
             hovered_url_tooltip: None,
             is_mouse_selecting: false,
+            scroll_zoom_accum_px: 0.0,
         }
     }
 
@@ -645,7 +917,7 @@ impl EditorView {
     fn url_hover_at_position(&self, position: Point<Pixels>) -> Option<(&str, UrlTooltipAnchor)> {
         for row in &self.last_rows {
             if position.y >= row.top && position.y <= row.bottom {
-                if position.x < row.text_left {
+                if position.x < row.clip_left {
                     return None;
                 }
                 for hit in &row.url_hitboxes {
@@ -669,6 +941,8 @@ impl EditorView {
     fn sync_hovered_url(&mut self) -> bool {
         let next_tooltip = if !self.is_scrollbar_hovered
             && self.scrollbar_drag.is_none()
+            && !self.is_h_scrollbar_hovered
+            && self.h_scrollbar_drag.is_none()
             && !self.is_mouse_selecting
         {
             self.last_mouse_pos
@@ -699,13 +973,19 @@ impl EditorView {
     }
 
     pub fn line_height_px(&self) -> Pixels {
-        px((self.settings.clamped_font_size() * 1.55).round())
+        px((self.settings.effective_font_size() * 1.55).round())
     }
 
     pub fn ensure_cursor_visible(&mut self) {
         let visible = self.last_visible_lines.max(3);
+        let word_wrap = self.settings.word_wrap;
+        let viewport_w = self.last_viewport_text_width.max(80.0);
+        let cell_px = self.last_cell_px.max(6.0);
+        let tab_stop_px = self.last_tab_stop_px.max(cell_px);
+
         let doc = self.active_doc_mut();
-        let (cursor_line, _) = doc.byte_to_line_col(doc.cursor_offset());
+        let cursor_byte = doc.cursor_offset();
+        let (cursor_line, cursor_col) = doc.byte_to_line_col(cursor_byte);
         let current_top = doc.scroll_offset_lines.max(0.0);
         let cursor_f = cursor_line as f32;
 
@@ -713,6 +993,29 @@ impl EditorView {
             doc.scroll_offset_lines = cursor_f;
         } else if cursor_f >= current_top + (visible.saturating_sub(1)) as f32 {
             doc.scroll_offset_lines = (cursor_f - (visible.saturating_sub(2)) as f32).max(0.0);
+        }
+
+        if word_wrap {
+            doc.scroll_offset_x = 0.0;
+            self.pending_scroll_cursor_x = false;
+        } else {
+            let line_range = doc.line_byte_range(cursor_line);
+            let prefix_end = cursor_byte.clamp(line_range.start, line_range.end);
+            let est_cursor_x = if prefix_end.saturating_sub(line_range.start)
+                <= MAX_UNWRAPPED_RENDER_CHARS * 4
+            {
+                let prefix = doc.slice_bytes(line_range.start..prefix_end);
+                estimate_line_prefix_width_px(&prefix, cell_px, tab_stop_px)
+            } else {
+                (cursor_col.min(MAX_UNWRAPPED_RENDER_CHARS) as f32) * cell_px
+            };
+            doc.scroll_offset_x = compute_horizontal_scroll_for_cursor(
+                doc.scroll_offset_x,
+                est_cursor_x,
+                viewport_w,
+                cell_px,
+            );
+            self.pending_scroll_cursor_x = true;
         }
     }
 
@@ -760,6 +1063,7 @@ impl EditorView {
             && sb.contains_track(event.position)
         {
             self.is_mouse_selecting = false;
+            self.pending_scroll_cursor_x = false;
             let click_y = f32::from(event.position.y);
             if sb.contains_thumb(event.position) {
                 self.scrollbar_drag = Some(ScrollbarDrag {
@@ -772,6 +1076,28 @@ impl EditorView {
                 self.scrollbar_drag = Some(ScrollbarDrag { grab_offset_y });
             }
             self.is_scrollbar_hovered = true;
+            self.hovered_url_active = false;
+            self.hovered_url_tooltip = None;
+            cx.notify();
+            return;
+        }
+
+        if let Some(hsb) = self.last_h_scrollbar
+            && hsb.contains_track(event.position)
+        {
+            self.is_mouse_selecting = false;
+            self.pending_scroll_cursor_x = false;
+            let click_x = f32::from(event.position.x);
+            if hsb.contains_thumb(event.position) {
+                self.h_scrollbar_drag = Some(HorizontalScrollbarDrag {
+                    grab_offset_x: (click_x - hsb.thumb_left).clamp(0.0, hsb.thumb_width),
+                });
+            } else {
+                let (new_scroll_x, grab_offset_x) = hsb.click_on_track(click_x);
+                self.active_doc_mut().scroll_offset_x = new_scroll_x.clamp(0.0, hsb.max_scroll);
+                self.h_scrollbar_drag = Some(HorizontalScrollbarDrag { grab_offset_x });
+            }
+            self.is_h_scrollbar_hovered = true;
             self.hovered_url_active = false;
             self.hovered_url_tooltip = None;
             cx.notify();
@@ -834,6 +1160,11 @@ impl EditorView {
         {
             return;
         }
+        if let Some(hsb) = self.last_h_scrollbar
+            && hsb.contains_track(event.position)
+        {
+            return;
+        }
         window.focus(&self.focus_handle, cx);
         self.is_mouse_selecting = false;
         self.hovered_url_active = false;
@@ -851,7 +1182,8 @@ impl EditorView {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.is_mouse_selecting = false;
-        let drag_ended = self.scrollbar_drag.take().is_some();
+        let drag_ended =
+            self.scrollbar_drag.take().is_some() || self.h_scrollbar_drag.take().is_some();
         let hover_changed = self.sync_hovered_url();
         if drag_ended || hover_changed {
             cx.notify();
@@ -869,7 +1201,9 @@ impl EditorView {
 
         if event.pressed_button != Some(MouseButton::Left) {
             self.is_mouse_selecting = false;
-            if self.scrollbar_drag.take().is_some() {
+            let cleared =
+                self.scrollbar_drag.take().is_some() || self.h_scrollbar_drag.take().is_some();
+            if cleared {
                 cx.notify();
             }
         }
@@ -890,7 +1224,40 @@ impl EditorView {
             return;
         }
 
+        if let Some(drag) = self.h_scrollbar_drag {
+            if let Some(hsb) = self.last_h_scrollbar {
+                let desired_thumb_left = f32::from(event.position.x) - drag.grab_offset_x;
+                let next_scroll_x = hsb
+                    .scroll_offset_for_thumb_left(desired_thumb_left)
+                    .clamp(0.0, hsb.max_scroll);
+                let doc = self.active_doc_mut();
+                if (doc.scroll_offset_x - next_scroll_x).abs() > f32::EPSILON {
+                    doc.scroll_offset_x = next_scroll_x;
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
         if self.is_mouse_selecting {
+            if !self.settings.word_wrap
+                && let Some(bounds) = self.last_bounds
+            {
+                let clip_left = self
+                    .last_rows
+                    .first()
+                    .map_or(bounds.left(), |r| r.clip_left);
+                let right_edge = bounds.right() - px(SCROLLBAR_TRACK_WIDTH);
+                let step = (self.last_cell_px * 2.0).max(16.0);
+                let max_x = self.last_max_scroll_x;
+                if event.position.x > right_edge && max_x > 0.0 {
+                    let doc = self.active_doc_mut();
+                    doc.scroll_offset_x = (doc.scroll_offset_x + step).clamp(0.0, max_x);
+                } else if event.position.x < clip_left {
+                    let doc = self.active_doc_mut();
+                    doc.scroll_offset_x = (doc.scroll_offset_x - step).max(0.0);
+                }
+            }
             let offset = self.doc_offset_for_mouse(event.position);
             self.active_doc_mut().extend_selection_to(offset);
             window.notify_text_selection_changed(&self.focus_handle);
@@ -902,9 +1269,16 @@ impl EditorView {
         let hovered = self
             .last_scrollbar
             .is_some_and(|sb| sb.contains_track(event.position));
+        let h_hovered = self
+            .last_h_scrollbar
+            .is_some_and(|hsb| hsb.contains_track(event.position));
         let mut changed = false;
         if hovered != self.is_scrollbar_hovered {
             self.is_scrollbar_hovered = hovered;
+            changed = true;
+        }
+        if h_hovered != self.is_h_scrollbar_hovered {
+            self.is_h_scrollbar_hovered = h_hovered;
             changed = true;
         }
         if self.sync_hovered_url() {
@@ -933,9 +1307,49 @@ impl EditorView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let zoom_modifier = if cfg!(target_os = "macos") {
+            event.modifiers.platform || event.modifiers.control
+        } else {
+            event.modifiers.control
+        };
+        if zoom_modifier {
+            let direction = consume_zoom_scroll_delta(&mut self.scroll_zoom_accum_px, event.delta);
+            cx.stop_propagation();
+            if direction != 0 {
+                cx.emit(EditorViewEvent::ZoomScroll(direction));
+            }
+            return;
+        }
+        self.scroll_zoom_accum_px = 0.0;
+
         let lh = self.line_height_px();
         let delta_px = event.delta.pixel_delta(lh);
-        let delta_lines: f32 = -(f32::from(delta_px.y) / f32::from(lh));
+        let word_wrap = self.settings.word_wrap;
+        let max_scroll_x = self.last_max_scroll_x;
+        let dx = f32::from(delta_px.x);
+        let dy = f32::from(delta_px.y);
+
+        // Support native horizontal trackpad/tilt-wheel deltas and Shift+Mouse Wheel when unwrapped.
+        if !word_wrap && (dx.abs() > f32::EPSILON || (event.modifiers.shift && dy.abs() > f32::EPSILON))
+        {
+            let horiz_delta = if dx.abs() > f32::EPSILON {
+                -dx
+            } else {
+                -dy * 1.5
+            };
+            self.pending_scroll_cursor_x = false;
+            let doc = self.active_doc_mut();
+            let next_x = (doc.scroll_offset_x + horiz_delta).clamp(0.0, max_scroll_x);
+            if (next_x - doc.scroll_offset_x).abs() > f32::EPSILON {
+                doc.scroll_offset_x = next_x;
+                cx.notify();
+            }
+            if event.modifiers.shift {
+                return;
+            }
+        }
+
+        let delta_lines: f32 = -(dy / f32::from(lh));
         let max_scroll = (self.active_doc().line_count().saturating_sub(1)) as f32;
         let doc = self.active_doc_mut();
         doc.scroll_offset_lines = (doc.scroll_offset_lines + delta_lines).clamp(0.0, max_scroll);
@@ -1427,16 +1841,38 @@ struct PaintedRow {
     active_bg: Option<PaintQuad>,
     find_quads: Vec<PaintQuad>,
     selection_quad: Option<PaintQuad>,
+    whitespace_quads: Vec<PaintQuad>,
+    tab_marker_positions: Vec<Point<Pixels>>,
+    nbsp_marker_positions: Vec<Point<Pixels>>,
+    invisible_marker_positions: Vec<Point<Pixels>>,
+    eol_marker_pos: Option<Point<Pixels>>,
     cursor_quad: Option<PaintQuad>,
     hitbox: RenderedRowHitbox,
+}
+
+struct HiddenCharGlyphs {
+    tab: ShapedLine,
+    nbsp: ShapedLine,
+    invisible: ShapedLine,
+    eol: ShapedLine,
 }
 
 struct CanvasPrepaint {
     gutter_bg: Option<PaintQuad>,
     gutter_border: Option<PaintQuad>,
+    text_clip_bounds: Bounds<Pixels>,
     scrollbar_track: Option<PaintQuad>,
     scrollbar_thumb: Option<PaintQuad>,
     scrollbar_metrics: Option<ScrollbarMetrics>,
+    h_scrollbar_track: Option<PaintQuad>,
+    h_scrollbar_thumb: Option<PaintQuad>,
+    h_scrollbar_metrics: Option<HorizontalScrollbarMetrics>,
+    max_scroll_x: f32,
+    viewport_text_width: f32,
+    cell_px: f32,
+    tab_stop_px: f32,
+    refined_scroll_x: Option<f32>,
+    hidden_glyphs: Option<HiddenCharGlyphs>,
     rows: Vec<PaintedRow>,
     visible_line_capacity: usize,
 }
@@ -1478,10 +1914,50 @@ impl Element for EditorCanvasElement {
         let view = self.editor.read(cx);
         let doc = view.active_doc();
         let palette = view.palette();
-        let font_size = px(view.settings.clamped_font_size());
+        let font_size = px(view.settings.effective_font_size());
         let line_height = view.line_height_px();
+        let show_whitespace = view.settings.show_whitespace;
         let text_style = window.text_style();
         let base_font = text_style.font();
+
+        let marker_color = Rgba {
+            a: 0.58,
+            ..palette.text_muted
+        };
+        let control_color = Rgba {
+            a: 0.82,
+            ..palette.dirty_dot
+        };
+        let eol_pill_bg = Rgba {
+            a: 0.55,
+            ..palette.border_subtle
+        };
+        let hidden_glyphs = show_whitespace.then(|| {
+            let shape_marker = |text: &str, size_px: Pixels, color: Rgba, window: &mut Window| {
+                let run = TextRun {
+                    len: text.len(),
+                    font: base_font.clone(),
+                    color: color.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                window.text_system().shape_line(
+                    SharedString::from(text.to_owned()),
+                    size_px,
+                    &[run],
+                    None,
+                )
+            };
+            let invisible_size = px((f32::from(font_size) * 0.86).max(8.0));
+            let eol_size = px((f32::from(font_size) * 0.68).max(7.5));
+            HiddenCharGlyphs {
+                tab: shape_marker("→", font_size, marker_color, window),
+                nbsp: shape_marker("°", font_size, marker_color, window),
+                invisible: shape_marker("◊", invisible_size, control_color, window),
+                eol: shape_marker(doc.line_ending.label(), eol_size, marker_color, window),
+            }
+        });
 
         let total_lines = doc.line_count();
         let digits = total_lines.to_string().len().max(3);
@@ -1491,12 +1967,14 @@ impl Element for EditorCanvasElement {
             px(0.0)
         };
         let text_padding_left = px(14.0);
-        let text_left = bounds.left() + gutter_width + text_padding_left;
-        let text_area_width = (f32::from(bounds.size.width)
-            - f32::from(gutter_width)
-            - f32::from(text_padding_left)
-            - 16.0)
-            .max(80.0);
+        let clip_left = bounds.left() + gutter_width;
+        let text_origin_x = clip_left + text_padding_left;
+        let scroll_offset_x = if view.settings.word_wrap {
+            0.0
+        } else {
+            doc.scroll_offset_x.max(0.0)
+        };
+        let text_left = text_origin_x - px(scroll_offset_x);
 
         let visible_capacity = ((f32::from(bounds.size.height) / f32::from(line_height)).ceil()
             as usize)
@@ -1504,6 +1982,19 @@ impl Element for EditorCanvasElement {
         let visible_full_lines = ((f32::from(bounds.size.height) / f32::from(line_height)).floor()
             as usize)
             .max(1);
+        let has_vertical_scrollbar = total_lines > 1
+            && (total_lines > visible_full_lines || doc.scroll_offset_lines > 0.0);
+        let right_reserve = if has_vertical_scrollbar {
+            SCROLLBAR_TRACK_WIDTH + 2.0
+        } else {
+            16.0
+        };
+        let text_area_width = (f32::from(bounds.size.width)
+            - f32::from(gutter_width)
+            - f32::from(text_padding_left)
+            - right_reserve)
+            .max(40.0);
+
         let start_line = (doc.scroll_offset_lines.floor() as usize)
             .min(total_lines.saturating_sub(1));
         let max_logical_end = (start_line + visible_capacity + 2).min(total_lines);
@@ -1513,7 +2004,7 @@ impl Element for EditorCanvasElement {
 
         let selected_range = doc.selected_range();
         let cursor_byte = doc.cursor_offset();
-        let (cursor_line, _) = doc.byte_to_line_col(cursor_byte);
+        let (cursor_line, cursor_col) = doc.byte_to_line_col(cursor_byte);
 
         // Slice cached find matches intersecting the visible viewport in O(log M).
         let visible_doc_start = doc.line_byte_range(start_line).start;
@@ -1573,15 +2064,26 @@ impl Element for EditorCanvasElement {
         let cell_px = tab_stop_px / tab_spaces as f32;
         let min_tab_advance_px = (cell_px * 0.25).max(0.25);
 
-        // Bound per-line character materialization to what can actually fit in the viewport
-        // so megabyte-long minified lines never stall prepaint or text shaping.
+        // Bound per-line character materialization to what can actually appear in the
+        // scrolled viewport (and up to the cursor on unwrapped lines) so huge minified
+        // blobs never stall prepaint while long normal lines remain fully editable.
         let max_rows_needed = visible_capacity + 1;
         let max_line_chars = if view.settings.word_wrap {
             wrap_cols
                 .saturating_mul(max_rows_needed.saturating_add(1))
                 .saturating_add(64)
         } else {
-            wrap_cols.saturating_add(64).max(128)
+            let scrolled_cols =
+                ((scroll_offset_x + text_area_width) / approx_char_width).ceil() as usize;
+            let cursor_needed = if cursor_line >= start_line && cursor_line < max_logical_end {
+                cursor_col
+            } else {
+                0
+            };
+            scrolled_cols
+                .max(cursor_needed)
+                .saturating_add(128)
+                .clamp(128, MAX_UNWRAPPED_RENDER_CHARS)
         };
 
         let visible_lines: Vec<String> = (start_line..max_logical_end)
@@ -1626,6 +2128,8 @@ impl Element for EditorCanvasElement {
         }
 
         let mut painted_rows = Vec::with_capacity(segments.len());
+        let mut actual_max_line_width_px = 0.0f32;
+        let mut cursor_refined_scroll_x: Option<f32> = None;
 
         for (row_idx, seg) in segments.iter().enumerate() {
             let row_top = bounds.top() + px(row_idx as f32 * f32::from(line_height));
@@ -1647,16 +2151,36 @@ impl Element for EditorCanvasElement {
                 .unwrap_or(&[]);
 
             let mut chunks = Vec::new();
+            let mut whitespace_quads = Vec::new();
+            let mut tab_marker_positions = Vec::new();
+            let mut nbsp_marker_positions = Vec::new();
+            let mut invisible_marker_positions = Vec::new();
             let mut pen_x = 0.0f32;
             let mut rel_offset = 0usize;
-            let max_visible_x = text_area_width + 96.0;
+            let max_visible_x = scroll_offset_x + text_area_width + 120.0;
+            let must_reach_cursor = !view.settings.word_wrap
+                && seg.line_idx == cursor_line
+                && cursor_byte >= seg.doc_byte_start;
+            let space_dot_size = (f32::from(font_size) * 0.16).clamp(2.0, 4.0);
+            let space_dot_y = f32::from(row_top) + (f32::from(line_height) - space_dot_size) * 0.5;
+            let nbsp_glyph_w = hidden_glyphs
+                .as_ref()
+                .map_or(0.0, |g| f32::from(g.nbsp.width()));
 
             for (chunk_idx, piece) in raw_slice.split('\t').enumerate() {
                 if chunk_idx > 0 {
+                    let tab_start_x = pen_x;
                     pen_x = next_tab_stop_px(pen_x, tab_stop_px, min_tab_advance_px);
+                    if show_whitespace
+                        && (view.settings.word_wrap
+                            || (pen_x >= scroll_offset_x - 32.0 && tab_start_x <= max_visible_x))
+                    {
+                        tab_marker_positions.push(point(text_left + px(tab_start_x + 1.0), row_top));
+                    }
                     rel_offset += 1; // Skip the `\t` byte in `raw_slice`.
                 }
-                if !view.settings.word_wrap && pen_x > max_visible_x {
+                let past_cursor = !must_reach_cursor || seg.doc_byte_start + rel_offset > cursor_byte;
+                if !view.settings.word_wrap && pen_x > max_visible_x && past_cursor {
                     break;
                 }
                 let rel_start = rel_offset;
@@ -1704,12 +2228,68 @@ impl Element for EditorCanvasElement {
                 };
 
                 let chunk_x = px(pen_x);
+                if show_whitespace && !piece.is_empty() {
+                    let chunk_left_px = f32::from(text_left + chunk_x);
+                    let clip_left_px = f32::from(clip_left);
+                    for (local_idx, ch) in piece.char_indices() {
+                        let Some(kind) = classify_hidden_char(ch) else {
+                            continue;
+                        };
+                        let x1 = chunk_left_px + f32::from(shaped_line.x_for_index(local_idx));
+                        if !view.settings.word_wrap && x1 - f32::from(text_left) > max_visible_x {
+                            break;
+                        }
+                        if !view.settings.word_wrap && x1 + cell_px < clip_left_px {
+                            continue;
+                        }
+                        match kind {
+                            HiddenCharKind::Space => {
+                                let x2 = chunk_left_px
+                                    + f32::from(shaped_line.x_for_index(local_idx + 1));
+                                let dot_x = (x1 + x2 - space_dot_size) * 0.5;
+                                let mut dot = fill(
+                                    Bounds::new(
+                                        point(px(dot_x), px(space_dot_y)),
+                                        size(px(space_dot_size), px(space_dot_size)),
+                                    ),
+                                    marker_color,
+                                );
+                                dot.corner_radii = Corners::all(px(space_dot_size * 0.5));
+                                whitespace_quads.push(dot);
+                            }
+                            HiddenCharKind::SpecialSpace => {
+                                let x2 = chunk_left_px
+                                    + f32::from(
+                                        shaped_line.x_for_index(local_idx + ch.len_utf8()),
+                                    );
+                                let gx = (x1 + x2 - nbsp_glyph_w) * 0.5;
+                                nbsp_marker_positions.push(point(px(gx), row_top));
+                            }
+                            HiddenCharKind::InvisibleControl => {
+                                invisible_marker_positions.push(point(px(x1), row_top));
+                            }
+                        }
+                    }
+                }
                 pen_x += f32::from(shaped_line.width());
                 chunks.push(ShapedChunk {
                     rel_doc_range: rel_start..rel_end,
                     x_offset: chunk_x,
                     shaped_line,
                 });
+            }
+
+            let full_line_byte_len = doc.line_byte_range(seg.line_idx).len();
+            if !view.settings.word_wrap {
+                let shaped_bytes = seg.line_local_range.start + rel_offset;
+                let unshaped_tail_px = if full_line_byte_len > shaped_bytes {
+                    let remaining_chars = (full_line_byte_len - shaped_bytes)
+                        .min(MAX_UNWRAPPED_RENDER_CHARS);
+                    remaining_chars as f32 * cell_px
+                } else {
+                    0.0
+                };
+                actual_max_line_width_px = actual_max_line_width_px.max(pen_x + unshaped_tail_px);
             }
 
             let gutter_line = if view.settings.show_line_numbers && seg.is_first_segment {
@@ -1729,7 +2309,7 @@ impl Element for EditorCanvasElement {
                 };
                 Some(window.text_system().shape_line(
                     SharedString::from(num_str),
-                    px((f32::from(font_size) - 1.0).max(10.0)),
+                    px((f32::from(font_size) - 1.0).max(7.0)),
                     &[run],
                     None,
                 ))
@@ -1755,6 +2335,7 @@ impl Element for EditorCanvasElement {
                 top: row_top,
                 bottom: row_bottom,
                 text_left,
+                clip_left,
                 chunks,
                 url_hitboxes: Vec::new(),
             };
@@ -1796,8 +2377,17 @@ impl Element for EditorCanvasElement {
                 }
             }
 
-            let full_line_byte_len = doc.line_byte_range(seg.line_idx).len();
             let is_last_seg_of_line = seg.line_local_range.end >= full_line_byte_len;
+            if !view.settings.word_wrap && view.pending_scroll_cursor_x && seg.line_idx == cursor_line
+            {
+                let exact_cursor_x = f32::from(hitbox.x_for_doc_byte(cursor_byte) - text_left);
+                cursor_refined_scroll_x = Some(compute_horizontal_scroll_for_cursor(
+                    scroll_offset_x,
+                    exact_cursor_x,
+                    text_area_width,
+                    cell_px,
+                ));
+            }
             let selection_quad = if !selected_range.is_empty()
                 && selected_range.end > seg.doc_byte_start
                 && selected_range.start <= seg_doc_end
@@ -1837,12 +2427,37 @@ impl Element for EditorCanvasElement {
                 None
             };
 
+            let eol_marker_pos = if let Some(glyphs) = hidden_glyphs.as_ref()
+                && is_last_seg_of_line
+                && seg.line_idx + 1 < total_lines
+            {
+                let eol_x = hitbox.x_for_doc_byte(seg_doc_end) + px(3.0);
+                let pad_x = 3.0f32;
+                let pill_w = f32::from(glyphs.eol.width()) + pad_x * 2.0;
+                let pill_h = (f32::from(line_height) * 0.66).max(11.0);
+                let pill_y = f32::from(row_top) + (f32::from(line_height) - pill_h) * 0.5;
+                let mut pill = fill(
+                    Bounds::new(point(eol_x, px(pill_y)), size(px(pill_w), px(pill_h))),
+                    eol_pill_bg,
+                );
+                pill.corner_radii = Corners::all(px(3.0));
+                whitespace_quads.push(pill);
+                Some(point(eol_x + px(pad_x), row_top))
+            } else {
+                None
+            };
+
             painted_rows.push(PaintedRow {
                 gutter_line,
                 gutter_pos: point(bounds.left() + px(10.0), row_top),
                 active_bg,
                 find_quads,
                 selection_quad,
+                whitespace_quads,
+                tab_marker_positions,
+                nbsp_marker_positions,
+                invisible_marker_positions,
+                eol_marker_pos,
                 cursor_quad,
                 hitbox,
             });
@@ -1866,8 +2481,69 @@ impl Element for EditorCanvasElement {
             (None, None)
         };
 
+        let h_track_right = f32::from(bounds.right())
+            - if has_vertical_scrollbar {
+                SCROLLBAR_TRACK_WIDTH
+            } else {
+                0.0
+            };
+        let has_offscreen_text =
+            !view.settings.word_wrap && actual_max_line_width_px > text_area_width + 1.0;
+        let max_scroll_x = if has_offscreen_text {
+            (actual_max_line_width_px + HSCROLLBAR_END_BREATHING_PX - text_area_width).max(1.0)
+        } else {
+            0.0
+        };
+        // Only show the horizontal scrollbar when word wrap is off and text actually extends
+        // offscreen (or the user is still dragging/scrolled while text sits offscreen to the left).
+        let effective_h_scroll_for_bar = if !has_offscreen_text && view.h_scrollbar_drag.is_none() {
+            0.0
+        } else {
+            scroll_offset_x
+        };
+        let h_scrollbar_metrics = if view.settings.word_wrap {
+            None
+        } else {
+            HorizontalScrollbarMetrics::from_rect(
+                f32::from(clip_left),
+                f32::from(bounds.top()),
+                h_track_right,
+                f32::from(bounds.bottom()),
+                actual_max_line_width_px,
+                text_area_width,
+                effective_h_scroll_for_bar,
+            )
+        };
+        let refined_scroll_x = if view.settings.word_wrap {
+            (doc.scroll_offset_x > 0.0).then_some(0.0)
+        } else if let Some(target_x) = cursor_refined_scroll_x {
+            let clamped_target = target_x.clamp(0.0, max_scroll_x.max(target_x));
+            ((clamped_target - scroll_offset_x).abs() > 0.5).then_some(clamped_target)
+        } else if view.h_scrollbar_drag.is_none() && !has_offscreen_text && scroll_offset_x > 0.0 {
+            Some(0.0)
+        } else if view.h_scrollbar_drag.is_none() && scroll_offset_x > max_scroll_x + 0.5 {
+            Some(max_scroll_x)
+        } else {
+            None
+        };
+
+        let content_bottom = f32::from(bounds.bottom())
+            - if h_scrollbar_metrics.is_some() {
+                HSCROLLBAR_TRACK_HEIGHT
+            } else {
+                0.0
+            };
+        let text_clip_bounds = Bounds::from_corners(
+            point(clip_left, bounds.top()),
+            point(bounds.right(), px(content_bottom)),
+        );
+
+        let v_sb_bounds = Bounds::from_corners(
+            bounds.origin,
+            point(bounds.right(), px(content_bottom)),
+        );
         let scrollbar_metrics = ScrollbarMetrics::compute(
-            bounds,
+            v_sb_bounds,
             total_lines,
             visible_full_lines,
             doc.scroll_offset_lines,
@@ -1891,12 +2567,41 @@ impl Element for EditorCanvasElement {
             (None, None)
         };
 
+        let is_hsb_dragging = view.h_scrollbar_drag.is_some();
+        let is_hsb_active = is_hsb_dragging || view.is_h_scrollbar_hovered;
+        let (h_scrollbar_track, h_scrollbar_thumb) = if let Some(hsb) = h_scrollbar_metrics {
+            let track = is_hsb_active.then(|| fill(hsb.track_bounds(), palette.active_line_bg));
+            let thumb_color = if is_hsb_dragging {
+                palette.text_secondary
+            } else if view.is_h_scrollbar_hovered {
+                palette.text_muted
+            } else {
+                palette.border
+            };
+            let mut thumb = fill(hsb.thumb_bounds(is_hsb_active), thumb_color);
+            let radius = if is_hsb_active { px(4.0) } else { px(3.0) };
+            thumb.corner_radii = Corners::all(radius);
+            (track, Some(thumb))
+        } else {
+            (None, None)
+        };
+
         CanvasPrepaint {
             gutter_bg,
             gutter_border,
+            text_clip_bounds,
             scrollbar_track,
             scrollbar_thumb,
             scrollbar_metrics,
+            h_scrollbar_track,
+            h_scrollbar_thumb,
+            h_scrollbar_metrics,
+            max_scroll_x,
+            viewport_text_width: text_area_width,
+            cell_px,
+            tab_stop_px,
+            refined_scroll_x,
+            hidden_glyphs,
             rows: painted_rows,
             visible_line_capacity: visible_capacity,
         }
@@ -1928,59 +2633,124 @@ impl Element for EditorCanvasElement {
             window.paint_quad(bg);
         }
 
-        let mut hitboxes = Vec::with_capacity(prepaint.rows.len());
-        for mut row in prepaint.rows.drain(..) {
-            if let Some(active_bg) = row.active_bg.take() {
-                window.paint_quad(active_bg);
-            }
-            for fq in row.find_quads.drain(..) {
-                window.paint_quad(fq);
-            }
-            if let Some(sel_q) = row.selection_quad.take() {
-                window.paint_quad(sel_q);
-            }
+        let mut rows = std::mem::take(&mut prepaint.rows);
+        for row in &mut rows {
             if let Some(gline) = row.gutter_line.take() {
                 let _ = gline.paint(row.gutter_pos, lh, TextAlign::Left, None, window, cx);
             }
-            for chunk in &row.hitbox.chunks {
-                if !chunk.rel_doc_range.is_empty() {
-                    let pos = point(row.hitbox.text_left + chunk.x_offset, row.hitbox.top);
-                    let _ = chunk
-                        .shaped_line
-                        .paint(pos, lh, TextAlign::Left, None, window, cx);
-                }
-            }
-            if is_focused
-                && let Some(cursor_q) = row.cursor_quad.take()
-            {
-                window.paint_quad(cursor_q);
-            }
-            hitboxes.push(row.hitbox);
         }
-
         if let Some(border) = prepaint.gutter_border.take() {
             window.paint_quad(border);
         }
+
+        let mut hitboxes = Vec::with_capacity(rows.len());
+        let hidden_glyphs = prepaint.hidden_glyphs.as_ref();
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: prepaint.text_clip_bounds,
+            }),
+            |window| {
+                for mut row in rows {
+                    if let Some(active_bg) = row.active_bg.take() {
+                        window.paint_quad(active_bg);
+                    }
+                    for fq in row.find_quads.drain(..) {
+                        window.paint_quad(fq);
+                    }
+                    if let Some(sel_q) = row.selection_quad.take() {
+                        window.paint_quad(sel_q);
+                    }
+                    for wq in row.whitespace_quads.drain(..) {
+                        window.paint_quad(wq);
+                    }
+                    for chunk in &row.hitbox.chunks {
+                        if !chunk.rel_doc_range.is_empty() {
+                            let pos = point(row.hitbox.text_left + chunk.x_offset, row.hitbox.top);
+                            let _ = chunk
+                                .shaped_line
+                                .paint(pos, lh, TextAlign::Left, None, window, cx);
+                        }
+                    }
+                    if let Some(glyphs) = hidden_glyphs {
+                        for pos in &row.tab_marker_positions {
+                            let _ = glyphs.tab.paint(*pos, lh, TextAlign::Left, None, window, cx);
+                        }
+                        for pos in &row.nbsp_marker_positions {
+                            let _ = glyphs
+                                .nbsp
+                                .paint(*pos, lh, TextAlign::Left, None, window, cx);
+                        }
+                        for pos in &row.invisible_marker_positions {
+                            let _ = glyphs
+                                .invisible
+                                .paint(*pos, lh, TextAlign::Left, None, window, cx);
+                        }
+                        if let Some(eol_pos) = row.eol_marker_pos {
+                            let _ = glyphs
+                                .eol
+                                .paint(eol_pos, lh, TextAlign::Left, None, window, cx);
+                        }
+                    }
+                    if is_focused
+                        && let Some(cursor_q) = row.cursor_quad.take()
+                    {
+                        window.paint_quad(cursor_q);
+                    }
+                    hitboxes.push(row.hitbox);
+                }
+            },
+        );
+
         if let Some(track) = prepaint.scrollbar_track.take() {
             window.paint_quad(track);
         }
         if let Some(thumb) = prepaint.scrollbar_thumb.take() {
             window.paint_quad(thumb);
         }
+        if let Some(track) = prepaint.h_scrollbar_track.take() {
+            window.paint_quad(track);
+        }
+        if let Some(thumb) = prepaint.h_scrollbar_thumb.take() {
+            window.paint_quad(thumb);
+        }
 
         let cap = prepaint.visible_line_capacity;
         let sb_metrics = prepaint.scrollbar_metrics;
+        let h_sb_metrics = prepaint.h_scrollbar_metrics;
+        let max_scroll_x = prepaint.max_scroll_x;
+        let viewport_text_width = prepaint.viewport_text_width;
+        let cell_px = prepaint.cell_px;
+        let tab_stop_px = prepaint.tab_stop_px;
+        let refined_scroll_x = prepaint.refined_scroll_x;
         self.editor.update(cx, |editor, cx| {
             editor.last_bounds = Some(bounds);
             editor.last_rows = hitboxes;
             editor.last_visible_lines = cap;
+            editor.last_viewport_text_width = viewport_text_width;
+            editor.last_cell_px = cell_px;
+            editor.last_tab_stop_px = tab_stop_px;
+            editor.last_max_scroll_x = max_scroll_x;
             editor.last_scrollbar = sb_metrics;
+            editor.last_h_scrollbar = h_sb_metrics;
+            editor.pending_scroll_cursor_x = false;
             if sb_metrics.is_none() {
                 editor.is_scrollbar_hovered = false;
                 editor.scrollbar_drag = None;
             }
+            if h_sb_metrics.is_none() {
+                editor.is_h_scrollbar_hovered = false;
+                editor.h_scrollbar_drag = None;
+            }
+            let mut needs_repaint = false;
+            if let Some(next_x) = refined_scroll_x {
+                let doc = editor.active_doc_mut();
+                if (doc.scroll_offset_x - next_x).abs() > 0.5 {
+                    doc.scroll_offset_x = next_x;
+                    needs_repaint = true;
+                }
+            }
             // Keep Ctrl+hover link cursor accurate after scrolling or tab switches.
-            if editor.sync_hovered_url() {
+            if editor.sync_hovered_url() || needs_repaint {
                 cx.notify();
             }
         });
@@ -1991,9 +2761,13 @@ impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette();
         let ui_font = window.text_style().font_family;
-        let font_size = px(self.settings.clamped_font_size());
+        let font_size = px(self.settings.effective_font_size());
         let line_height = self.line_height_px();
-        let cursor_style = if self.is_scrollbar_hovered || self.scrollbar_drag.is_some() {
+        let cursor_style = if self.is_scrollbar_hovered
+            || self.scrollbar_drag.is_some()
+            || self.is_h_scrollbar_hovered
+            || self.h_scrollbar_drag.is_some()
+        {
             CursorStyle::Arrow
         } else if self.hovered_url_active {
             CursorStyle::PointingHand
@@ -2072,9 +2846,11 @@ impl Render for EditorView {
                 if !hovered {
                     ed.last_mouse_pos = None;
                     let changed = ed.is_scrollbar_hovered
+                        || ed.is_h_scrollbar_hovered
                         || ed.hovered_url_active
                         || ed.hovered_url_tooltip.is_some();
                     ed.is_scrollbar_hovered = false;
+                    ed.is_h_scrollbar_hovered = false;
                     ed.hovered_url_active = false;
                     ed.hovered_url_tooltip = None;
                     if changed {
@@ -2278,9 +3054,12 @@ fn push_run_with_overlays(
 #[cfg(test)]
 mod tests {
     use super::{
-        SCROLLBAR_MIN_THUMB_HEIGHT, SCROLLBAR_TRACK_WIDTH, ScrollbarMetrics,
-        URL_TOOLTIP_EDGE_MARGIN_PX, URL_TOOLTIP_ESTIMATED_HEIGHT, URL_TOOLTIP_ESTIMATED_WIDTH,
-        URL_TOOLTIP_GAP_PX, UrlTooltipAnchor, compute_url_tooltip_position, next_tab_stop_px,
+        HSCROLLBAR_MIN_THUMB_WIDTH, HSCROLLBAR_TRACK_HEIGHT, HiddenCharKind,
+        HorizontalScrollbarMetrics, SCROLLBAR_MIN_THUMB_HEIGHT, SCROLLBAR_TRACK_WIDTH, ScrollDelta,
+        ScrollbarMetrics, URL_TOOLTIP_EDGE_MARGIN_PX, URL_TOOLTIP_ESTIMATED_HEIGHT,
+        URL_TOOLTIP_ESTIMATED_WIDTH, URL_TOOLTIP_GAP_PX, UrlTooltipAnchor, classify_hidden_char,
+        compute_horizontal_scroll_for_cursor, compute_url_tooltip_position,
+        consume_zoom_scroll_delta, estimate_line_prefix_width_px, next_tab_stop_px, point, px,
     };
 
     #[test]
@@ -2437,6 +3216,129 @@ mod tests {
         // Works for 1-space tab width too (tab_stop = 8px).
         assert!((next_tab_stop_px(0.0, cell, min_adv) - 8.0).abs() < 1e-4);
         assert!((next_tab_stop_px(8.0, cell, min_adv) - 16.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn zoom_scroll_delta_handles_notched_wheels_and_smooth_trackpads() {
+        let mut accum = 0.0f32;
+
+        // Standard mouse wheel notches (`Lines`) emit immediately and clear pixel accumulator.
+        assert_eq!(
+            consume_zoom_scroll_delta(&mut accum, ScrollDelta::Lines(point(0.0, 3.0))),
+            1
+        );
+        assert_eq!(
+            consume_zoom_scroll_delta(&mut accum, ScrollDelta::Lines(point(0.0, -3.0))),
+            -1
+        );
+        assert_eq!(
+            consume_zoom_scroll_delta(&mut accum, ScrollDelta::Lines(point(0.0, 0.0))),
+            0
+        );
+
+        // Smooth trackpad deltas (`Pixels`) accumulate until threshold without spurious jumps.
+        assert_eq!(
+            consume_zoom_scroll_delta(&mut accum, ScrollDelta::Pixels(point(px(0.0), px(12.0)))),
+            0
+        );
+        assert_eq!(
+            consume_zoom_scroll_delta(&mut accum, ScrollDelta::Pixels(point(px(0.0), px(12.0)))),
+            1
+        );
+        // Reversing direction resets stale opposite-sign accumulation.
+        assert_eq!(
+            consume_zoom_scroll_delta(&mut accum, ScrollDelta::Pixels(point(px(0.0), px(10.0)))),
+            0
+        );
+        assert_eq!(
+            consume_zoom_scroll_delta(&mut accum, ScrollDelta::Pixels(point(px(0.0), px(-24.0)))),
+            -1
+        );
+    }
+
+    #[test]
+    fn hidden_char_classifier_distinguishes_spaces_special_spaces_and_invisibles() {
+        assert_eq!(classify_hidden_char(' '), Some(HiddenCharKind::Space));
+        assert_eq!(
+            classify_hidden_char('\u{00A0}'),
+            Some(HiddenCharKind::SpecialSpace)
+        );
+        assert_eq!(
+            classify_hidden_char('\u{3000}'),
+            Some(HiddenCharKind::SpecialSpace)
+        );
+        assert_eq!(
+            classify_hidden_char('\u{200B}'),
+            Some(HiddenCharKind::InvisibleControl)
+        );
+        assert_eq!(
+            classify_hidden_char('\u{FEFF}'),
+            Some(HiddenCharKind::InvisibleControl)
+        );
+        assert_eq!(
+            classify_hidden_char('\r'),
+            Some(HiddenCharKind::InvisibleControl)
+        );
+        // Regular text, tabs, and newlines are not classified as inline chunk markers.
+        assert_eq!(classify_hidden_char('a'), None);
+        assert_eq!(classify_hidden_char('\t'), None);
+        assert_eq!(classify_hidden_char('\n'), None);
+    }
+
+    #[test]
+    fn horizontal_scrollbar_shows_only_when_text_is_offscreen() {
+        // Content fits cleanly within viewport -> hidden.
+        assert!(
+            HorizontalScrollbarMetrics::from_rect(40.0, 0.0, 800.0, 600.0, 400.0, 740.0, 0.0)
+                .is_none()
+        );
+        assert!(
+            HorizontalScrollbarMetrics::from_rect(40.0, 0.0, 800.0, 600.0, 740.0, 740.0, 0.0)
+                .is_none()
+        );
+
+        // Content extends past viewport -> visible with valid thumb & drag math.
+        let hsb = HorizontalScrollbarMetrics::from_rect(
+            40.0, 0.0, 800.0, 600.0, 1600.0, 740.0, 0.0,
+        )
+        .expect("horizontal scrollbar should appear when text overflows");
+        assert!((hsb.track_top - (600.0 - HSCROLLBAR_TRACK_HEIGHT)).abs() < 1e-4);
+        assert!(hsb.thumb_width >= HSCROLLBAR_MIN_THUMB_WIDTH);
+        assert!(hsb.travel_range > 0.0);
+
+        // Track click jumps cleanly and thumb drag clamps to [0, max_scroll].
+        let (mid_scroll, _) = hsb.click_on_track(420.0);
+        assert!(mid_scroll > 0.0 && mid_scroll < hsb.max_scroll);
+        assert_eq!(hsb.scroll_offset_for_thumb_left(-100.0), 0.0);
+        assert!((hsb.scroll_offset_for_thumb_left(5000.0) - hsb.max_scroll).abs() < 1e-4);
+    }
+
+    #[test]
+    fn horizontal_cursor_tracking_keeps_offscreen_typing_and_home_visible() {
+        let viewport = 400.0f32;
+        let cell = 8.0f32;
+        let tab_stop = 32.0f32;
+
+        // Cursor within viewport keeps scroll at 0.
+        assert_eq!(
+            compute_horizontal_scroll_for_cursor(0.0, 120.0, viewport, cell),
+            0.0
+        );
+
+        // Typing past right edge advances horizontal scroll so cursor stays in view with margin.
+        let scrolled = compute_horizontal_scroll_for_cursor(0.0, 460.0, viewport, cell);
+        assert!(scrolled > 60.0 && scrolled < 460.0);
+        assert!(460.0 >= scrolled && 460.0 <= scrolled + viewport);
+
+        // Navigating back left (e.g. Home) scrolls back to 0.
+        assert_eq!(
+            compute_horizontal_scroll_for_cursor(scrolled, 0.0, viewport, cell),
+            0.0
+        );
+
+        // Tab-aware prefix width aligns to tab stops cleanly.
+        assert!((estimate_line_prefix_width_px("\tab", cell, tab_stop) - 48.0).abs() < 1e-4);
+        assert!((estimate_line_prefix_width_px("a\tb", cell, tab_stop) - 40.0).abs() < 1e-4);
     }
 }
 

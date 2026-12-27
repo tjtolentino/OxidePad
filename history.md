@@ -49,4 +49,6 @@
 
 - Opening files from Explorer now reuses an existing open OxidePad window instead of launching a new one.
 - Added tab reordering via drag-and-drop, right-click menu, and keyboard shortcuts in both horizontal and vertical layouts.
-- Cleanup history.md
+- Added starring/favoriting for items in the Recent Files menu so starred files stay pinned and survive Clear Recent Files.
+- Added editor zoom levels (`View → Zoom` and `Ctrl+Mouse Scroll`) and a `Show Hidden Characters` option for spaces, tabs, line endings, and invisible characters.
+- Added horizontal scrolling (shown only when text extends offscreen with Word Wrap off) and fixed off-screen typing/cursor visibility when Word Wrap is disabled.

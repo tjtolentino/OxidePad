@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::editor::IndentStyle;
-use crate::storage::{AppSettings, TabPosition};
+use crate::storage::{AppSettings, TabPosition, is_recent_file_starred};
 use crate::theme::{ThemeInfo, ThemePalette};
 use crate::ui::find_bar::OverlayMode;
 use crate::ui::indent_popover::PRESET_INDENT_SPACES;
@@ -14,6 +14,7 @@ use crate::ui::workspace::OxideWorkspace;
 
 const NOTEPAD_GLYPH_SVG: &[u8] = include_bytes!("../../assets/oxidepad_glyph.svg");
 const PRESET_FONT_SIZES: &[u32] = &[10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32];
+const PRESET_ZOOM_LEVELS: &[u16] = &[50, 75, 100, 125, 150, 200, 250, 300];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveMenu {
@@ -30,6 +31,7 @@ pub enum ActiveSubmenu {
     Themes,
     FontFamily,
     FontSize,
+    Zoom,
     Indentation,
 }
 
@@ -44,6 +46,7 @@ impl ActiveSubmenu {
                         | Self::Themes
                         | Self::FontFamily
                         | Self::FontSize
+                        | Self::Zoom
                         | Self::Indentation
                 )
         )
@@ -162,7 +165,7 @@ pub fn render_menu_dropdown(
     let (left_offset, width) = match menu {
         ActiveMenu::File => (px(34.0), px(244.0)),
         ActiveMenu::Edit => (px(78.0), px(252.0)),
-        ActiveMenu::View => (px(124.0), px(228.0)),
+        ActiveMenu::View => (px(124.0), px(266.0)),
         ActiveMenu::Help => (px(172.0), px(262.0)),
     };
 
@@ -484,6 +487,17 @@ fn build_view_menu_items(
                 ws.toggle_line_numbers(cx);
             },
         ),
+        parent_menu_item(
+            "Show Hidden Characters",
+            Some("Ctrl+Shift+8"),
+            Some(settings.show_whitespace),
+            palette,
+            cx,
+            |ws, _, _window, cx| {
+                ws.close_menus(cx);
+                ws.toggle_show_whitespace(cx);
+            },
+        ),
         menu_separator(palette),
         submenu_trigger(
             "tab-position-submenu-trigger",
@@ -513,6 +527,14 @@ fn build_view_menu_items(
             "font-size-submenu-trigger",
             "Font Size",
             ActiveSubmenu::FontSize,
+            open_submenu,
+            palette,
+            cx,
+        ),
+        submenu_trigger(
+            "zoom-submenu-trigger",
+            "Zoom",
+            ActiveSubmenu::Zoom,
             open_submenu,
             palette,
             cx,
@@ -590,6 +612,7 @@ pub struct SubmenuFlyoutProps<'a> {
     pub themes: &'a [ThemeInfo],
     pub resolved_theme_id: &'a str,
     pub recent_files: &'a [PathBuf],
+    pub starred_recent_files: &'a [PathBuf],
     pub preferred_fonts: &'a [String],
     pub other_fonts: &'a [String],
     pub palette: ThemePalette,
@@ -609,6 +632,7 @@ pub fn render_active_submenu(
         themes,
         resolved_theme_id,
         recent_files,
+        starred_recent_files,
         preferred_fonts,
         other_fonts,
         palette,
@@ -618,36 +642,42 @@ pub fn render_active_submenu(
         ActiveSubmenu::RecentFiles => (
             88.0_f32,
             276.0_f32,
-            292.0_f32,
-            build_recent_files_submenu_items(recent_files, palette, cx),
+            316.0_f32,
+            build_recent_files_submenu_items(recent_files, starred_recent_files, palette, cx),
         ),
         ActiveSubmenu::TabPosition => (
-            96.0_f32,
-            350.0_f32,
+            124.0_f32,
+            388.0_f32,
             214.0_f32,
             build_tab_position_submenu_items(settings, palette, cx),
         ),
         ActiveSubmenu::Themes => (
-            124.0_f32,
-            350.0_f32,
+            152.0_f32,
+            388.0_f32,
             224.0_f32,
             build_themes_submenu_items(themes, resolved_theme_id, palette, cx),
         ),
         ActiveSubmenu::FontFamily => (
-            152.0_f32,
-            350.0_f32,
+            180.0_f32,
+            388.0_f32,
             244.0_f32,
             build_font_family_submenu_items(settings, preferred_fonts, other_fonts, palette, cx),
         ),
         ActiveSubmenu::FontSize => (
+            208.0_f32,
+            388.0_f32,
             180.0_f32,
-            350.0_f32,
-            214.0_f32,
             build_font_size_submenu_items(settings, palette, cx),
         ),
+        ActiveSubmenu::Zoom => (
+            236.0_f32,
+            388.0_f32,
+            220.0_f32,
+            build_zoom_submenu_items(settings, palette, cx),
+        ),
         ActiveSubmenu::Indentation => (
-            208.0_f32,
-            350.0_f32,
+            264.0_f32,
+            388.0_f32,
             220.0_f32,
             build_indentation_submenu_items(
                 active_indent_style,
@@ -695,13 +725,17 @@ pub fn render_active_submenu(
 
 fn build_recent_files_submenu_items(
     recent_files: &[PathBuf],
+    starred_recent_files: &[PathBuf],
     palette: ThemePalette,
     cx: &mut Context<OxideWorkspace>,
 ) -> Vec<AnyElement> {
-    let mut items: Vec<AnyElement> = Vec::new();
+    let unstarred_recent: Vec<&PathBuf> = recent_files
+        .iter()
+        .filter(|path| !is_recent_file_starred(starred_recent_files, path))
+        .collect();
 
-    if recent_files.is_empty() {
-        items.push(
+    if starred_recent_files.is_empty() && unstarred_recent.is_empty() {
+        return vec![
             div()
                 .px(px(12.0))
                 .py(px(6.0))
@@ -709,57 +743,161 @@ fn build_recent_files_submenu_items(
                 .text_color(palette.text_muted)
                 .child("No recent files")
                 .into_any_element(),
-        );
-        return items;
+        ];
     }
 
-    for (idx, path) in recent_files.iter().enumerate() {
-        let path_for_open = path.clone();
-        let (name, parent_hint) = format_recent_file_label(path);
-        items.push(
-            div()
-                .id(SharedString::from(format!("recent-item-{}", idx)))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(4.0))
-                .overflow_hidden()
-                .text_color(palette.text_primary)
-                .cursor_pointer()
-                .hover(move |s| s.bg(palette.tab_hover_bg))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |ws, _, window, cx| {
-                        ws.close_menus(cx);
-                        ws.open_path(path_for_open.clone(), window, cx);
-                    }),
-                )
-                .child(SharedString::from(name))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(palette.text_muted)
-                        .child(SharedString::from(parent_hint)),
-                )
-                .into_any_element(),
-        );
+    let mut items: Vec<AnyElement> = Vec::new();
+
+    for (idx, path) in starred_recent_files.iter().enumerate() {
+        items.push(render_recent_file_row(
+            SharedString::from(format!("recent-starred-{}", idx)),
+            SharedString::from(format!("recent-starred-btn-{}", idx)),
+            path,
+            true,
+            palette,
+            cx,
+        ));
+    }
+
+    if !starred_recent_files.is_empty() && !unstarred_recent.is_empty() {
+        items.push(menu_separator(palette));
+    }
+
+    for (idx, path) in unstarred_recent.iter().enumerate() {
+        items.push(render_recent_file_row(
+            SharedString::from(format!("recent-item-{}", idx)),
+            SharedString::from(format!("recent-star-btn-{}", idx)),
+            path,
+            false,
+            palette,
+            cx,
+        ));
     }
 
     items.push(menu_separator(palette));
-    items.push(menu_item(
-        "Clear Recent Files",
-        None,
-        None,
-        palette,
-        cx.listener(|ws, _, _window, cx| {
-            ws.close_menus(cx);
-            ws.clear_recent_files(cx);
-        }),
-    ));
+    if unstarred_recent.is_empty() {
+        items.push(
+            div()
+                .id("menu-item-clear-recent-disabled")
+                .flex()
+                .items_center()
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(4.0))
+                .text_color(palette.text_muted)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().w(px(14.0)))
+                        .child("Clear Recent Files"),
+                )
+                .into_any_element(),
+        );
+    } else {
+        items.push(menu_item(
+            "Clear Recent Files",
+            None,
+            None,
+            palette,
+            cx.listener(|ws, _, _window, cx| {
+                ws.close_menus(cx);
+                ws.clear_recent_files(cx);
+            }),
+        ));
+    }
     items
+}
+
+fn render_recent_file_row(
+    row_id: SharedString,
+    star_btn_id: SharedString,
+    path: &Path,
+    is_starred: bool,
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> AnyElement {
+    let path_for_open = path.to_path_buf();
+    let path_for_star = path.to_path_buf();
+    let (name, parent_hint) = format_recent_file_label(path);
+    let star_glyph = if is_starred { "★" } else { "☆" };
+    let star_color = if is_starred {
+        palette.dirty_dot
+    } else {
+        palette.text_muted
+    };
+
+    div()
+        .id(row_id)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .px(px(6.0))
+        .py(px(4.0))
+        .rounded(px(4.0))
+        .overflow_hidden()
+        .text_color(palette.text_primary)
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.tab_hover_bg))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.open_path(path_for_open.clone(), window, cx);
+            }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w(px(0.0))
+                .items_center()
+                .gap(px(6.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id(star_btn_id)
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .rounded(px(4.0))
+                        .text_size(px(13.0))
+                        .text_color(star_color)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(palette.border_subtle).text_color(palette.dirty_dot))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |ws, _, _window, cx| {
+                                cx.stop_propagation();
+                                ws.toggle_recent_file_star(path_for_star.clone(), cx);
+                            }),
+                        )
+                        .child(star_glyph),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .child(SharedString::from(name)),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .text_color(palette.text_muted)
+                .child(SharedString::from(parent_hint)),
+        )
+        .into_any_element()
 }
 
 fn build_tab_position_submenu_items(
@@ -895,6 +1033,31 @@ fn build_font_size_submenu_items(
     cx: &mut Context<OxideWorkspace>,
 ) -> Vec<AnyElement> {
     let active_size = settings.clamped_font_size().round() as u32;
+    PRESET_FONT_SIZES
+        .iter()
+        .map(|&pt| {
+            let is_active = pt == active_size;
+            let label = format!("{} pt", pt);
+            menu_item(
+                label,
+                None,
+                Some(is_active),
+                palette,
+                cx.listener(move |ws, _, window, cx| {
+                    ws.close_menus(cx);
+                    ws.set_font_size(pt as f32, window, cx);
+                }),
+            )
+        })
+        .collect()
+}
+
+fn build_zoom_submenu_items(
+    settings: &AppSettings,
+    palette: ThemePalette,
+    cx: &mut Context<OxideWorkspace>,
+) -> Vec<AnyElement> {
+    let active_zoom = settings.clamped_zoom_percent();
     let mut items = vec![
         menu_item(
             "Zoom In",
@@ -903,7 +1066,7 @@ fn build_font_size_submenu_items(
             palette,
             cx.listener(|ws, _, _window, cx| {
                 ws.close_menus(cx);
-                ws.adjust_zoom(1.0, cx);
+                ws.adjust_zoom_percent(crate::storage::ZOOM_STEP_PERCENT, cx);
             }),
         ),
         menu_item(
@@ -913,11 +1076,11 @@ fn build_font_size_submenu_items(
             palette,
             cx.listener(|ws, _, _window, cx| {
                 ws.close_menus(cx);
-                ws.adjust_zoom(-1.0, cx);
+                ws.adjust_zoom_percent(-crate::storage::ZOOM_STEP_PERCENT, cx);
             }),
         ),
         menu_item(
-            "Reset (14 pt)",
+            "Reset Zoom (100%)",
             Some("Ctrl+0"),
             None,
             palette,
@@ -929,9 +1092,9 @@ fn build_font_size_submenu_items(
         menu_separator(palette),
     ];
 
-    for &pt in PRESET_FONT_SIZES {
-        let is_active = pt == active_size;
-        let label = format!("{} pt", pt);
+    for &percent in PRESET_ZOOM_LEVELS {
+        let is_active = percent == active_zoom;
+        let label = format!("{}%", percent);
         items.push(menu_item(
             label,
             None,
@@ -939,7 +1102,7 @@ fn build_font_size_submenu_items(
             palette,
             cx.listener(move |ws, _, window, cx| {
                 ws.close_menus(cx);
-                ws.set_font_size(pt as f32, window, cx);
+                ws.set_zoom_percent(percent, window, cx);
             }),
         ));
     }

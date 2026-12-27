@@ -13,13 +13,15 @@ pub use file_associations::{
 };
 pub use os_fs::{InstanceLock, open_regular_file_no_follow};
 pub use session::{
-    AppSettings, AutosaveOutcome, BackgroundRecoveryTask, ExternalFileChange, FileFingerprint,
-    LoadedSession, MAX_DOCUMENT_FILE_BYTES, MAX_RECENT_FILES, MAX_SESSION_FILE_BYTES, RestoredTab,
-    SessionManifest, SessionStore, TabPosition, TabSessionEntry, default_editor_font_family,
-    file_fingerprint, inspect_external_file_change, is_status_log_path,
+    AppSettings, AutosaveOutcome, BackgroundRecoveryTask, DEFAULT_ZOOM_PERCENT,
+    ExternalFileChange, FileFingerprint, LoadedSession, MAX_DOCUMENT_FILE_BYTES, MAX_RECENT_FILES,
+    MAX_SESSION_FILE_BYTES, MAX_STARRED_RECENT_FILES, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT,
+    RecentFilesRef, RestoredTab, SessionManifest, SessionStore, StarToggleOutcome, TabPosition,
+    TabSessionEntry, ZOOM_STEP_PERCENT, default_editor_font_family, file_fingerprint,
+    inspect_external_file_change, is_recent_file_starred, is_status_log_path,
     normalize_startup_untitled, paths_match, read_file_to_string_limited,
-    read_regular_file_with_fingerprint, record_recent_file, strip_status_log_documents,
-    write_file_atomic,
+    read_regular_file_with_fingerprint, record_recent_file, sanitize_recent_file_list,
+    strip_status_log_documents, toggle_starred_recent_file, write_file_atomic,
 };
 pub use single_instance::{
     MAX_IPC_PATHS_PER_REQUEST, MAX_IPC_PAYLOAD_BYTES, OpenRequestReceiver, SingleInstanceHandle,

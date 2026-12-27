@@ -21,6 +21,7 @@ actions!(
         CycleTheme,
         ToggleWordWrap,
         ToggleLineNumbers,
+        ToggleShowWhitespace,
         UseTabsIndentation,
         UseSpacesIndentation,
         ToggleAutosave,

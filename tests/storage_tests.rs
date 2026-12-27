@@ -3,15 +3,17 @@ use std::path::{Path, PathBuf};
 
 use oxidepad::editor::{Document, IndentStyle};
 use oxidepad::storage::{
-    AppSettings, DEFAULT_FILE_ICON_FILENAME, ExternalFileChange, MAX_IPC_PATHS_PER_REQUEST,
-    MAX_IPC_PAYLOAD_BYTES, MAX_RECENT_FILES, MAX_STATUS_LOG_ENTRIES, SessionStore, StartupAction,
-    StatusLog, TabPosition, WINDOWS_CAPABILITIES_SUBKEY, WINDOWS_GENERIC_PROG_ID,
-    WINDOWS_REGISTERED_APP_NAME, build_windows_association_plan, coordinate_startup,
-    current_local_timestamp, file_fingerprint, format_unix_timestamp_utc,
-    inspect_external_file_change, is_status_log_path, normalize_startup_untitled,
-    read_regular_file_with_fingerprint, record_recent_file, resolve_cli_paths,
-    resolve_icon_location_for_group, sanitize_display_name, sanitize_extension, sanitize_icon_stem,
-    sanitize_prog_id_suffix, strip_status_log_documents, validate_and_decode_request,
+    AppSettings, DEFAULT_FILE_ICON_FILENAME, DEFAULT_ZOOM_PERCENT, ExternalFileChange,
+    MAX_IPC_PATHS_PER_REQUEST, MAX_IPC_PAYLOAD_BYTES, MAX_RECENT_FILES, MAX_STARRED_RECENT_FILES,
+    MAX_STATUS_LOG_ENTRIES, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, RecentFilesRef, SessionStore,
+    StarToggleOutcome, StartupAction, StatusLog, TabPosition, WINDOWS_CAPABILITIES_SUBKEY,
+    WINDOWS_GENERIC_PROG_ID, WINDOWS_REGISTERED_APP_NAME, build_windows_association_plan,
+    coordinate_startup, current_local_timestamp, file_fingerprint, format_unix_timestamp_utc,
+    inspect_external_file_change, is_recent_file_starred, is_status_log_path,
+    normalize_startup_untitled, read_regular_file_with_fingerprint, record_recent_file,
+    resolve_cli_paths, resolve_icon_location_for_group, sanitize_display_name, sanitize_extension,
+    sanitize_icon_stem, sanitize_prog_id_suffix, sanitize_recent_file_list,
+    strip_status_log_documents, toggle_starred_recent_file, validate_and_decode_request,
 };
 use oxidepad::syntax::{SyntaxFileTypeGroup, SyntaxRegistry};
 
@@ -1418,6 +1420,171 @@ fn single_instance_request_validation_enforces_security_bounds() {
     let parsed = validate_and_decode_request(valid).expect("valid payload should decode");
     assert_eq!(parsed, vec![PathBuf::from(r"C:\docs\hello.txt")]);
 }
+
+#[test]
+fn starred_recent_files_toggle_deduplicate_respect_cap_and_survive_clear() {
+    let mut recent = Vec::new();
+    let mut starred = Vec::new();
+
+    let fav = PathBuf::from(r"C:\docs\notes.md");
+    let temp = PathBuf::from(r"C:\docs\scratch.txt");
+    record_recent_file(&mut recent, fav.clone());
+    record_recent_file(&mut recent, temp.clone());
+
+    // Starring adds the file to starred_recent_files and matches case-insensitively on Windows.
+    assert_eq!(
+        toggle_starred_recent_file(&mut starred, fav.clone()),
+        StarToggleOutcome::Starred
+    );
+    assert!(is_recent_file_starred(&starred, &fav));
+    #[cfg(windows)]
+    assert!(is_recent_file_starred(&starred, Path::new("c:/DOCS/NOTES.MD")));
+
+    // Clearing unstarred recent history leaves starred favorites intact.
+    recent.clear();
+    assert!(recent.is_empty());
+    assert_eq!(starred, vec![fav.clone()]);
+
+    // Unstarring removes the favorite.
+    assert_eq!(
+        toggle_starred_recent_file(&mut starred, fav.clone()),
+        StarToggleOutcome::Unstarred
+    );
+    assert!(starred.is_empty());
+
+    // Cap enforcement prevents silently evicting existing favorites.
+    for i in 0..MAX_STARRED_RECENT_FILES {
+        assert_eq!(
+            toggle_starred_recent_file(&mut starred, PathBuf::from(format!("fav_{i}.txt"))),
+            StarToggleOutcome::Starred
+        );
+    }
+    assert_eq!(
+        toggle_starred_recent_file(&mut starred, PathBuf::from("overflow.txt")),
+        StarToggleOutcome::LimitReached
+    );
+    assert_eq!(starred.len(), MAX_STARRED_RECENT_FILES);
+    assert!(!is_recent_file_starred(&starred, Path::new("overflow.txt")));
+
+    // Sanitization drops empty entries, deduplicates, and caps length.
+    let mut messy = vec![
+        PathBuf::new(),
+        PathBuf::from("a.txt"),
+        PathBuf::from("a.txt"),
+        PathBuf::from("b.txt"),
+    ];
+    sanitize_recent_file_list(&mut messy, 2);
+    assert_eq!(messy, vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]);
+}
+
+#[test]
+fn starred_recent_files_persist_in_manifest_and_inherit_in_secondary_sessions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_root = dir.path().join("app_data");
+    let primary = SessionStore::acquire_instance_slot(app_root.clone()).expect("primary lock");
+
+    let fav_path = dir.path().join("important.rs");
+    let recent_path = dir.path().join("transient.txt");
+    fs::write(&fav_path, "fn main() {}\n").unwrap();
+    fs::write(&recent_path, "temp\n").unwrap();
+
+    let mut docs = vec![Document::new_untitled("tab-1", 1)];
+    let mut cache = None;
+    let recent = vec![recent_path.clone(), fav_path.clone()];
+    let starred = vec![fav_path.clone()];
+
+    primary
+        .perform_recovery_flush_cached_with_recent(
+            &AppSettings::default(),
+            &mut docs,
+            0,
+            2,
+            RecentFilesRef {
+                recent: &recent,
+                starred: &starred,
+            },
+            &mut cache,
+        )
+        .expect("flush with starred");
+
+    let reg = SyntaxRegistry::new_plain_only();
+    let loaded = primary.load_session_with_report(&reg).expect("reload primary");
+    assert_eq!(loaded.manifest.starred_recent_files, vec![fav_path.clone()]);
+    assert_eq!(loaded.manifest.recent_files, vec![recent_path.clone(), fav_path.clone()]);
+
+    // Secondary window inherits starred favorites along with settings and recent files.
+    let secondary = SessionStore::acquire_instance_slot(app_root).expect("secondary lock");
+    let inherited = secondary
+        .load_session_with_report(&reg)
+        .expect("secondary should inherit primary preferences");
+    assert_eq!(inherited.manifest.starred_recent_files, vec![fav_path.clone()]);
+
+    // Simulate clicking Clear Recent Files: recent_files becomes empty while starred persists.
+    let cleared_recent: Vec<PathBuf> = Vec::new();
+    primary
+        .perform_autosave_detailed_cached_with_recent(
+            &AppSettings::default(),
+            &mut docs,
+            0,
+            2,
+            RecentFilesRef {
+                recent: &cleared_recent,
+                starred: &starred,
+            },
+            &mut cache,
+        )
+        .expect("autosave after clear");
+
+    let reloaded = primary
+        .load_session_with_report(&reg)
+        .expect("reload after clear");
+    assert!(reloaded.manifest.recent_files.is_empty());
+    assert_eq!(reloaded.manifest.starred_recent_files, vec![fav_path]);
+}
+
+#[test]
+fn zoom_percent_and_show_whitespace_persist_and_sanitize_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+
+    let mut settings = AppSettings::default();
+    assert_eq!(settings.zoom_percent, DEFAULT_ZOOM_PERCENT);
+    assert!(!settings.show_whitespace);
+    assert!((settings.effective_font_size() - 14.0).abs() < 1e-4);
+
+    settings.font_size = 16.0;
+    settings.zoom_percent = 150;
+    settings.show_whitespace = true;
+    assert!((settings.effective_font_size() - 24.0).abs() < 1e-4);
+
+    let mut docs = vec![Document::new_untitled("tab-1", 1)];
+    store
+        .perform_autosave(&settings, &mut docs, 0, 2, &[])
+        .expect("save settings");
+
+    let reg = SyntaxRegistry::new_plain_only();
+    let (manifest, _) = store.load_session(&reg).expect("reload settings");
+    assert_eq!(manifest.settings.zoom_percent, 150);
+    assert!(manifest.settings.show_whitespace);
+    assert!((manifest.settings.effective_font_size() - 24.0).abs() < 1e-4);
+
+    // Out-of-range zoom values clamp cleanly on sanitize.
+    let mut low = AppSettings {
+        zoom_percent: 5,
+        ..AppSettings::default()
+    };
+    low.sanitize();
+    assert_eq!(low.zoom_percent, MIN_ZOOM_PERCENT);
+
+    let mut high = AppSettings {
+        zoom_percent: 999,
+        ..AppSettings::default()
+    };
+    high.sanitize();
+    assert_eq!(high.zoom_percent, MAX_ZOOM_PERCENT);
+}
+
+
 
 
 

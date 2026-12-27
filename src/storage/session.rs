@@ -21,6 +21,11 @@ use crate::storage::os_fs::{
 use crate::syntax::SyntaxRegistry;
 
 pub const MAX_RECENT_FILES: usize = 15;
+pub const MAX_STARRED_RECENT_FILES: usize = 50;
+pub const MIN_ZOOM_PERCENT: u16 = 50;
+pub const MAX_ZOOM_PERCENT: u16 = 300;
+pub const DEFAULT_ZOOM_PERCENT: u16 = 100;
+pub const ZOOM_STEP_PERCENT: i16 = 10;
 pub const MAX_DOCUMENT_FILE_BYTES: u64 = 50 * 1024 * 1024;
 pub const MAX_SESSION_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RESTORED_TABS: usize = 200;
@@ -74,6 +79,10 @@ fn default_auto_reload_changed_files() -> bool {
     true
 }
 
+fn default_zoom_percent() -> u16 {
+    DEFAULT_ZOOM_PERCENT
+}
+
 pub fn default_editor_font_family() -> String {
     if cfg!(target_os = "windows") {
         "Consolas".to_owned()
@@ -94,7 +103,11 @@ pub struct AppSettings {
     pub font_family: String,
     pub word_wrap: bool,
     pub show_line_numbers: bool,
+    #[serde(default)]
+    pub show_whitespace: bool,
     pub font_size: f32,
+    #[serde(default = "default_zoom_percent")]
+    pub zoom_percent: u16,
     #[serde(default = "default_tab_spaces")]
     pub tab_spaces: usize,
     pub autosave_enabled: bool,
@@ -113,7 +126,9 @@ impl Default for AppSettings {
             font_family: default_editor_font_family(),
             word_wrap: false,
             show_line_numbers: true,
+            show_whitespace: false,
             font_size: 14.0,
+            zoom_percent: DEFAULT_ZOOM_PERCENT,
             tab_spaces: default_tab_spaces(),
             autosave_enabled: true,
             autosave_interval_secs: 3,
@@ -132,6 +147,17 @@ impl AppSettings {
         }
     }
 
+    pub fn clamped_zoom_percent(&self) -> u16 {
+        self.zoom_percent.clamp(MIN_ZOOM_PERCENT, MAX_ZOOM_PERCENT)
+    }
+
+    /// Returns the rendered editor font size in points after applying the zoom multiplier.
+    pub fn effective_font_size(&self) -> f32 {
+        let base = self.clamped_font_size();
+        let scale = f32::from(self.clamped_zoom_percent()) / 100.0;
+        (base * scale).clamp(6.0, 96.0)
+    }
+
     pub fn clamped_tab_spaces(&self) -> usize {
         self.tab_spaces.clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES)
     }
@@ -142,6 +168,7 @@ impl AppSettings {
 
     pub fn sanitize(&mut self) {
         self.font_size = self.clamped_font_size();
+        self.zoom_percent = self.clamped_zoom_percent();
         self.tab_spaces = self.clamped_tab_spaces();
         self.autosave_interval_secs = self.clamped_autosave_interval_secs();
     }
@@ -181,6 +208,21 @@ impl AutosaveOutcome {
     }
 }
 
+/// Outcome of toggling a file's starred/favorite status in the Recent Files menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarToggleOutcome {
+    Starred,
+    Unstarred,
+    LimitReached,
+}
+
+/// Borrowed view of both unstarred recent history and starred favorite files for persistence.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RecentFilesRef<'a> {
+    pub recent: &'a [PathBuf],
+    pub starred: &'a [PathBuf],
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionManifest {
     pub settings: AppSettings,
@@ -189,6 +231,8 @@ pub struct SessionManifest {
     pub tabs: Vec<TabSessionEntry>,
     #[serde(default)]
     pub recent_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub starred_recent_files: Vec<PathBuf>,
 }
 
 /// Inserts `path` at the front (most-recent-first) of `recent_files`, deduplicating
@@ -202,6 +246,53 @@ pub fn record_recent_file(recent_files: &mut Vec<PathBuf>, path: PathBuf) {
     if recent_files.len() > MAX_RECENT_FILES {
         recent_files.truncate(MAX_RECENT_FILES);
     }
+}
+
+/// Returns `true` when `path` is present in `starred_files` (using platform path comparison).
+pub fn is_recent_file_starred(starred_files: &[PathBuf], path: &Path) -> bool {
+    starred_files
+        .iter()
+        .any(|existing| paths_match(existing, path))
+}
+
+/// Toggles `path` in `starred_files`. Removes it if already starred; otherwise inserts it at
+/// the front unless `MAX_STARRED_RECENT_FILES` has been reached (never silently evicting
+/// existing favorites).
+pub fn toggle_starred_recent_file(
+    starred_files: &mut Vec<PathBuf>,
+    path: PathBuf,
+) -> StarToggleOutcome {
+    if path.as_os_str().is_empty() {
+        return StarToggleOutcome::Unstarred;
+    }
+    let before = starred_files.len();
+    starred_files.retain(|existing| !paths_match(existing, &path));
+    if starred_files.len() < before {
+        return StarToggleOutcome::Unstarred;
+    }
+    if starred_files.len() >= MAX_STARRED_RECENT_FILES {
+        return StarToggleOutcome::LimitReached;
+    }
+    starred_files.insert(0, path);
+    StarToggleOutcome::Starred
+}
+
+/// Removes empty paths, deduplicates preserving first occurrence, and caps `paths` at `max_len`.
+pub fn sanitize_recent_file_list(paths: &mut Vec<PathBuf>, max_len: usize) {
+    let mut cleaned: Vec<PathBuf> = Vec::with_capacity(paths.len().min(max_len));
+    for path in paths.drain(..) {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        if cleaned.iter().any(|existing| paths_match(existing, &path)) {
+            continue;
+        }
+        cleaned.push(path);
+        if cleaned.len() >= max_len {
+            break;
+        }
+    }
+    *paths = cleaned;
 }
 
 /// Resets untitled numbering back to 1 when the app opens with no tabs or only a single
@@ -565,12 +656,35 @@ impl SessionStore {
         recent_files: &[PathBuf],
         last_manifest_json: &mut Option<Vec<u8>>,
     ) -> anyhow::Result<AutosaveOutcome> {
+        self.perform_autosave_detailed_cached_with_recent(
+            settings,
+            documents,
+            active_tab_index,
+            next_untitled_index,
+            RecentFilesRef {
+                recent: recent_files,
+                starred: &[],
+            },
+            last_manifest_json,
+        )
+    }
+
+    /// Like `perform_autosave_detailed_cached`, persisting both unstarred and starred recent files.
+    pub fn perform_autosave_detailed_cached_with_recent(
+        &self,
+        settings: &AppSettings,
+        documents: &mut [Document],
+        active_tab_index: usize,
+        next_untitled_index: usize,
+        recent: RecentFilesRef<'_>,
+        last_manifest_json: &mut Option<Vec<u8>>,
+    ) -> anyhow::Result<AutosaveOutcome> {
         self.persist_session_internal(
             settings,
             documents,
             active_tab_index,
             next_untitled_index,
-            recent_files,
+            recent,
             last_manifest_json,
             true,
         )
@@ -587,13 +701,36 @@ impl SessionStore {
         recent_files: &[PathBuf],
         last_manifest_json: &mut Option<Vec<u8>>,
     ) -> anyhow::Result<usize> {
+        self.perform_recovery_flush_cached_with_recent(
+            settings,
+            documents,
+            active_tab_index,
+            next_untitled_index,
+            RecentFilesRef {
+                recent: recent_files,
+                starred: &[],
+            },
+            last_manifest_json,
+        )
+    }
+
+    /// Like `perform_recovery_flush_cached`, persisting both unstarred and starred recent files.
+    pub fn perform_recovery_flush_cached_with_recent(
+        &self,
+        settings: &AppSettings,
+        documents: &mut [Document],
+        active_tab_index: usize,
+        next_untitled_index: usize,
+        recent: RecentFilesRef<'_>,
+        last_manifest_json: &mut Option<Vec<u8>>,
+    ) -> anyhow::Result<usize> {
         Ok(self
             .persist_session_internal(
                 settings,
                 documents,
                 active_tab_index,
                 next_untitled_index,
-                recent_files,
+                recent,
                 last_manifest_json,
                 false,
             )?
@@ -607,7 +744,7 @@ impl SessionStore {
         documents: &mut [Document],
         active_tab_index: usize,
         next_untitled_index: usize,
-        recent_files: &[PathBuf],
+        recent: RecentFilesRef<'_>,
         last_manifest_json: &mut Option<Vec<u8>>,
         allow_direct_file_save: bool,
     ) -> anyhow::Result<AutosaveOutcome> {
@@ -628,7 +765,7 @@ impl SessionStore {
                 documents,
                 active_tab_index,
                 next_untitled_index,
-                recent_files,
+                recent,
             )?;
             if candidate == *prev_json {
                 return Ok(AutosaveOutcome::default());
@@ -714,7 +851,8 @@ impl SessionStore {
             active_tab_index: active_tab_index.min(entries.len().saturating_sub(1)),
             next_untitled_index,
             tabs: entries,
-            recent_files: recent_files.to_vec(),
+            recent_files: recent.recent.to_vec(),
+            starred_recent_files: recent.starred.to_vec(),
         };
         let json = serde_json::to_vec_pretty(&manifest)?;
         let backup_missing = !self.backup_manifest_path().exists();
@@ -758,9 +896,8 @@ impl SessionStore {
         };
 
         manifest.settings.sanitize();
-        if manifest.recent_files.len() > MAX_RECENT_FILES {
-            manifest.recent_files.truncate(MAX_RECENT_FILES);
-        }
+        sanitize_recent_file_list(&mut manifest.recent_files, MAX_RECENT_FILES);
+        sanitize_recent_file_list(&mut manifest.starred_recent_files, MAX_STARRED_RECENT_FILES);
         manifest.next_untitled_index = manifest.next_untitled_index.clamp(1, usize::MAX - 10_000);
 
         let mut restored = Vec::new();
@@ -915,9 +1052,11 @@ impl SessionStore {
                     .or_else(|| self.read_manifest_file(&self.app_root_dir.join("session.json.bak")));
                 if let Some(mut inherited) = primary_manifest {
                     inherited.settings.sanitize();
-                    if inherited.recent_files.len() > MAX_RECENT_FILES {
-                        inherited.recent_files.truncate(MAX_RECENT_FILES);
-                    }
+                    sanitize_recent_file_list(&mut inherited.recent_files, MAX_RECENT_FILES);
+                    sanitize_recent_file_list(
+                        &mut inherited.starred_recent_files,
+                        MAX_STARRED_RECENT_FILES,
+                    );
                     inherited.tabs.clear();
                     inherited.active_tab_index = 0;
                     inherited.next_untitled_index = 1;
@@ -1305,7 +1444,7 @@ fn build_manifest_json(
     documents: &[Document],
     active_tab_index: usize,
     next_untitled_index: usize,
-    recent_files: &[PathBuf],
+    recent: RecentFilesRef<'_>,
 ) -> anyhow::Result<Vec<u8>> {
     let entries: Vec<TabSessionEntry> = documents
         .iter()
@@ -1331,7 +1470,8 @@ fn build_manifest_json(
         active_tab_index: active_tab_index.min(entries.len().saturating_sub(1)),
         next_untitled_index,
         tabs: entries,
-        recent_files: recent_files.to_vec(),
+        recent_files: recent.recent.to_vec(),
+        starred_recent_files: recent.starred.to_vec(),
     };
     Ok(serde_json::to_vec_pretty(&manifest)?)
 }
@@ -1370,6 +1510,27 @@ impl SessionStore {
         active_tab_index: usize,
         next_untitled_index: usize,
         recent_files: &[PathBuf],
+    ) -> anyhow::Result<BackgroundRecoveryTask> {
+        self.prepare_background_recovery_task_with_recent(
+            settings,
+            documents,
+            active_tab_index,
+            next_untitled_index,
+            RecentFilesRef {
+                recent: recent_files,
+                starred: &[],
+            },
+        )
+    }
+
+    /// Like `prepare_background_recovery_task`, persisting both unstarred and starred recent files.
+    pub fn prepare_background_recovery_task_with_recent(
+        &self,
+        settings: &AppSettings,
+        documents: &mut [Document],
+        active_tab_index: usize,
+        next_untitled_index: usize,
+        recent: RecentFilesRef<'_>,
     ) -> anyhow::Result<BackgroundRecoveryTask> {
         let mut buffers_to_write = Vec::new();
         let mut buffers_to_remove = Vec::new();
@@ -1416,7 +1577,8 @@ impl SessionStore {
             active_tab_index: active_tab_index.min(entries.len().saturating_sub(1)),
             next_untitled_index,
             tabs: entries,
-            recent_files: recent_files.to_vec(),
+            recent_files: recent.recent.to_vec(),
+            starred_recent_files: recent.starred.to_vec(),
         };
 
         Ok(BackgroundRecoveryTask {

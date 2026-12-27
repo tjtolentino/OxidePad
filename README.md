@@ -7,8 +7,8 @@ OxidePad is a fast, minimal, GPU-accelerated tabbed notepad replacement built in
 ## Features
 
 - **GPU-Accelerated, Minimal UI**: Powered by Zed's GPUI framework for responsive rendering in a clean, distraction-free workspace.
-- **Flexible Tabbed Workspace**: Position tabs on the **Top**, **Left**, or **Right**, reorder tabs by drag-and-drop, right-click menu, or `Ctrl+Shift+PageUp`/`PageDown`, scroll overflowing tab bars via mouse wheel or arrow controls with a pinned `+` button and auto-scroll to the active tab, double-click empty tab-bar space to open a new tab, rename untitled scratch tabs inline (double-click, right-click, or `F2`), with recent-file history and closed-tab restoration.
-- **Smart Editing & Clickable Links**: Auto-closes `()`, `[]`, and `{}` pairs (with selection wrapping, smart skip-over, paired `Backspace`, and indented `Enter` expansion) and highlights web URLs so you can `Ctrl+Click` to open them in your default browser.
+- **Flexible Tabbed Workspace**: Position tabs on the **Top**, **Left**, or **Right**, reorder tabs by drag-and-drop, right-click menu, or `Ctrl+Shift+PageUp`/`PageDown`, scroll overflowing tab bars via mouse wheel or arrow controls with a pinned `+` button and auto-scroll to the active tab, double-click empty tab-bar space to open a new tab, rename untitled scratch tabs inline (double-click, right-click, or `F2`), with recent-file history (including starred favorites that survive Clear Recent Files) and closed-tab restoration.
+- **Smart Editing, Zoom & Hidden Characters**: Auto-closes `()`, `[]`, and `{}` pairs (with selection wrapping, smart skip-over, paired `Backspace`, and indented `Enter` expansion), highlights clickable web URLs (`Ctrl+Click`), supports independent editor zoom levels (`50%–300%` via `View → Zoom`, `Ctrl+Mouse Scroll`, or `Ctrl+`/`Ctrl-`/`Ctrl+0`), and includes a **Show Hidden Characters** toggle (`View → Show Hidden Characters` / `Ctrl+Shift+8`) for spaces, tabs, line endings (`CRLF`/`LF`), and invisible characters.
 - **Plugin-Driven Syntax Highlighting**: All language definitions live externally in `plugins\syntax\*.toml` (15 languages included), populate the Save / Save As file-type list and default extension automatically, and can be extended or hot-reloaded without recompiling.
 - **Plugin-Driven Color Themes**: Dark and light schemes load from `plugins\themes\*.toml` (includes Oxide Dark, Oxide Light, Nord, and Paper Light).
 - **Autosave & Crash-Safe Session Restore**: Flushes private recovery snapshots within ~500ms of edits (plus tab switches, focus loss, and exit), keeps a backup session manifest (`session.json.bak`), recovers missing/offline file-backed tabs and orphan buffers after crashes or power loss, and remembers per-tab indentation and workspace preferences across restarts.
@@ -56,5 +56,5 @@ OxidePad is a fast, minimal, GPU-accelerated tabbed notepad replacement built in
 <!-- LATEST_SHA256_START -->
 - **Version:** `26.12.27`
 - **File:** `oxidepad.exe`
-- **SHA-256:** `D247E9D1C779418E93C17184D7EEF463F6360CA8546B7755900B2F9A4D6808D6`
+- **SHA-256:** `68E33A69EC1CA41C387292D6C0089DD42CAA13D6D8E23D69609A08A3D71FACAC`
 <!-- LATEST_SHA256_END -->

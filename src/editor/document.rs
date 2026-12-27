@@ -201,6 +201,7 @@ pub struct Document {
     preferred_column: Option<usize>,
     pub marked_range: Option<Range<usize>>,
     pub scroll_offset_lines: f32,
+    pub scroll_offset_x: f32,
     revision: u64,
     content_id: u64,
     next_content_id: u64,
@@ -231,6 +232,7 @@ impl Document {
             preferred_column: None,
             marked_range: None,
             scroll_offset_lines: 0.0,
+            scroll_offset_x: 0.0,
             revision: 0,
             content_id: 0,
             next_content_id: 0,
@@ -268,6 +270,7 @@ impl Document {
             preferred_column: None,
             marked_range: None,
             scroll_offset_lines: 0.0,
+            scroll_offset_x: 0.0,
             revision: 0,
             content_id: 0,
             next_content_id: 0,
@@ -339,6 +342,7 @@ impl Document {
         self.head = clamped_cursor;
         let max_scroll = self.line_count().saturating_sub(1) as f32;
         self.scroll_offset_lines = self.scroll_offset_lines.clamp(0.0, max_scroll);
+        self.scroll_offset_x = 0.0;
         self.revision = self.revision.wrapping_add(1);
         self.next_content_id = self.next_content_id.wrapping_add(1);
         self.content_id = self.next_content_id;
