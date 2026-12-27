@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -13,7 +13,8 @@ use crate::updater::checksum::{
 };
 use crate::updater::http;
 use crate::updater::installer::{
-    create_staging_dir, strip_windows_verbatim_prefix, verify_dir_writable,
+    create_staging_dir, resolve_current_install_target, strip_windows_verbatim_prefix,
+    verify_dir_writable,
 };
 use crate::updater::version::{
     LATEST_RELEASE_API_URL, UpdateCheckOutcome, evaluate_release_update, format_release_notes_tab,
@@ -25,6 +26,10 @@ pub const UPDATER_EXE_NAME: &str = "updateoxidepad.exe";
 pub const UPDATER_LOG_FILE_NAME: &str = "UpdateOxidePad.log";
 pub const UPDATER_OLD_EXE_NAME: &str = "updateoxidepad.exe.old";
 pub const DEFAULT_MAIN_EXE_NAME: &str = "oxidepad.exe";
+/// Maximum trailing bytes read from `UpdateOxidePad.log` for the live modal viewer.
+pub const MAX_LIVE_LOG_TAIL_BYTES: u64 = 64 * 1024;
+/// Maximum lines retained in the live update log viewer to keep UI rendering fast.
+pub const MAX_LIVE_LOG_LINES: usize = 250;
 
 /// Configuration passed into the standalone `UpdateOxidePad` workflow.
 #[derive(Debug, Clone)]
@@ -158,6 +163,74 @@ impl UpdateLogger {
             let _ = file.flush();
         }
     }
+}
+
+/// Resolves the path to `UpdateOxidePad.log` in the current OxidePad installation folder.
+pub fn resolve_updater_log_path() -> Option<PathBuf> {
+    let (install_dir, _) = resolve_current_install_target().ok()?;
+    Some(install_dir.join(UPDATER_LOG_FILE_NAME))
+}
+
+/// Reads the trailing lines of `UpdateOxidePad.log` starting at `start_offset` (falling back
+/// to byte `0` if the file rotated/shrank), refusing symlinks and bounding reads to
+/// [`MAX_LIVE_LOG_TAIL_BYTES`] and [`MAX_LIVE_LOG_LINES`].
+pub fn read_updater_log_tail(log_path: &Path, start_offset: u64) -> Vec<String> {
+    let Ok(meta) = fs::symlink_metadata(log_path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Vec::new();
+    }
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Vec::new();
+    }
+
+    // If the updater rotated the log file since `start_offset` was recorded, read from the start.
+    let effective_start = if file_len < start_offset {
+        0
+    } else {
+        start_offset
+    };
+    let tail_floor = file_len.saturating_sub(MAX_LIVE_LOG_TAIL_BYTES);
+    let seek_pos = effective_start.max(tail_floor);
+    let skipped_mid_file = seek_pos > effective_start;
+
+    let Ok(mut file) = File::open(log_path) else {
+        return Vec::new();
+    };
+    if seek_pos > 0 && file.seek(SeekFrom::Start(seek_pos)).is_err() {
+        return Vec::new();
+    }
+
+    let mut raw = Vec::new();
+    if file
+        .take(MAX_LIVE_LOG_TAIL_BYTES)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return Vec::new();
+    }
+
+    let text = String::from_utf8_lossy(&raw);
+    let mut lines_iter = text.lines();
+    if skipped_mid_file {
+        // Drop the potentially cut-in-half first line when the 64 KiB tail window clipped mid-line.
+        let _ = lines_iter.next();
+    }
+
+    let mut lines: Vec<String> = lines_iter
+        .map(|line| {
+            line.chars()
+                .filter(|&c| !c.is_control() || c == '\t')
+                .collect::<String>()
+        })
+        .collect();
+    if lines.len() > MAX_LIVE_LOG_LINES {
+        let excess = lines.len() - MAX_LIVE_LOG_LINES;
+        lines.drain(..excess);
+    }
+    lines
 }
 
 /// Runs the complete `UpdateOxidePad` workflow:

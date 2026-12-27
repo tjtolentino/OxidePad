@@ -1,11 +1,11 @@
 use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString, Styled,
-    div, prelude::FluentBuilder, px, rgba,
+    Context, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, rgba,
 };
 
 use crate::theme::ThemePalette;
 use crate::ui::workspace::OxideWorkspace;
-use crate::updater::UpdateInfo;
+use crate::updater::{UPDATER_LOG_FILE_NAME, UpdateInfo};
 
 pub const UPDATE_MODAL_TITLE: &str = "Update Available";
 pub const UPDATE_MODAL_NOTICE: &str = "Installing this update will close any running instances of OxidePad in this folder, extract the new files into the same folder, and relaunch automatically. Open tabs are autosaved first.";
@@ -50,11 +50,47 @@ pub fn format_package_summary(info: &UpdateInfo) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateLogLevel {
+    Error,
+    Warn,
+    Step,
+    Info,
+}
+
+/// Classifies a line from `UpdateOxidePad.log` for visual highlighting in the live log viewer.
+pub fn classify_update_log_line(line: &str) -> UpdateLogLevel {
+    if line.contains("[ERROR]") {
+        UpdateLogLevel::Error
+    } else if line.contains("[WARN]") {
+        UpdateLogLevel::Warn
+    } else if line.contains("Step ") || line.contains("PASSED") || line.contains("completed successfully")
+    {
+        UpdateLogLevel::Step
+    } else {
+        UpdateLogLevel::Info
+    }
+}
+
+pub struct UpdateModalProps<'a> {
+    pub state: &'a UpdatePromptState,
+    pub show_logs: bool,
+    pub log_lines: &'a [String],
+    pub log_scroll_handle: &'a ScrollHandle,
+    pub palette: ThemePalette,
+}
+
 pub fn render_update_modal(
-    state: &UpdatePromptState,
-    palette: ThemePalette,
+    props: UpdateModalProps<'_>,
     cx: &mut Context<OxideWorkspace>,
 ) -> impl IntoElement {
+    let UpdateModalProps {
+        state,
+        show_logs,
+        log_lines,
+        log_scroll_handle,
+        palette,
+    } = props;
     let info = state.info();
     let is_busy = state.is_busy();
     let version_badge = SharedString::from(format!(
@@ -78,6 +114,9 @@ pub fn render_update_modal(
     };
 
     let is_failed = matches!(state, UpdatePromptState::Failed { .. });
+    let logs_visible = is_failed && show_logs;
+    let has_logs = !log_lines.is_empty();
+    let card_width = if logs_visible { px(600.0) } else { px(436.0) };
 
     div()
         .id("update-modal-backdrop")
@@ -100,7 +139,8 @@ pub fn render_update_modal(
         .child(
             div()
                 .id("update-modal-card")
-                .w(px(436.0))
+                .w(card_width)
+                .max_w_full()
                 .rounded(px(10.0))
                 .border_1()
                 .border_color(palette.border)
@@ -205,6 +245,173 @@ pub fn render_update_modal(
                                 palette.text_primary
                             })
                             .child(msg),
+                    )
+                })
+                .when(is_failed, |card| {
+                    card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .id("update-toggle-logs-button")
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .bg(palette.tab_bar_bg)
+                                            .text_size(px(11.5))
+                                            .text_color(palette.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(palette.tab_hover_bg)
+                                                    .text_color(palette.text_primary)
+                                            })
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(|ws, _, _window, cx| {
+                                                    ws.toggle_update_logs(cx);
+                                                }),
+                                            )
+                                            .child(if logs_visible {
+                                                "▾ Hide Update Logs"
+                                            } else {
+                                                "▸ View Update Logs"
+                                            }),
+                                    )
+                                    .when(logs_visible, |row| {
+                                        row.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .text_size(px(11.0))
+                                                        .text_color(palette.saved_badge)
+                                                        .child("● Live"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("update-copy-logs-button")
+                                                        .px(px(8.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(4.0))
+                                                        .border_1()
+                                                        .border_color(palette.border_subtle)
+                                                        .bg(palette.tab_bar_bg)
+                                                        .text_size(px(11.0))
+                                                        .text_color(if has_logs {
+                                                            palette.text_secondary
+                                                        } else {
+                                                            palette.text_muted
+                                                        })
+                                                        .when(has_logs, |btn| {
+                                                            btn.cursor_pointer()
+                                                                .hover(move |s| {
+                                                                    s.bg(palette.tab_hover_bg)
+                                                                        .text_color(
+                                                                            palette.text_primary,
+                                                                        )
+                                                                })
+                                                                .on_mouse_up(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(
+                                                                        |ws, _, _window, cx| {
+                                                                            ws.copy_update_logs(cx);
+                                                                        },
+                                                                    ),
+                                                                )
+                                                        })
+                                                        .child("Copy"),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .when(logs_visible, |section| {
+                                section.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(palette.border_subtle)
+                                        .bg(palette.editor_bg)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .border_b_1()
+                                                .border_color(palette.border_subtle)
+                                                .bg(palette.tab_bar_bg)
+                                                .text_size(px(10.5))
+                                                .text_color(palette.text_muted)
+                                                .child(UPDATER_LOG_FILE_NAME),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("update-log-scroll-area")
+                                                .h(px(210.0))
+                                                .w_full()
+                                                .overflow_y_scroll()
+                                                .track_scroll(log_scroll_handle)
+                                                .p(px(8.0))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .text_size(px(11.0))
+                                                .when(log_lines.is_empty(), |box_el| {
+                                                    box_el.child(
+                                                        div()
+                                                            .text_color(palette.text_muted)
+                                                            .child(format!(
+                                                                "No entries recorded in {} yet.",
+                                                                UPDATER_LOG_FILE_NAME
+                                                            )),
+                                                    )
+                                                })
+                                                .children(log_lines.iter().enumerate().map(
+                                                    |(idx, line)| {
+                                                        let color =
+                                                            match classify_update_log_line(line) {
+                                                                UpdateLogLevel::Error
+                                                                | UpdateLogLevel::Warn => {
+                                                                    palette.dirty_dot
+                                                                }
+                                                                UpdateLogLevel::Step => {
+                                                                    palette.text_primary
+                                                                }
+                                                                UpdateLogLevel::Info => {
+                                                                    palette.text_secondary
+                                                                }
+                                                            };
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "update-log-line-{}",
+                                                                idx
+                                                            )))
+                                                            .w_full()
+                                                            .text_color(color)
+                                                            .child(SharedString::from(line.clone()))
+                                                    },
+                                                )),
+                                        ),
+                                )
+                            }),
                     )
                 })
                 .child(
@@ -342,8 +549,34 @@ pub fn render_update_modal(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_asset_size, format_package_summary};
+    use super::{
+        UpdateLogLevel, classify_update_log_line, format_asset_size, format_package_summary,
+    };
     use crate::updater::UpdateInfo;
+
+    #[test]
+    fn classifies_update_log_lines_by_severity() {
+        assert_eq!(
+            classify_update_log_line("[2026-12-27 19:20:00] [ERROR] SHA-256 mismatch"),
+            UpdateLogLevel::Error
+        );
+        assert_eq!(
+            classify_update_log_line("[2026-12-27 19:20:00] [WARN] Could not remove backup"),
+            UpdateLogLevel::Warn
+        );
+        assert_eq!(
+            classify_update_log_line("[2026-12-27 19:20:00] [INFO] Step 4/8: Pre-verifying"),
+            UpdateLogLevel::Step
+        );
+        assert_eq!(
+            classify_update_log_line("[2026-12-27 19:20:00] [INFO] SHA-256 verification PASSED."),
+            UpdateLogLevel::Step
+        );
+        assert_eq!(
+            classify_update_log_line("[2026-12-27 19:20:00] [INFO] Downloaded archive"),
+            UpdateLogLevel::Info
+        );
+    }
 
     #[test]
     fn formats_asset_sizes_and_package_summary() {

@@ -17,8 +17,9 @@ pub use installer::{
     resolve_current_install_target, validate_update_zip, verify_dir_writable,
 };
 pub use runner::{
-    DEFAULT_MAIN_EXE_NAME, GitHubUpdateSource, UPDATER_EXE_NAME, UPDATER_LOG_FILE_NAME,
-    UPDATER_OLD_EXE_NAME, UpdateConfig, UpdateLogger, UpdateRunOutcome, UpdateSource,
+    DEFAULT_MAIN_EXE_NAME, GitHubUpdateSource, MAX_LIVE_LOG_LINES, MAX_LIVE_LOG_TAIL_BYTES,
+    UPDATER_EXE_NAME, UPDATER_LOG_FILE_NAME, UPDATER_OLD_EXE_NAME, UpdateConfig, UpdateLogger,
+    UpdateRunOutcome, UpdateSource, read_updater_log_tail, resolve_updater_log_path,
     run_update_workflow,
 };
 pub use version::{

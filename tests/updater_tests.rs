@@ -9,12 +9,13 @@ use oxidepad::editor::Document;
 use oxidepad::storage::{AppSettings, SessionStore};
 use oxidepad::syntax::SyntaxRegistry;
 use oxidepad::updater::{
-    LATEST_RELEASE_API_URL, UPDATER_EXE_NAME, UPDATER_LOG_FILE_NAME, UPDATER_OLD_EXE_NAME,
-    UpdateCheckOutcome, UpdateConfig, UpdateLogger, UpdateRunOutcome, UpdateSource,
-    compute_file_sha256, evaluate_release_update, extract_update_zip, format_multi_sha256_manifest,
-    format_release_notes_tab, format_sha256_manifest, is_allowed_release_entry_path,
-    is_newer_version, is_safe_archive_entry_path, parse_release_update, parse_sha256_manifest,
-    parse_version, resolve_redirect_url, run_update_workflow, validate_https_github_url,
+    LATEST_RELEASE_API_URL, MAX_LIVE_LOG_LINES, MAX_LIVE_LOG_TAIL_BYTES, UPDATER_EXE_NAME,
+    UPDATER_LOG_FILE_NAME, UPDATER_OLD_EXE_NAME, UpdateCheckOutcome, UpdateConfig, UpdateLogger,
+    UpdateRunOutcome, UpdateSource, compute_file_sha256, evaluate_release_update,
+    extract_update_zip, format_multi_sha256_manifest, format_release_notes_tab,
+    format_sha256_manifest, is_allowed_release_entry_path, is_newer_version,
+    is_safe_archive_entry_path, parse_release_update, parse_sha256_manifest, parse_version,
+    read_updater_log_tail, resolve_redirect_url, run_update_workflow, validate_https_github_url,
     validate_update_zip, verify_dir_writable, verify_file_sha256,
 };
 
@@ -1034,4 +1035,52 @@ fn archive_entry_guard_blocks_windows_device_names_and_updater_log_rotates_past_
     let fresh = fs::read_to_string(&log_path).unwrap();
     assert!(fresh.contains("fresh session after rotation"));
     assert!(fresh.len() < 1024);
+}
+
+#[test]
+fn read_updater_log_tail_streams_incrementally_handles_rotation_and_enforces_caps() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log_path = dir.path().join(UPDATER_LOG_FILE_NAME);
+
+    // Missing file yields empty lines safely.
+    assert!(read_updater_log_tail(&log_path, 0).is_empty());
+
+    // Initial old log run.
+    let mut logger = UpdateLogger::open(log_path.clone());
+    logger.info("old run entry");
+    let start_offset = fs::metadata(&log_path).unwrap().len();
+
+    // New run appends incrementally and only lines after `start_offset` appear.
+    logger.info("Step 1/8: Checking release");
+    let after_step1 = read_updater_log_tail(&log_path, start_offset);
+    assert_eq!(after_step1.len(), 1);
+    assert!(after_step1[0].contains("Step 1/8: Checking release"));
+
+    logger.error("SHA-256 verification FAILED");
+    let after_error = read_updater_log_tail(&log_path, start_offset);
+    assert_eq!(after_error.len(), 2);
+    assert!(after_error[1].contains("[ERROR] SHA-256 verification FAILED"));
+    drop(logger);
+
+    // Rotation (file becomes shorter than `start_offset`) cleanly resets to offset 0.
+    fs::write(&log_path, "[2026-12-27 19:30:00] [INFO] rotated\n").unwrap();
+    let after_rotate = read_updater_log_tail(&log_path, start_offset + 500);
+    assert_eq!(after_rotate, vec!["[2026-12-27 19:30:00] [INFO] rotated"]);
+
+    // Large logs respect MAX_LIVE_LOG_LINES and MAX_LIVE_LOG_TAIL_BYTES without panicking.
+    let mut big = String::new();
+    for i in 0..(MAX_LIVE_LOG_LINES + 100) {
+        big.push_str(&format!("[2026-12-27 19:30:00] [INFO] line-{i:04} {}\n", "a".repeat(220)));
+    }
+    assert!(big.len() as u64 > MAX_LIVE_LOG_TAIL_BYTES);
+    fs::write(&log_path, &big).unwrap();
+    let capped = read_updater_log_tail(&log_path, 0);
+    assert!(!capped.is_empty());
+    assert!(capped.len() <= MAX_LIVE_LOG_LINES);
+    assert!(
+        capped
+            .last()
+            .unwrap()
+            .contains(&format!("line-{:04}", MAX_LIVE_LOG_LINES + 99))
+    );
 }

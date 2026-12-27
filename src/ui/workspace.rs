@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, ExternalPaths, FocusHandle, Focusable,
+    App, AppContext, Bounds, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, point,
     prelude::FluentBuilder, px,
@@ -58,8 +58,8 @@ use crate::ui::tab_bar::{
     compute_horizontal_scroll_step, compute_vertical_scroll_step, insert_index_for_target,
     next_scroll_offset, render_horizontal_tabs, render_vertical_tabs, target_index_after_removal,
 };
-use crate::ui::update_modal::{UpdatePromptState, render_update_modal};
-use crate::updater::UpdateCheckOutcome;
+use crate::ui::update_modal::{UpdateModalProps, UpdatePromptState, render_update_modal};
+use crate::updater::{UpdateCheckOutcome, read_updater_log_tail, resolve_updater_log_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileDialogKind {
@@ -130,6 +130,11 @@ pub struct OxideWorkspace {
     pending_close_doc_id: Option<String>,
     pending_reload_conflicts: ReloadConflictQueue,
     update_prompt: Option<UpdatePromptState>,
+    show_update_logs: bool,
+    update_log_lines: Vec<String>,
+    update_log_start_offset: u64,
+    update_log_scroll: ScrollHandle,
+    update_log_watcher_active: bool,
     file_dialog_guard: FileDialogGuard,
     registering_default_handler: bool,
     is_window_active: bool,
@@ -449,6 +454,11 @@ impl OxideWorkspace {
             pending_close_doc_id: None,
             pending_reload_conflicts: ReloadConflictQueue::default(),
             update_prompt: None,
+            show_update_logs: false,
+            update_log_lines: Vec::new(),
+            update_log_start_offset: 0,
+            update_log_scroll: ScrollHandle::new(),
+            update_log_watcher_active: false,
             file_dialog_guard: FileDialogGuard::default(),
             registering_default_handler: false,
             is_window_active: window.is_window_active(),
@@ -2675,6 +2685,8 @@ impl OxideWorkspace {
     pub fn dismiss_update_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.update_prompt.is_some() {
             self.update_prompt = None;
+            self.show_update_logs = false;
+            self.update_log_lines.clear();
             if self.pending_close_doc_id.is_none() && !self.pending_reload_conflicts.is_empty() {
                 self.activate_front_reload_conflict_tab(cx);
             } else {
@@ -2684,12 +2696,160 @@ impl OxideWorkspace {
         }
     }
 
+    pub fn toggle_update_logs(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.update_prompt, Some(UpdatePromptState::Failed { .. })) {
+            return;
+        }
+        self.show_update_logs = !self.show_update_logs;
+        if self.show_update_logs {
+            self.refresh_update_logs_now(cx);
+            self.start_update_log_watcher(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn copy_update_logs(&mut self, cx: &mut Context<Self>) {
+        if self.update_log_lines.is_empty() {
+            return;
+        }
+        let joined = self.update_log_lines.join("\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(joined));
+        self.set_status_notice("Copied update logs to clipboard");
+        cx.notify();
+    }
+
+    fn refresh_update_logs_now(&self, cx: &mut Context<Self>) {
+        let Some(log_path) = resolve_updater_log_path() else {
+            return;
+        };
+        let start_offset = self.update_log_start_offset;
+        cx.spawn(async move |weak_ws, cx| {
+            let lines = cx
+                .background_executor()
+                .spawn(async move {
+                    let current = read_updater_log_tail(&log_path, start_offset);
+                    if current.is_empty() && start_offset > 0 {
+                        read_updater_log_tail(&log_path, 0)
+                    } else {
+                        current
+                    }
+                })
+                .await;
+
+            cx.update(|cx| {
+                let _ = weak_ws.update(cx, |ws, cx| {
+                    if ws.show_update_logs
+                        && matches!(ws.update_prompt, Some(UpdatePromptState::Failed { .. }))
+                        && ws.update_log_lines != lines
+                    {
+                        ws.update_log_lines = lines;
+                        if let Some(last) = ws.update_log_lines.len().checked_sub(1) {
+                            ws.update_log_scroll.scroll_to_item(last);
+                        }
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Streams `UpdateOxidePad.log` in real time every 200ms off the UI thread while the
+    /// failed update modal's log viewer is expanded.
+    fn start_update_log_watcher(&mut self, cx: &mut Context<Self>) {
+        if self.update_log_watcher_active {
+            return;
+        }
+        let Some(log_path) = resolve_updater_log_path() else {
+            return;
+        };
+        self.update_log_watcher_active = true;
+        cx.spawn(async move |weak_ws, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+
+                let poll_config = cx.update(|cx| {
+                    weak_ws
+                        .read_with(cx, |ws, _| {
+                            let active = ws.show_update_logs
+                                && matches!(
+                                    ws.update_prompt,
+                                    Some(UpdatePromptState::Failed { .. })
+                                );
+                            active.then_some(ws.update_log_start_offset)
+                        })
+                        .ok()
+                        .flatten()
+                });
+
+                let Some(start_offset) = poll_config else {
+                    cx.update(|cx| {
+                        let _ = weak_ws.update(cx, |ws, _| {
+                            ws.update_log_watcher_active = false;
+                        });
+                    });
+                    break;
+                };
+
+                let path_for_read = log_path.clone();
+                let lines = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let current = read_updater_log_tail(&path_for_read, start_offset);
+                        if current.is_empty() && start_offset > 0 {
+                            read_updater_log_tail(&path_for_read, 0)
+                        } else {
+                            current
+                        }
+                    })
+                    .await;
+
+                let keep_running = cx.update(|cx| {
+                    weak_ws
+                        .update(cx, |ws, cx| {
+                            if !ws.show_update_logs
+                                || !matches!(
+                                    ws.update_prompt,
+                                    Some(UpdatePromptState::Failed { .. })
+                                )
+                            {
+                                ws.update_log_watcher_active = false;
+                                return false;
+                            }
+                            if ws.update_log_lines != lines {
+                                ws.update_log_lines = lines;
+                                if let Some(last) = ws.update_log_lines.len().checked_sub(1) {
+                                    ws.update_log_scroll.scroll_to_item(last);
+                                }
+                                cx.notify();
+                            }
+                            true
+                        })
+                        .unwrap_or(false)
+                });
+                if !keep_running {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn confirm_install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let info = match self.update_prompt.as_ref() {
             Some(UpdatePromptState::Available(info))
             | Some(UpdatePromptState::Failed { info, .. }) => info.clone(),
             _ => return,
         };
+
+        self.show_update_logs = false;
+        self.update_log_lines.clear();
+        self.update_log_start_offset = resolve_updater_log_path()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map(|meta| meta.len())
+            .unwrap_or(0);
 
         // Persist open tabs and scratch recovery buffers before handing off to updateoxidepad.exe.
         self.run_autosave_pass(false, cx);
@@ -3957,7 +4117,16 @@ impl Render for OxideWorkspace {
                 root.child(render_close_confirm_modal(&title, palette, cx))
             })
             .when_some(self.update_prompt.as_ref(), |root, state| {
-                root.child(render_update_modal(state, palette, cx))
+                root.child(render_update_modal(
+                    UpdateModalProps {
+                        state,
+                        show_logs: self.show_update_logs,
+                        log_lines: &self.update_log_lines,
+                        log_scroll_handle: &self.update_log_scroll,
+                        palette,
+                    },
+                    cx,
+                ))
             })
     }
 }
