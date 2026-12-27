@@ -151,6 +151,7 @@ where
     let mut parent_pid: Option<u32> = None;
     let mut release_notes_dest: Option<PathBuf> = None;
     let mut skip_relaunch = false;
+    let mut force_replace = false;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -199,6 +200,9 @@ where
             "--skip-relaunch" => {
                 skip_relaunch = true;
             }
+            "--force-replace" => {
+                force_replace = true;
+            }
             "-h" | "--help" => {
                 println!(
                     "oxidepadupdater - Standalone OxidePad updater\n\
@@ -208,7 +212,8 @@ where
                        --exe-name <NAME>           Main executable filename (default: oxidepad.exe)\n\
                        --parent-pid <PID>          PID of the launching OxidePad process\n\
                        --release-notes-dest <PATH> Optional path for pending_update_notes.md\n\
-                       --skip-relaunch             Do not relaunch OxidePad after updating"
+                       --skip-relaunch             Do not relaunch OxidePad after updating\n\
+                       --force-replace             Extract and overwrite binaries even on hash mismatch"
                 );
                 std::process::exit(0);
             }
@@ -226,6 +231,7 @@ where
     config.parent_pid = parent_pid;
     config.release_notes_dest = release_notes_dest;
     config.skip_relaunch = skip_relaunch;
+    config.force_replace = force_replace;
     Ok(config)
 }
 
@@ -256,6 +262,7 @@ mod tests {
                 "--release-notes-dest".into(),
                 valid_notes.to_string_lossy().into_owned(),
                 "--skip-relaunch".into(),
+                "--force-replace".into(),
             ],
             &install_dir,
             &app_dir,
@@ -264,6 +271,7 @@ mod tests {
         assert_eq!(cfg.current_version, "26.12.25");
         assert_eq!(cfg.exe_name, "oxidepad.exe");
         assert!(cfg.skip_relaunch);
+        assert!(cfg.force_replace);
 
         // Foreign --install-dir is rejected.
         assert!(

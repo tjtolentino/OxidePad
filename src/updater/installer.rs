@@ -192,6 +192,15 @@ pub fn launch_external_updater(
     current_version: &str,
     release_notes_dest: Option<&Path>,
 ) -> Result<Child> {
+    launch_external_updater_with_options(current_version, release_notes_dest, false)
+}
+
+/// Spawns `oxidepadupdater.exe` with an optional `--force-replace` recovery flag.
+pub fn launch_external_updater_with_options(
+    current_version: &str,
+    release_notes_dest: Option<&Path>,
+    force_replace: bool,
+) -> Result<Child> {
     let (install_dir, exe_name) = resolve_current_install_target()?;
     verify_dir_writable(&install_dir)?;
 
@@ -218,6 +227,9 @@ pub fn launch_external_updater(
     if let Some(dest) = release_notes_dest {
         cmd.arg("--release-notes-dest").arg(dest);
     }
+    if force_replace {
+        cmd.arg("--force-replace");
+    }
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -239,14 +251,21 @@ pub fn launch_external_updater(
     })
 }
 
-/// Removes any leftover `oxidepadupdater.exe.old` (or legacy `updateoxidepad.exe.old`)
-/// renamed aside during a previous self-update.
+/// Removes any leftover `oxidepadupdater.exe.old`, legacy `updateoxidepad.exe.old`,
+/// or displaced main executable backup files from a previous self-update.
 pub fn cleanup_old_updater_binary() {
-    if let Ok((install_dir, _)) = resolve_current_install_target() {
-        for stale_name in [UPDATER_OLD_EXE_NAME, "updateoxidepad.exe.old"] {
-            let old_updater = install_dir.join(stale_name);
-            if old_updater.is_file() {
-                let _ = fs::remove_file(old_updater);
+    if let Ok((install_dir, exe_name)) = resolve_current_install_target() {
+        let exe_bak = format!("{exe_name}.bak");
+        let exe_old = format!("{exe_name}.old");
+        for stale_name in [
+            UPDATER_OLD_EXE_NAME,
+            "updateoxidepad.exe.old",
+            exe_bak.as_str(),
+            exe_old.as_str(),
+        ] {
+            let old_file = install_dir.join(stale_name);
+            if old_file.is_file() {
+                let _ = fs::remove_file(old_file);
             }
         }
     }

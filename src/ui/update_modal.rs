@@ -14,7 +14,7 @@ pub const UPDATE_MODAL_NOTICE: &str = "Installing this update will close any run
 #[derive(Debug, Clone)]
 pub enum UpdatePromptState {
     Available(UpdateInfo),
-    Installing(UpdateInfo),
+    Installing { info: UpdateInfo, force_replace: bool },
     Failed { info: UpdateInfo, error: String },
 }
 
@@ -22,13 +22,13 @@ impl UpdatePromptState {
     pub fn info(&self) -> &UpdateInfo {
         match self {
             Self::Available(info)
-            | Self::Installing(info)
+            | Self::Installing { info, .. }
             | Self::Failed { info, .. } => info,
         }
     }
 
     pub fn is_busy(&self) -> bool {
-        matches!(self, Self::Installing(_))
+        matches!(self, Self::Installing { .. })
     }
 }
 
@@ -80,9 +80,33 @@ pub fn classify_update_log_line(line: &str) -> UpdateLogLevel {
     }
 }
 
+/// Returns `true` when the failure summary or captured `update.log` lines indicate a
+/// SHA-256 hash or checksum manifest verification problem.
+pub fn has_hash_verification_issue(error: &str, log_lines: &[String]) -> bool {
+    let mentions_hash = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("sha-256")
+            || lower.contains("sha256")
+            || lower.contains("checksum")
+            || lower.contains("hash")
+            || lower.contains("mismatch")
+    };
+    mentions_hash(error) || log_lines.iter().any(|line| mentions_hash(line))
+}
+
+/// Builds the explicit warning copy shown before the user confirms Force Replace.
+pub fn format_force_replace_warning(error: &str, log_lines: &[String]) -> String {
+    if has_hash_verification_issue(error, log_lines) {
+        "Hash verification issue detected in the failed update. Force Replace skips SHA-256 hash checks, extracts the latest GitHub release archive, and overwrites oxidepad.exe and oxidepadupdater.exe even if hashes are missing or mismatched. Only proceed if you trust this release.".to_owned()
+    } else {
+        "Force Replace skips SHA-256 hash verification (even if hashes are missing, stale, or mismatched), extracts the latest GitHub release archive, and overwrites oxidepad.exe and oxidepadupdater.exe. Only proceed if you trust this release.".to_owned()
+    }
+}
+
 pub struct UpdateModalProps<'a> {
     pub state: &'a UpdatePromptState,
     pub show_logs: bool,
+    pub confirm_force_replace: bool,
     pub log_lines: &'a [String],
     pub log_scroll_handle: &'a ScrollHandle,
     pub palette: ThemePalette,
@@ -95,6 +119,7 @@ pub fn render_update_modal(
     let UpdateModalProps {
         state,
         show_logs,
+        confirm_force_replace,
         log_lines,
         log_scroll_handle,
         palette,
@@ -112,10 +137,12 @@ pub fn render_update_modal(
 
     let status_banner: Option<(SharedString, bool)> = match state {
         UpdatePromptState::Available(_) => None,
-        UpdatePromptState::Installing(_) => Some((
-            SharedString::from(
-                "oxidepadupdater.exe is verifying, downloading, and installing the update...",
-            ),
+        UpdatePromptState::Installing { force_replace, .. } => Some((
+            SharedString::from(if *force_replace {
+                "Force-extracting and replacing OxidePad binaries from the latest release..."
+            } else {
+                "oxidepadupdater.exe is verifying, downloading, and installing the update..."
+            }),
             false,
         )),
         UpdatePromptState::Failed { error, .. } => {
@@ -123,10 +150,24 @@ pub fn render_update_modal(
         }
     };
 
-    let is_failed = matches!(state, UpdatePromptState::Failed { .. });
+    let failed_error = match state {
+        UpdatePromptState::Failed { error, .. } => Some(error.as_str()),
+        _ => None,
+    };
+    let is_failed = failed_error.is_some();
+    let show_force_warning = is_failed && confirm_force_replace;
+    let force_warning_message = failed_error
+        .filter(|_| show_force_warning)
+        .map(|err| SharedString::from(format_force_replace_warning(err, log_lines)));
     let logs_visible = is_failed && show_logs;
     let has_logs = !log_lines.is_empty();
-    let card_width = if logs_visible { px(600.0) } else { px(436.0) };
+    let card_width = if logs_visible {
+        px(600.0)
+    } else if is_failed {
+        px(486.0)
+    } else {
+        px(436.0)
+    };
 
     div()
         .id("update-modal-backdrop")
@@ -422,6 +463,83 @@ pub fn render_update_modal(
                             }),
                     )
                 })
+                .when_some(force_warning_message, |card, warning_msg| {
+                    card.child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(palette.dirty_dot)
+                            .bg(palette.tab_bar_bg)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(palette.dirty_dot)
+                                    .child("Warning: Bypassing SHA-256 Hash Verification"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(palette.text_primary)
+                                    .child(warning_msg),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("update-force-cancel-button")
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .bg(palette.elevated_bg)
+                                            .text_size(px(11.5))
+                                            .text_color(palette.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(palette.tab_hover_bg)
+                                                    .text_color(palette.text_primary)
+                                            })
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(|ws, _, _window, cx| {
+                                                    ws.cancel_force_replace_update(cx);
+                                                }),
+                                            )
+                                            .child("Cancel"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("update-force-confirm-button")
+                                            .px(px(12.0))
+                                            .py(px(5.0))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(palette.dirty_dot)
+                                            .bg(palette.elevated_bg)
+                                            .text_size(px(11.5))
+                                            .text_color(palette.dirty_dot)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(palette.tab_hover_bg))
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(|ws, _, window, cx| {
+                                                    ws.confirm_force_replace_update(window, cx);
+                                                }),
+                                            )
+                                            .child("Extract & Force Replace"),
+                                    ),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .w_full()
@@ -485,6 +603,29 @@ pub fn render_update_modal(
                                                 )
                                                 .child(if is_failed { "Close" } else { "Later" }),
                                         )
+                                        .when(is_failed && !show_force_warning, |actions| {
+                                            actions.child(
+                                                div()
+                                                    .id("update-force-request-button")
+                                                    .px(px(12.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(5.0))
+                                                    .border_1()
+                                                    .border_color(palette.dirty_dot)
+                                                    .bg(palette.tab_bar_bg)
+                                                    .text_size(px(12.0))
+                                                    .text_color(palette.dirty_dot)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(palette.tab_hover_bg))
+                                                    .on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(|ws, _, _window, cx| {
+                                                            ws.request_force_replace_update(cx);
+                                                        }),
+                                                    )
+                                                    .child("Force Replace"),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .id("update-confirm-button")
@@ -558,10 +699,31 @@ pub fn render_update_modal(
 #[cfg(test)]
 mod tests {
     use super::{
-        UpdateLogLevel, classify_update_log_line, format_asset_size, format_package_summary,
-        format_version_badge,
+        UpdateLogLevel, classify_update_log_line, format_asset_size, format_force_replace_warning,
+        format_package_summary, format_version_badge, has_hash_verification_issue,
     };
     use crate::updater::UpdateInfo;
+
+    #[test]
+    fn force_replace_warning_highlights_hash_issues() {
+        let log_with_mismatch = vec![
+            "[2026-12-27 22:00:00] [ERROR] SHA-256 verification FAILED in staging!".to_owned(),
+        ];
+        assert!(has_hash_verification_issue(
+            "oxidepadupdater.exe failed (exit code Some(1))",
+            &log_with_mismatch
+        ));
+        let specific_warning = format_force_replace_warning(
+            "oxidepadupdater.exe failed (exit code Some(1))",
+            &log_with_mismatch,
+        );
+        assert!(specific_warning.contains("Hash verification issue detected"));
+        assert!(specific_warning.contains("SHA-256"));
+
+        assert!(!has_hash_verification_issue("network timeout", &[]));
+        let generic_warning = format_force_replace_warning("network timeout", &[]);
+        assert!(generic_warning.contains("skips SHA-256 hash verification"));
+    }
 
     #[test]
     fn classifies_update_log_lines_by_severity() {

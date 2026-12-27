@@ -1334,3 +1334,112 @@ fn hash_comparison_triggers_same_version_and_updater_only_updates_and_skips_matc
         run_update_workflow(&config, &same_day_source).expect("post-update run should skip");
     assert!(matches!(post_outcome, UpdateRunOutcome::Skipped { .. }));
 }
+
+#[test]
+fn force_replace_overwrites_binaries_despite_hash_mismatch_while_preserving_zip_security() {
+    struct ForceReplaceMockSource {
+        release_json: Vec<u8>,
+        checksum_result: Result<String, &'static str>,
+        zip_bytes: Vec<u8>,
+    }
+
+    impl UpdateSource for ForceReplaceMockSource {
+        fn fetch_release_json(&self, _url: &str, _user_agent: &str) -> anyhow::Result<Vec<u8>> {
+            Ok(self.release_json.clone())
+        }
+
+        fn fetch_checksum_text(&self, _url: &str, _user_agent: &str) -> anyhow::Result<String> {
+            match &self.checksum_result {
+                Ok(text) => Ok(text.clone()),
+                Err(msg) => anyhow::bail!("{msg}"),
+            }
+        }
+
+        fn download_zip(
+            &self,
+            _url: &str,
+            _user_agent: &str,
+            dest_path: &Path,
+        ) -> anyhow::Result<u64> {
+            fs::write(dest_path, &self.zip_bytes)?;
+            Ok(self.zip_bytes.len() as u64)
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let install_dir = dir.path().join("install");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::write(install_dir.join("oxidepad.exe"), b"old-exe").unwrap();
+    fs::write(install_dir.join(UPDATER_EXE_NAME), b"old-updater").unwrap();
+
+    let new_exe = b"force-replaced-oxidepad-binary";
+    let new_updater = b"force-replaced-updater-binary";
+    let release_json = br#"{
+        "tag_name": "v26.12.27",
+        "html_url": "https://github.com/tjtolentino/OxidePad/releases/tag/v26.12.27",
+        "assets": [{
+            "name": "oxidepad_261227j.zip",
+            "browser_download_url": "https://github.com/tjtolentino/OxidePad/releases/download/v26.12.27/oxidepad_261227j.zip",
+            "size": 1024
+        }]
+    }"#
+    .to_vec();
+
+    // 1. Force replace succeeds even when the manifest has a mismatched SHA-256 hash.
+    let mismatched_source = ForceReplaceMockSource {
+        release_json: release_json.clone(),
+        checksum_result: Ok("0".repeat(64)),
+        zip_bytes: build_deflated_zip(&[
+            ("oxidepad.exe", new_exe),
+            (UPDATER_EXE_NAME, new_updater),
+        ]),
+    };
+    let mut config = UpdateConfig::new(install_dir.clone(), "26.12.27".to_owned());
+    config.skip_relaunch = true;
+    config.force_replace = true;
+
+    let outcome = run_update_workflow(&config, &mismatched_source)
+        .expect("force replace should overwrite binaries even when manifest hash differs");
+    assert!(matches!(outcome, UpdateRunOutcome::Updated { .. }));
+    assert_eq!(fs::read(install_dir.join("oxidepad.exe")).unwrap(), new_exe);
+    assert_eq!(
+        fs::read(install_dir.join(UPDATER_EXE_NAME)).unwrap(),
+        new_updater
+    );
+    let log_content = fs::read_to_string(install_dir.join(UPDATER_LOG_FILE_NAME)).unwrap();
+    assert!(log_content.contains("FORCE REPLACE MODE ENABLED"));
+    assert!(log_content.contains("[WARN]"));
+
+    // 2. Force replace also succeeds when fetching the remote manifest fails completely.
+    let newer_exe = b"force-replaced-without-manifest";
+    let missing_manifest_source = ForceReplaceMockSource {
+        release_json: release_json.clone(),
+        checksum_result: Err("HTTP 404"),
+        zip_bytes: build_deflated_zip(&[("oxidepad.exe", newer_exe)]),
+    };
+    let outcome2 = run_update_workflow(&config, &missing_manifest_source)
+        .expect("force replace should proceed when checksum manifest is unavailable");
+    assert!(matches!(outcome2, UpdateRunOutcome::Updated { .. }));
+    assert_eq!(
+        fs::read(install_dir.join("oxidepad.exe")).unwrap(),
+        newer_exe
+    );
+
+    // 3. Force replace STILL enforces ZIP security allowlist (rejecting side-loaded DLLs).
+    let malicious_zip_source = ForceReplaceMockSource {
+        release_json,
+        checksum_result: Err("HTTP 404"),
+        zip_bytes: build_stored_zip(&[
+            ("oxidepad.exe", b"legit"),
+            ("evil.dll", b"side-loaded"),
+        ]),
+    };
+    assert!(
+        run_update_workflow(&config, &malicious_zip_source).is_err(),
+        "force replace must never bypass ZIP payload allowlist security"
+    );
+    assert_eq!(
+        fs::read(install_dir.join("oxidepad.exe")).unwrap(),
+        newer_exe
+    );
+}

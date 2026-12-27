@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use crate::storage::current_local_timestamp;
 use crate::updater::checksum::{
     GITHUB_CHECKSUM_FILE_URL, GITHUB_UPDATER_CHECKSUM_FILE_URL, ManifestHashComparison,
-    compute_file_sha256, parse_sha256_manifest, verify_file_sha256,
+    compute_file_sha256, hashes_match, parse_sha256_manifest, verify_file_sha256,
 };
 use crate::updater::http;
 use crate::updater::installer::{
@@ -41,6 +41,9 @@ pub struct UpdateConfig {
     pub parent_pid: Option<u32>,
     pub release_notes_dest: Option<PathBuf>,
     pub skip_relaunch: bool,
+    /// When `true`, downloads, extracts, and forcibly overwrites binaries even if hashes
+    /// already match, are missing, or disagree with the remote SHA-256 manifest.
+    pub force_replace: bool,
     pub release_api_url: String,
     pub checksum_url: String,
     pub updater_checksum_url: Option<String>,
@@ -55,6 +58,7 @@ impl UpdateConfig {
             parent_pid: None,
             release_notes_dest: None,
             skip_relaunch: false,
+            force_replace: false,
             release_api_url: LATEST_RELEASE_API_URL.to_owned(),
             checksum_url: GITHUB_CHECKSUM_FILE_URL.to_owned(),
             updater_checksum_url: Some(GITHUB_UPDATER_CHECKSUM_FILE_URL.to_owned()),
@@ -353,11 +357,12 @@ pub fn run_update_workflow(
 
     log.info("============================================================");
     log.info(&format!(
-        "oxidepadupdater started (current_version={}, install_dir='{}', target_exe='{}', parent_pid={:?})",
+        "oxidepadupdater started (current_version={}, install_dir='{}', target_exe='{}', parent_pid={:?}, force_replace={})",
         config.current_version,
         install_dir.display(),
         config.exe_name,
-        config.parent_pid
+        config.parent_pid,
+        config.force_replace
     ));
 
     let result = execute_update_steps(&install_dir, config, source, &mut log);
@@ -393,51 +398,73 @@ fn execute_update_steps(
     );
 
     // Step 1: Fetch official SHA-256 manifest(s) and compare against installed binary hashes.
+    if config.force_replace {
+        log.warn(
+            "FORCE REPLACE MODE ENABLED: SHA-256 manifest errors or mismatches will be logged as warnings instead of aborting.",
+        );
+    }
     log.info(&format!(
         "Step 1/8: Fetching official SHA-256 manifest from {} and comparing local hashes...",
         config.checksum_url
     ));
-    let comparison = compare_local_hashes_against_manifest(
-        install_dir,
-        &config.exe_name,
-        &config.checksum_url,
-        config.updater_checksum_url.as_deref(),
-        &user_agent,
-        source,
-        Some(log),
-    )?;
+    let (expected_exe_hash, mut expected_updater_hash, manifest_version) =
+        match compare_local_hashes_against_manifest(
+            install_dir,
+            &config.exe_name,
+            &config.checksum_url,
+            config.updater_checksum_url.as_deref(),
+            &user_agent,
+            source,
+            Some(log),
+        ) {
+            Ok(comparison) => {
+                log.info(&format!(
+                    "{} SHA-256 — installed: {}, manifest: {}",
+                    config.exe_name,
+                    comparison.local_exe_hash.as_deref().unwrap_or("<missing>"),
+                    comparison.expected_exe_hash
+                ));
+                if let (Some(local_upd), Some(expected_upd)) = (
+                    comparison.local_updater_hash.as_deref(),
+                    comparison.expected_updater_hash.as_deref(),
+                ) {
+                    log.info(&format!(
+                        "{UPDATER_EXE_NAME} SHA-256 — installed: {local_upd}, manifest: {expected_upd}"
+                    ));
+                }
 
-    log.info(&format!(
-        "{} SHA-256 — installed: {}, manifest: {}",
-        config.exe_name,
-        comparison.local_exe_hash.as_deref().unwrap_or("<missing>"),
-        comparison.expected_exe_hash
-    ));
-    if let (Some(local_upd), Some(expected_upd)) = (
-        comparison.local_updater_hash.as_deref(),
-        comparison.expected_updater_hash.as_deref(),
-    ) {
-        log.info(&format!(
-            "{UPDATER_EXE_NAME} SHA-256 — installed: {local_upd}, manifest: {expected_upd}"
-        ));
-    }
+                if !comparison.update_needed() && !config.force_replace {
+                    return Ok(UpdateRunOutcome::Skipped {
+                        reason: format!(
+                            "already up to date (installed binary hashes match manifest: {} = {})",
+                            config.exe_name, comparison.expected_exe_hash
+                        ),
+                    });
+                }
+                if !comparison.update_needed() && config.force_replace {
+                    log.warn(
+                        "Installed binary hashes already match manifest, continuing anyway because --force-replace is enabled.",
+                    );
+                }
 
-    if !comparison.update_needed() {
-        return Ok(UpdateRunOutcome::Skipped {
-            reason: format!(
-                "already up to date (installed binary hashes match manifest: {} = {})",
-                config.exe_name, comparison.expected_exe_hash
-            ),
-        });
-    }
-
-    let expected_exe_hash = comparison.expected_exe_hash;
-    let mut expected_updater_hash = comparison.expected_updater_hash;
-    let manifest_version = comparison.manifest_version;
+                (
+                    Some(comparison.expected_exe_hash),
+                    comparison.expected_updater_hash,
+                    comparison.manifest_version,
+                )
+            }
+            Err(err) if config.force_replace => {
+                log.warn(&format!(
+                    "Could not fetch or parse remote SHA-256 manifest ({err:#}); continuing without manifest because --force-replace is enabled."
+                ));
+                (None, None, None)
+            }
+            Err(err) => return Err(err),
+        };
 
     // Step 2: Fetch latest release metadata from GitHub to locate the release archive.
     log.info(&format!(
-        "Step 2/8: Hash differs from manifest; fetching latest release package metadata from {}",
+        "Step 2/8: Fetching latest release package metadata from {}",
         config.release_api_url
     ));
     let release_json = source
@@ -480,20 +507,28 @@ fn execute_update_steps(
                 _ => checksum_ver.eq_ignore_ascii_case(&update_info.latest_version),
             };
         if !same_version {
-            bail!(
-                "version mismatch between GitHub release (v{}) and oxidepad.exe.sha256 (v{})",
-                update_info.latest_version,
-                checksum_ver
-            );
+            if config.force_replace {
+                log.warn(&format!(
+                    "Version mismatch between GitHub release (v{}) and oxidepad.exe.sha256 (v{}); continuing because --force-replace is enabled.",
+                    update_info.latest_version, checksum_ver
+                ));
+            } else {
+                bail!(
+                    "version mismatch between GitHub release (v{}) and oxidepad.exe.sha256 (v{})",
+                    update_info.latest_version,
+                    checksum_ver
+                );
+            }
+        } else if let Some(expected) = expected_exe_hash.as_deref() {
+            log.info(&format!(
+                "Checksum manifest verified for version v{checksum_ver} ({} SHA-256: {expected})",
+                config.exe_name
+            ));
         }
+    } else if let Some(expected) = expected_exe_hash.as_deref() {
         log.info(&format!(
-            "Checksum manifest verified for version v{checksum_ver} ({} SHA-256: {})",
-            config.exe_name, expected_exe_hash
-        ));
-    } else {
-        log.info(&format!(
-            "Checksum manifest loaded ({} SHA-256: {})",
-            config.exe_name, expected_exe_hash
+            "Checksum manifest loaded ({} SHA-256: {expected})",
+            config.exe_name
         ));
     }
 
@@ -545,29 +580,49 @@ fn execute_update_steps(
         "Step 4/8: Pre-verifying SHA-256 hash of staged '{}' before touching install folder...",
         staged_exe.display()
     ));
-    let (staged_exe_ok, staged_exe_hash) = match verify_file_sha256(&staged_exe, &expected_exe_hash)
-    {
-        Ok(res) => res,
-        Err(err) => {
-            cleanup_staging_dir(&staging_dir, log);
-            return Err(err).context("failed to hash staged executable");
+    if let Some(expected_exe) = expected_exe_hash.as_deref() {
+        let (staged_exe_ok, staged_exe_hash) = match verify_file_sha256(&staged_exe, expected_exe) {
+            Ok(res) => res,
+            Err(err) => {
+                cleanup_staging_dir(&staging_dir, log);
+                return Err(err).context("failed to hash staged executable");
+            }
+        };
+        log.info(&format!(
+            "Staged {} SHA-256 — expected: {}, actual: {}",
+            config.exe_name, expected_exe, staged_exe_hash
+        ));
+        if !staged_exe_ok {
+            if config.force_replace {
+                log.warn(&format!(
+                    "SHA-256 mismatch for staged '{}' (expected {}, got {}); continuing because --force-replace is enabled.",
+                    config.exe_name, expected_exe, staged_exe_hash
+                ));
+            } else {
+                log.error(
+                    "SHA-256 verification FAILED in staging! Aborting update without modifying the existing installation.",
+                );
+                cleanup_staging_dir(&staging_dir, log);
+                bail!(
+                    "SHA-256 mismatch for '{}' (expected {}, got {}); existing installation left untouched",
+                    config.exe_name,
+                    expected_exe,
+                    staged_exe_hash
+                );
+            }
         }
-    };
-    log.info(&format!(
-        "Staged {} SHA-256 — expected: {}, actual: {}",
-        config.exe_name, expected_exe_hash, staged_exe_hash
-    ));
-    if !staged_exe_ok {
-        log.error(
-            "SHA-256 verification FAILED in staging! Aborting update without modifying the existing installation.",
-        );
-        cleanup_staging_dir(&staging_dir, log);
-        bail!(
-            "SHA-256 mismatch for '{}' (expected {}, got {}); existing installation left untouched",
-            config.exe_name,
-            expected_exe_hash,
-            staged_exe_hash
-        );
+    } else {
+        let staged_exe_hash = match compute_file_sha256(&staged_exe) {
+            Ok(hash) => hash,
+            Err(err) => {
+                cleanup_staging_dir(&staging_dir, log);
+                return Err(err).context("failed to hash staged executable");
+            }
+        };
+        log.warn(&format!(
+            "No expected SHA-256 manifest for '{}'; staged binary SHA-256 is {}. Proceeding because --force-replace is enabled.",
+            config.exe_name, staged_exe_hash
+        ));
     }
 
     let mut files_to_install = extracted.relative_files.clone();
@@ -588,13 +643,13 @@ fn execute_update_steps(
                     }
                     Err(err) => {
                         log.warn(&format!(
-                            "Could not parse {UPDATER_EXE_NAME}.sha256 ({err}); skipping updater binary replacement."
+                            "Could not parse {UPDATER_EXE_NAME}.sha256 ({err})."
                         ));
                     }
                 },
                 Err(err) => {
                     log.warn(&format!(
-                        "Could not fetch {UPDATER_EXE_NAME}.sha256 ({err}); skipping updater binary replacement."
+                        "Could not fetch {UPDATER_EXE_NAME}.sha256 ({err})."
                     ));
                 }
             }
@@ -611,14 +666,31 @@ fn execute_update_steps(
                 "Staged {UPDATER_EXE_NAME} SHA-256 — expected: {expected_upd}, actual: {actual_upd}"
             ));
             if !upd_ok {
-                log.error(&format!(
-                    "SHA-256 verification FAILED for staged {UPDATER_EXE_NAME}! Aborting update."
-                ));
-                cleanup_staging_dir(&staging_dir, log);
-                bail!(
-                    "SHA-256 mismatch for '{UPDATER_EXE_NAME}' (expected {expected_upd}, got {actual_upd}); existing installation left untouched"
-                );
+                if config.force_replace {
+                    log.warn(&format!(
+                        "SHA-256 mismatch for staged '{UPDATER_EXE_NAME}' (expected {expected_upd}, got {actual_upd}); continuing because --force-replace is enabled."
+                    ));
+                } else {
+                    log.error(&format!(
+                        "SHA-256 verification FAILED for staged {UPDATER_EXE_NAME}! Aborting update."
+                    ));
+                    cleanup_staging_dir(&staging_dir, log);
+                    bail!(
+                        "SHA-256 mismatch for '{UPDATER_EXE_NAME}' (expected {expected_upd}, got {actual_upd}); existing installation left untouched"
+                    );
+                }
             }
+        } else if config.force_replace {
+            let actual_upd = match compute_file_sha256(&staged_updater) {
+                Ok(hash) => hash,
+                Err(err) => {
+                    cleanup_staging_dir(&staging_dir, log);
+                    return Err(err).context("failed to hash staged updater executable");
+                }
+            };
+            log.warn(&format!(
+                "No SHA-256 checksum available for {UPDATER_EXE_NAME} (staged SHA-256: {actual_upd}); force-replacing anyway because --force-replace is enabled."
+            ));
         } else {
             log.warn(&format!(
                 "No SHA-256 checksum available for {UPDATER_EXE_NAME}; skipping unauthenticated updater binary replacement."
@@ -632,7 +704,11 @@ fn execute_update_steps(
             });
         }
     }
-    log.info("Pre-install staging SHA-256 verification PASSED.");
+    if config.force_replace {
+        log.warn("Pre-install staging check completed in FORCE REPLACE mode.");
+    } else {
+        log.info("Pre-install staging SHA-256 verification PASSED.");
+    }
 
     // Step 5: Terminate running main app instances in `install_dir`.
     let target_exe = install_dir.join(&config.exe_name);
@@ -646,7 +722,7 @@ fn execute_update_steps(
     let backup_exe = install_dir.join(format!("{}.bak", config.exe_name));
     let backup_dir = staging_dir.join("rollback_backups");
     log.info(&format!(
-        "Step 6/8: Backing up existing executable to '{}' and installing verified files...",
+        "Step 6/8: Backing up existing executable to '{}' and installing extracted files...",
         backup_exe.display()
     ));
     let had_backup = match backup_existing_executable(&target_exe, &backup_exe, log) {
@@ -668,6 +744,7 @@ fn execute_update_steps(
         install_dir,
         &config.exe_name,
         &backup_dir,
+        config.force_replace,
         &mut journal,
         log,
     ) {
@@ -687,8 +764,8 @@ fn execute_update_steps(
         "Step 7/8: Verifying SHA-256 hash of installed '{}'",
         target_exe.display()
     ));
-    let (hash_matches, actual_hash) = match verify_file_sha256(&target_exe, &expected_exe_hash) {
-        Ok(res) => res,
+    let actual_hash = match compute_file_sha256(&target_exe) {
+        Ok(hash) => hash,
         Err(err) => {
             log.error(&format!("Failed to hash replaced binary: {err:#}"));
             journal.rollback_all(log);
@@ -700,28 +777,44 @@ fn execute_update_steps(
         }
     };
 
-    log.info(&format!(
-        "Installed SHA-256 comparison — expected: {}, actual: {}",
-        expected_exe_hash, actual_hash
-    ));
+    if let Some(expected_exe) = expected_exe_hash.as_deref() {
+        let hash_matches = hashes_match(&actual_hash, expected_exe);
+        log.info(&format!(
+            "Installed SHA-256 comparison — expected: {}, actual: {}",
+            expected_exe, actual_hash
+        ));
 
-    if !hash_matches {
-        log.error(
-            "Post-install SHA-256 verification FAILED! Rolling back all modified files...",
-        );
-        journal.rollback_all(log);
-        cleanup_staging_dir(&staging_dir, log);
-        if !config.skip_relaunch && target_exe.is_file() {
-            relaunch_main_app(&target_exe, install_dir, log);
+        if !hash_matches {
+            if config.force_replace {
+                log.warn(&format!(
+                    "Post-install SHA-256 differs from manifest (expected {}, actual {}); keeping replaced files because --force-replace is enabled.",
+                    expected_exe, actual_hash
+                ));
+            } else {
+                log.error(
+                    "Post-install SHA-256 verification FAILED! Rolling back all modified files...",
+                );
+                journal.rollback_all(log);
+                cleanup_staging_dir(&staging_dir, log);
+                if !config.skip_relaunch && target_exe.is_file() {
+                    relaunch_main_app(&target_exe, install_dir, log);
+                }
+                bail!(
+                    "SHA-256 mismatch for '{}' after install (expected {}, got {}); previous files were restored",
+                    config.exe_name,
+                    expected_exe,
+                    actual_hash
+                );
+            }
+        } else {
+            log.info("SHA-256 verification PASSED.");
         }
-        bail!(
-            "SHA-256 mismatch for '{}' after install (expected {}, got {}); previous files were restored",
-            config.exe_name,
-            expected_exe_hash,
-            actual_hash
-        );
+    } else {
+        log.warn(&format!(
+            "Installed '{}' SHA-256 is {} (manifest unavailable; force-replace completed).",
+            config.exe_name, actual_hash
+        ));
     }
-    log.info("SHA-256 verification PASSED.");
 
     // Deliver formatted release notes so the relaunched app opens the "New Updates" tab.
     if let Some(notes_dest) = config.release_notes_dest.as_deref() {
@@ -936,12 +1029,14 @@ fn copy_file_with_retries(src: &Path, dst: &Path) -> Result<()> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_extracted_files(
     payload_root: &Path,
     relative_files: &[PathBuf],
     install_dir: &Path,
     main_exe_name: &str,
     backup_dir: &Path,
+    force_replace: bool,
     journal: &mut RollbackJournal,
     log: &mut UpdateLogger,
 ) -> Result<()> {
@@ -1026,7 +1121,27 @@ fn install_extracted_files(
             }
         }
 
-        copy_file_with_retries(&src_path, &dst_path)?;
+        if let Err(copy_err) = copy_file_with_retries(&src_path, &dst_path) {
+            if force_replace && dst_path.exists() {
+                let mut displaced_os = dst_path.as_os_str().to_os_string();
+                displaced_os.push(".old");
+                let displaced_path = PathBuf::from(displaced_os);
+                let _ = fs::remove_file(&displaced_path);
+                if fs::rename(&dst_path, &displaced_path).is_ok() {
+                    log.warn(&format!(
+                        "Moved locked target '{}' aside to '{}' for force replacement.",
+                        dst_path.display(),
+                        displaced_path.display()
+                    ));
+                    journal.record_replaced(dst_path.clone(), displaced_path);
+                    copy_file_with_retries(&src_path, &dst_path)?;
+                } else {
+                    return Err(copy_err);
+                }
+            } else {
+                return Err(copy_err);
+            }
+        }
         log.info(&format!("Installed '{}'", rel_path.display()));
     }
 

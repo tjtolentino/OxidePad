@@ -131,6 +131,7 @@ pub struct OxideWorkspace {
     pending_reload_conflicts: ReloadConflictQueue,
     update_prompt: Option<UpdatePromptState>,
     show_update_logs: bool,
+    confirm_force_replace: bool,
     update_log_lines: Vec<String>,
     update_log_start_offset: u64,
     update_log_scroll: ScrollHandle,
@@ -455,6 +456,7 @@ impl OxideWorkspace {
             pending_reload_conflicts: ReloadConflictQueue::default(),
             update_prompt: None,
             show_update_logs: false,
+            confirm_force_replace: false,
             update_log_lines: Vec::new(),
             update_log_start_offset: 0,
             update_log_scroll: ScrollHandle::new(),
@@ -2686,6 +2688,7 @@ impl OxideWorkspace {
         if self.update_prompt.is_some() {
             self.update_prompt = None;
             self.show_update_logs = false;
+            self.confirm_force_replace = false;
             self.update_log_lines.clear();
             if self.pending_close_doc_id.is_none() && !self.pending_reload_conflicts.is_empty() {
                 self.activate_front_reload_conflict_tab(cx);
@@ -2837,7 +2840,45 @@ impl OxideWorkspace {
         .detach();
     }
 
+    pub fn request_force_replace_update(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.update_prompt, Some(UpdatePromptState::Failed { .. })) {
+            return;
+        }
+        // Synchronously read the latest update.log tail so the confirmation warning can
+        // specifically call out any SHA-256 hash mismatch recorded by the failed run.
+        if let Some(log_path) = resolve_updater_log_path() {
+            let current = read_updater_log_tail(&log_path, self.update_log_start_offset);
+            self.update_log_lines = if current.is_empty() && self.update_log_start_offset > 0 {
+                read_updater_log_tail(&log_path, 0)
+            } else {
+                current
+            };
+        }
+        self.confirm_force_replace = true;
+        cx.notify();
+    }
+
+    pub fn cancel_force_replace_update(&mut self, cx: &mut Context<Self>) {
+        if self.confirm_force_replace {
+            self.confirm_force_replace = false;
+            cx.notify();
+        }
+    }
+
     pub fn confirm_install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_update_install(false, window, cx);
+    }
+
+    pub fn confirm_force_replace_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_update_install(true, window, cx);
+    }
+
+    fn start_update_install(
+        &mut self,
+        force_replace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let info = match self.update_prompt.as_ref() {
             Some(UpdatePromptState::Available(info))
             | Some(UpdatePromptState::Failed { info, .. }) => info.clone(),
@@ -2845,6 +2886,7 @@ impl OxideWorkspace {
         };
 
         self.show_update_logs = false;
+        self.confirm_force_replace = false;
         self.update_log_lines.clear();
         self.update_log_start_offset = resolve_updater_log_path()
             .and_then(|path| std::fs::metadata(path).ok())
@@ -2854,14 +2896,29 @@ impl OxideWorkspace {
         // Persist open tabs and scratch recovery buffers before handing off to oxidepadupdater.exe.
         self.run_autosave_pass(false, cx);
         let notes_dest = self.session_store.pending_update_notes_path();
-        match crate::updater::launch_external_updater(APP_VERSION, Some(notes_dest.as_path())) {
+        match crate::updater::launch_external_updater_with_options(
+            APP_VERSION,
+            Some(notes_dest.as_path()),
+            force_replace,
+        ) {
             Ok(mut child) => {
-                self.update_prompt = Some(UpdatePromptState::Installing(info.clone()));
-                self.set_status_notice(format!(
-                    "Updating to v{} via {}...",
-                    info.latest_version,
-                    crate::updater::UPDATER_EXE_NAME
-                ));
+                self.update_prompt = Some(UpdatePromptState::Installing {
+                    info: info.clone(),
+                    force_replace,
+                });
+                self.set_status_notice(if force_replace {
+                    format!(
+                        "Force replacing to v{} via {}...",
+                        info.latest_version,
+                        crate::updater::UPDATER_EXE_NAME
+                    )
+                } else {
+                    format!(
+                        "Updating to v{} via {}...",
+                        info.latest_version,
+                        crate::updater::UPDATER_EXE_NAME
+                    )
+                });
                 cx.notify();
 
                 // Monitor the updater process so if it aborts before closing OxidePad (e.g.
@@ -2902,6 +2959,65 @@ impl OxideWorkspace {
                         });
                         ws.set_status_notice("Update failed");
                         cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) if force_replace => {
+                // If `oxidepadupdater.exe` is missing or cannot spawn, fall back to in-process
+                // extraction and force-replacement using the same verified ZIP extractor.
+                self.update_prompt = Some(UpdatePromptState::Installing {
+                    info: info.clone(),
+                    force_replace: true,
+                });
+                self.set_status_notice(format!(
+                    "Force replacing to v{} directly...",
+                    info.latest_version
+                ));
+                cx.notify();
+
+                let notes_path = notes_dest.clone();
+                let spawn_err = err.to_string();
+                cx.spawn_in(window, async move |weak_ws, cx| {
+                    let in_proc_result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let (install_dir, exe_name) =
+                                crate::updater::resolve_current_install_target()?;
+                            let mut cfg = crate::updater::UpdateConfig::new(
+                                install_dir,
+                                APP_VERSION.to_owned(),
+                            );
+                            cfg.exe_name = exe_name;
+                            cfg.release_notes_dest = Some(notes_path);
+                            cfg.force_replace = true;
+                            let source = crate::updater::GitHubUpdateSource;
+                            crate::updater::run_update_workflow(&cfg, &source)
+                        })
+                        .await;
+
+                    let _ = weak_ws.update_in(cx, |ws, _window, cx| match in_proc_result {
+                        Ok(crate::updater::UpdateRunOutcome::Updated { .. }) => {
+                            cx.quit();
+                        }
+                        Ok(crate::updater::UpdateRunOutcome::Skipped { reason }) => {
+                            ws.update_prompt = Some(UpdatePromptState::Failed {
+                                info,
+                                error: format!(
+                                    "Force replace skipped ({reason}; launcher error: {spawn_err})"
+                                ),
+                            });
+                            ws.set_status_notice("Update failed");
+                            cx.notify();
+                        }
+                        Err(run_err) => {
+                            ws.update_prompt = Some(UpdatePromptState::Failed {
+                                info,
+                                error: format!("{run_err:#}"),
+                            });
+                            ws.set_status_notice("Update failed");
+                            cx.notify();
+                        }
                     });
                 })
                 .detach();
@@ -4121,6 +4237,7 @@ impl Render for OxideWorkspace {
                     UpdateModalProps {
                         state,
                         show_logs: self.show_update_logs,
+                        confirm_force_replace: self.confirm_force_replace,
                         log_lines: &self.update_log_lines,
                         log_scroll_handle: &self.update_log_scroll,
                         palette,

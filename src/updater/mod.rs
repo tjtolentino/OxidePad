@@ -18,7 +18,8 @@ pub use checksum::{
 pub use http::resolve_redirect_url;
 pub use installer::{
     cleanup_old_updater_binary, is_safe_archive_entry_path, launch_external_updater,
-    resolve_current_install_target, validate_update_zip, verify_dir_writable,
+    launch_external_updater_with_options, resolve_current_install_target, validate_update_zip,
+    verify_dir_writable,
 };
 pub use runner::{
     DEFAULT_MAIN_EXE_NAME, GitHubUpdateSource, MAX_LIVE_LOG_LINES, MAX_LIVE_LOG_TAIL_BYTES,
