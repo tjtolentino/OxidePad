@@ -9,15 +9,16 @@ use oxidepad::editor::Document;
 use oxidepad::storage::{AppSettings, SessionStore};
 use oxidepad::syntax::SyntaxRegistry;
 use oxidepad::updater::{
-    GITHUB_CHECKSUM_FILE_URL, GITHUB_UPDATER_CHECKSUM_FILE_URL, LATEST_RELEASE_API_URL,
-    MAX_LIVE_LOG_LINES, MAX_LIVE_LOG_TAIL_BYTES, UPDATER_EXE_NAME, UPDATER_LOG_FILE_NAME,
-    UPDATER_OLD_EXE_NAME, UpdateCheckOutcome, UpdateConfig, UpdateLogger, UpdateRunOutcome,
-    UpdateSource, check_for_update_with_source, compute_file_sha256, evaluate_release_update,
-    extract_update_zip, format_multi_sha256_manifest, format_release_notes_tab,
-    format_sha256_manifest, is_allowed_release_entry_path, is_newer_version,
-    is_safe_archive_entry_path, parse_release_update, parse_sha256_manifest, parse_version,
-    read_updater_log_tail, resolve_redirect_url, run_update_workflow, validate_https_github_url,
-    validate_update_zip, verify_dir_writable, verify_file_sha256,
+    BinaryHashStatus, GITHUB_CHECKSUM_FILE_URL, GITHUB_UPDATER_CHECKSUM_FILE_URL,
+    LATEST_RELEASE_API_URL, MAX_LIVE_LOG_LINES, MAX_LIVE_LOG_TAIL_BYTES, UPDATER_EXE_NAME,
+    UPDATER_LOG_FILE_NAME, UPDATER_OLD_EXE_NAME, UpdateCheckOutcome, UpdateConfig, UpdateLogger,
+    UpdateRunOutcome, UpdateSource, check_for_update_with_source, compute_file_sha256,
+    evaluate_release_update, extract_update_zip, format_multi_sha256_manifest,
+    format_release_notes_tab, format_sha256_manifest, is_allowed_release_entry_path,
+    is_newer_version, is_safe_archive_entry_path, parse_release_update, parse_sha256_manifest,
+    parse_version, read_updater_log_tail, resolve_redirect_url, run_update_workflow,
+    validate_https_github_url, validate_update_zip, verify_dir_writable, verify_file_sha256,
+    verify_installed_hashes_with_source,
 };
 
 /// Minimal IEEE CRC-32 for building valid uncompressed (STORE) ZIP archives in tests
@@ -1441,5 +1442,124 @@ fn force_replace_overwrites_binaries_despite_hash_mismatch_while_preserving_zip_
     assert_eq!(
         fs::read(install_dir.join("oxidepad.exe")).unwrap(),
         newer_exe
+    );
+}
+
+#[test]
+fn verify_installed_hashes_reports_verified_mismatch_missing_and_unavailable_states() {
+    struct HashVerifyMockSource {
+        exe_manifest: String,
+        updater_manifest: Option<String>,
+    }
+
+    impl UpdateSource for HashVerifyMockSource {
+        fn fetch_release_json(&self, _url: &str, _user_agent: &str) -> anyhow::Result<Vec<u8>> {
+            anyhow::bail!("release API should not be called during hash verification")
+        }
+
+        fn fetch_checksum_text(&self, url: &str, _user_agent: &str) -> anyhow::Result<String> {
+            if url.ends_with("oxidepadupdater.exe.sha256") {
+                self.updater_manifest
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("404"))
+            } else {
+                Ok(self.exe_manifest.clone())
+            }
+        }
+
+        fn download_zip(
+            &self,
+            _url: &str,
+            _user_agent: &str,
+            _dest_path: &Path,
+        ) -> anyhow::Result<u64> {
+            anyhow::bail!("download_zip should not be called during hash verification")
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let install_dir = dir.path().join("install");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::write(install_dir.join("oxidepad.exe"), b"exe-bytes").unwrap();
+    fs::write(install_dir.join(UPDATER_EXE_NAME), b"updater-bytes").unwrap();
+
+    let exe_hash = compute_file_sha256(&install_dir.join("oxidepad.exe")).unwrap();
+    let updater_hash = compute_file_sha256(&install_dir.join(UPDATER_EXE_NAME)).unwrap();
+
+    // 1. Both binaries match their manifests -> All Verified.
+    let ok_source = HashVerifyMockSource {
+        exe_manifest: exe_hash.clone(),
+        updater_manifest: Some(updater_hash.clone()),
+    };
+    let report = verify_installed_hashes_with_source(
+        &install_dir,
+        "oxidepad.exe",
+        "26.12.27",
+        GITHUB_CHECKSUM_FILE_URL,
+        Some(GITHUB_UPDATER_CHECKSUM_FILE_URL),
+        &ok_source,
+    )
+    .expect("verification should succeed");
+    assert!(report.all_verified());
+    assert!(!report.has_mismatch());
+    assert_eq!(report.binaries.len(), 2);
+    assert_eq!(report.binaries[0].status, BinaryHashStatus::Verified);
+    assert_eq!(report.binaries[1].status, BinaryHashStatus::Verified);
+
+    // 2. Updater hash mismatch -> Mismatch Detected.
+    let mismatch_source = HashVerifyMockSource {
+        exe_manifest: exe_hash.clone(),
+        updater_manifest: Some("0".repeat(64)),
+    };
+    let mismatch_report = verify_installed_hashes_with_source(
+        &install_dir,
+        "oxidepad.exe",
+        "26.12.27",
+        GITHUB_CHECKSUM_FILE_URL,
+        Some(GITHUB_UPDATER_CHECKSUM_FILE_URL),
+        &mismatch_source,
+    )
+    .unwrap();
+    assert!(!mismatch_report.all_verified());
+    assert!(mismatch_report.has_mismatch());
+    assert_eq!(mismatch_report.binaries[0].status, BinaryHashStatus::Verified);
+    assert_eq!(mismatch_report.binaries[1].status, BinaryHashStatus::Mismatch);
+
+    // 3. Updater manifest unavailable -> ManifestUnavailable.
+    let unavail_source = HashVerifyMockSource {
+        exe_manifest: exe_hash.clone(),
+        updater_manifest: None,
+    };
+    let unavail_report = verify_installed_hashes_with_source(
+        &install_dir,
+        "oxidepad.exe",
+        "26.12.27",
+        GITHUB_CHECKSUM_FILE_URL,
+        Some(GITHUB_UPDATER_CHECKSUM_FILE_URL),
+        &unavail_source,
+    )
+    .unwrap();
+    assert!(!unavail_report.all_verified());
+    assert!(!unavail_report.has_mismatch());
+    assert_eq!(
+        unavail_report.binaries[1].status,
+        BinaryHashStatus::ManifestUnavailable
+    );
+
+    // 4. Local oxidepadupdater.exe missing -> MissingLocal.
+    fs::remove_file(install_dir.join(UPDATER_EXE_NAME)).unwrap();
+    let missing_report = verify_installed_hashes_with_source(
+        &install_dir,
+        "oxidepad.exe",
+        "26.12.27",
+        GITHUB_CHECKSUM_FILE_URL,
+        Some(GITHUB_UPDATER_CHECKSUM_FILE_URL),
+        &ok_source,
+    )
+    .unwrap();
+    assert!(!missing_report.all_verified());
+    assert_eq!(
+        missing_report.binaries[1].status,
+        BinaryHashStatus::MissingLocal
     );
 }

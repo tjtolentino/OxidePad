@@ -567,16 +567,27 @@ fn build_help_menu_items(
     palette: ThemePalette,
     cx: &mut Context<OxideWorkspace>,
 ) -> Vec<AnyElement> {
-    let mut items = vec![menu_item(
-        "Check for Updates on Startup",
-        None,
-        Some(settings.check_updates_on_startup),
-        palette,
-        cx.listener(|ws, _, _window, cx| {
-            ws.close_menus(cx);
-            ws.toggle_check_updates_on_startup(cx);
-        }),
-    )];
+    let mut items = vec![
+        menu_item(
+            "Check for Updates on Startup",
+            None,
+            Some(settings.check_updates_on_startup),
+            palette,
+            cx.listener(|ws, _, _window, cx| {
+                ws.close_menus(cx);
+                ws.toggle_check_updates_on_startup(cx);
+            }),
+        ),
+        menu_item(
+            "Verify Hashes...",
+            None,
+            None,
+            palette,
+            cx.listener(|ws, _, _window, cx| {
+                ws.open_verify_hashes(cx);
+            }),
+        ),
+    ];
 
     #[cfg(target_os = "windows")]
     items.push(menu_item(

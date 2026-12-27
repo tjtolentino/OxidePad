@@ -17,7 +17,7 @@ use crate::actions::{
     SetDefaultFileHandler, SetTabsLeft, SetTabsRight, SetTabsTop, ShowAbout, ShowFind,
     ShowGoToLine, ShowReplace, ToggleAutoReloadChangedFiles, ToggleAutosave,
     ToggleCheckUpdatesOnStartup, ToggleLineNumbers, ToggleShowWhitespace, ToggleWordWrap,
-    UseSpacesIndentation, UseTabsIndentation, ZoomIn, ZoomOut, ZoomReset,
+    UseSpacesIndentation, UseTabsIndentation, VerifyHashes, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::editor::{
     Document, IndentStyle, MAX_INDENT_SPACES, MIN_INDENT_SPACES, is_default_untitled_title,
@@ -41,6 +41,7 @@ use crate::ui::context_menu::{
 };
 use crate::ui::editor_view::{EditorView, EditorViewEvent};
 use crate::ui::find_bar::{OverlayBarProps, OverlayMode, render_overlay_bar};
+use crate::ui::hash_verify_modal::{HashVerifyState, render_hash_verify_modal};
 use crate::ui::indent_popover::{
     IndentPopoverProps, parse_custom_indent_spaces, render_indent_popover,
 };
@@ -127,6 +128,8 @@ pub struct OxideWorkspace {
     show_indent_picker: bool,
     indent_input_error: Option<String>,
     show_about: bool,
+    hash_verify_state: Option<HashVerifyState>,
+    hash_verify_request_id: u64,
     pending_close_doc_id: Option<String>,
     pending_reload_conflicts: ReloadConflictQueue,
     update_prompt: Option<UpdatePromptState>,
@@ -452,6 +455,8 @@ impl OxideWorkspace {
             show_indent_picker: false,
             indent_input_error: None,
             show_about: false,
+            hash_verify_state: None,
+            hash_verify_request_id: 0,
             pending_close_doc_id: None,
             pending_reload_conflicts: ReloadConflictQueue::default(),
             update_prompt: None,
@@ -555,6 +560,7 @@ impl OxideWorkspace {
     /// Returns `true` when any blocking modal dialog is currently active.
     pub fn has_active_modal(&self) -> bool {
         self.show_about
+            || self.hash_verify_state.is_some()
             || self.pending_close_doc_id.is_some()
             || !self.pending_reload_conflicts.is_empty()
             || self.update_prompt.is_some()
@@ -2007,6 +2013,7 @@ impl OxideWorkspace {
 
     pub fn open_about(&mut self, cx: &mut Context<Self>) {
         self.close_menus(cx);
+        self.hash_verify_state = None;
         self.show_about = true;
         cx.notify();
     }
@@ -2017,6 +2024,116 @@ impl OxideWorkspace {
             self.focus_editor(window, cx);
             cx.notify();
         }
+    }
+
+    pub fn open_verify_hashes(&mut self, cx: &mut Context<Self>) {
+        self.close_menus(cx);
+        self.show_about = false;
+        self.hash_verify_request_id = self.hash_verify_request_id.wrapping_add(1);
+        let request_id = self.hash_verify_request_id;
+        self.hash_verify_state = Some(HashVerifyState::Checking);
+        self.set_status_notice("Verifying binary hashes...");
+        cx.notify();
+
+        cx.spawn(async move |weak_ws, cx| {
+            let verify_result = cx
+                .background_executor()
+                .spawn(async move { crate::updater::verify_installed_hashes(APP_VERSION) })
+                .await;
+
+            cx.update(|cx| {
+                let _ = weak_ws.update(cx, |ws, cx| {
+                    if ws.hash_verify_request_id != request_id || ws.hash_verify_state.is_none() {
+                        return;
+                    }
+                    match verify_result {
+                        Ok(report) => {
+                            if report.all_verified() {
+                                ws.set_status_notice("Binary hashes verified");
+                            } else if report.has_mismatch() {
+                                ws.set_status_notice("Binary hash mismatch detected");
+                            } else {
+                                ws.set_status_notice("Hash verification incomplete");
+                            }
+                            ws.hash_verify_state = Some(HashVerifyState::Completed(report));
+                        }
+                        Err(err) => {
+                            ws.set_status_notice("Hash verification failed");
+                            ws.hash_verify_state = Some(HashVerifyState::Failed(format!("{err:#}")));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub fn close_verify_hashes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hash_verify_state.is_some() {
+            self.hash_verify_state = None;
+            self.hash_verify_request_id = self.hash_verify_request_id.wrapping_add(1);
+            self.focus_editor(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn copy_hash_verify_report(&mut self, cx: &mut Context<Self>) {
+        if let Some(HashVerifyState::Completed(report)) = self.hash_verify_state.as_ref() {
+            let text = report.format_clipboard_report();
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.set_status_notice("Copied hash verification report to clipboard");
+            cx.notify();
+        }
+    }
+
+    pub fn trigger_update_check_from_hash_verify(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_verify_hashes(window, cx);
+        self.set_status_notice("Checking for updates...");
+        cx.notify();
+
+        cx.spawn(async move |weak_ws, cx| {
+            let check_result = cx
+                .background_executor()
+                .spawn(async move { crate::updater::check_for_update_detailed(APP_VERSION) })
+                .await;
+
+            cx.update(|cx| {
+                let _ = weak_ws.update(cx, |ws, cx| match check_result {
+                    Ok(UpdateCheckOutcome::UpdateAvailable(update_info)) => {
+                        ws.set_status_notice(format!(
+                            "Update v{} available",
+                            update_info.latest_version
+                        ));
+                        ws.update_prompt = Some(UpdatePromptState::Available(update_info));
+                        cx.notify();
+                    }
+                    Ok(UpdateCheckOutcome::UpToDate { latest_version }) => {
+                        ws.set_status_notice(format!("Up to date (v{latest_version})"));
+                        cx.notify();
+                    }
+                    Ok(UpdateCheckOutcome::MissingReleaseAsset { latest_version, .. }) => {
+                        ws.set_status_notice(format!(
+                            "Release v{latest_version} found on GitHub, but no .zip asset is attached"
+                        ));
+                        cx.notify();
+                    }
+                    Ok(UpdateCheckOutcome::Unavailable) => {
+                        ws.set_status_notice("No publishable release found on GitHub");
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        ws.set_status_notice(format!("Update check failed: {err}"));
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     pub fn save_active_tab(
@@ -3435,6 +3552,12 @@ impl OxideWorkspace {
             self.close_about(window, cx);
             return;
         }
+        if let Some(state) = self.hash_verify_state.as_ref() {
+            if !state.is_busy() {
+                self.close_verify_hashes(window, cx);
+            }
+            return;
+        }
         if self.open_menu.is_some()
             || self.open_submenu.is_some()
             || self.show_syntax_picker
@@ -3945,6 +4068,12 @@ impl Render for OxideWorkspace {
                 }
                 ws.toggle_check_updates_on_startup(cx);
             }))
+            .on_action(cx.listener(|ws, _: &VerifyHashes, _window, cx| {
+                if ws.has_active_modal() {
+                    return;
+                }
+                ws.open_verify_hashes(cx);
+            }))
             .on_action(cx.listener(|ws, _: &SetDefaultFileHandler, _window, cx| {
                 if ws.has_active_modal() {
                     return;
@@ -4216,6 +4345,9 @@ impl Render for OxideWorkspace {
             })
             .when(self.show_about, |root| {
                 root.child(render_about_modal(palette, cx))
+            })
+            .when_some(self.hash_verify_state.as_ref(), |root, state| {
+                root.child(render_hash_verify_modal(state, palette, cx))
             })
             .when_some(
                 pending_reload_conflict,

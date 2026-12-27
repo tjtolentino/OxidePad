@@ -444,6 +444,72 @@ impl ManifestHashComparison {
     }
 }
 
+/// Verification outcome for a single installed executable compared against its remote manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryHashStatus {
+    Verified,
+    Mismatch,
+    MissingLocal,
+    ManifestUnavailable,
+}
+
+impl BinaryHashStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "Verified",
+            Self::Mismatch => "Mismatch",
+            Self::MissingLocal => "Not Found",
+            Self::ManifestUnavailable => "Manifest Unavailable",
+        }
+    }
+}
+
+/// Detailed local vs. manifest SHA-256 comparison for one binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryHashResult {
+    pub filename: String,
+    pub local_sha256: Option<String>,
+    pub manifest_sha256: Option<String>,
+    pub status: BinaryHashStatus,
+}
+
+/// Complete hash verification summary for an OxidePad installation folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashVerificationReport {
+    pub install_dir: String,
+    pub binaries: Vec<BinaryHashResult>,
+}
+
+impl HashVerificationReport {
+    pub fn all_verified(&self) -> bool {
+        !self.binaries.is_empty()
+            && self
+                .binaries
+                .iter()
+                .all(|b| b.status == BinaryHashStatus::Verified)
+    }
+
+    pub fn has_mismatch(&self) -> bool {
+        self.binaries
+            .iter()
+            .any(|b| b.status == BinaryHashStatus::Mismatch)
+    }
+
+    pub fn format_clipboard_report(&self) -> String {
+        let mut out = format!("OxidePad Hash Verification\nInstall Folder: {}\n", self.install_dir);
+        for bin in &self.binaries {
+            out.push_str(&format!(
+                "\n{} [{}]\n  Local:    {}\n  Manifest: {}\n",
+                bin.filename,
+                bin.status.label(),
+                bin.local_sha256.as_deref().unwrap_or("<not found>"),
+                bin.manifest_sha256.as_deref().unwrap_or("<unavailable>"),
+            ));
+        }
+        out
+    }
+}
+
 /// Verifies `path`'s SHA-256 hash against `expected_hex`, returning `(is_match, actual_hex)`.
 pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(bool, String)> {
     let expected = normalize_sha256_hex(expected_hex)?;

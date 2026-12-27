@@ -27,6 +27,7 @@ actions!(
         ToggleAutosave,
         ToggleAutoReloadChangedFiles,
         ToggleCheckUpdatesOnStartup,
+        VerifyHashes,
         SetDefaultFileHandler,
         ReloadPlugins,
         ZoomIn,
