@@ -5,5 +5,5 @@
 - Use sqlite3 database in assets/memory.db as memory for AI efficiency.
 - Always update the version in the cargo.toml file to the current date in the format of "YY.MM.DD"
 - No need to run testing if changes made does not affect the app. (Example: documentations)
-- Terminate and cleanup any running scripts or sessions that seems to be taking to long or is stuck if tasks being worked on are confirmed and verified to be completed.
-- After all test are done and verified, run build-package.ps1 to compile and build a production release. Capture the SHA-256 hash of the latest executable and update the README.md and "oxidepad.exe.sha256" with the hash value and corresponding app version.
+- After all test are done and verified, confirm if they want to run `build-package.ps1` to compile and build a production release. Capture the SHA-256 hash of the latest executable and update the README.md and related hash checksum files for each binary with the hash value only.
+- Scan any running background tasks every minute to verify if it is still running or has completed but is just stuck waiting.

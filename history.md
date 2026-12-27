@@ -54,4 +54,4 @@
 - Added horizontal scrolling (shown only when text extends offscreen with Word Wrap off) and fixed off-screen typing/cursor visibility when Word Wrap is disabled.
 - Added a real-time **View Update Logs** option inside the Update Available dialog whenever an update fails.
 - Updated `oxidepad.exe.sha256` and `oxidepadupdater.exe.sha256` to store bare SHA-256 hashes, renamed the standalone updater to `oxidepadupdater.exe` (logging to `update.log`), and switched update detection to compare installed binary hashes against the manifests instead of version numbers.
-- Removed the `(OxidePad)` suffix from Windows default file-type labels (e.g., `Plain Text File`).
+- Removed the `(OxidePad)` suffix from Windows default file-type labels and renamed `Plain Text File` to `Text File`.

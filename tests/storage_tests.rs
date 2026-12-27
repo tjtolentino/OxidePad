@@ -787,6 +787,11 @@ fn windows_file_association_plan_sanitizes_inputs_assigns_plugin_icons_and_regis
     assert!(plan.extensions.iter().any(|e| e == ".rs"));
     assert!(plan.extensions.iter().any(|e| e == ".dsl"));
     assert_eq!(plan.extensions.iter().filter(|e| *e == ".rs").count(), 1);
+    assert!(plan.writes.iter().any(|w| {
+        w.subkey == r"Software\Classes\OxidePad.plain"
+            && w.value_name.is_none()
+            && w.value_data == "Text File"
+    }));
 
     let expected_user_default = format!(
         "\"{}\",0",
