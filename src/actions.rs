@@ -12,6 +12,8 @@ actions!(
         ReopenClosedTab,
         NextTab,
         PreviousTab,
+        MoveTabBackward,
+        MoveTabForward,
         CycleTabPosition,
         SetTabsTop,
         SetTabsLeft,

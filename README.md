@@ -7,7 +7,7 @@ OxidePad is a fast, minimal, GPU-accelerated tabbed notepad replacement built in
 ## Features
 
 - **GPU-Accelerated, Minimal UI**: Powered by Zed's GPUI framework for responsive rendering in a clean, distraction-free workspace.
-- **Flexible Tabbed Workspace**: Position tabs on the **Top**, **Left**, or **Right**, scroll overflowing tab bars via mouse wheel or arrow controls with a pinned `+` button and auto-scroll to the active tab, double-click empty tab-bar space to open a new tab, rename untitled scratch tabs inline (double-click, right-click, or `F2`), with recent-file history and closed-tab restoration.
+- **Flexible Tabbed Workspace**: Position tabs on the **Top**, **Left**, or **Right**, reorder tabs by drag-and-drop, right-click menu, or `Ctrl+Shift+PageUp`/`PageDown`, scroll overflowing tab bars via mouse wheel or arrow controls with a pinned `+` button and auto-scroll to the active tab, double-click empty tab-bar space to open a new tab, rename untitled scratch tabs inline (double-click, right-click, or `F2`), with recent-file history and closed-tab restoration.
 - **Smart Editing & Clickable Links**: Auto-closes `()`, `[]`, and `{}` pairs (with selection wrapping, smart skip-over, paired `Backspace`, and indented `Enter` expansion) and highlights web URLs so you can `Ctrl+Click` to open them in your default browser.
 - **Plugin-Driven Syntax Highlighting**: All language definitions live externally in `plugins\syntax\*.toml` (15 languages included), populate the Save / Save As file-type list and default extension automatically, and can be extended or hot-reloaded without recompiling.
 - **Plugin-Driven Color Themes**: Dark and light schemes load from `plugins\themes\*.toml` (includes Oxide Dark, Oxide Light, Nord, and Paper Light).
@@ -56,5 +56,5 @@ OxidePad is a fast, minimal, GPU-accelerated tabbed notepad replacement built in
 <!-- LATEST_SHA256_START -->
 - **Version:** `26.12.27`
 - **File:** `oxidepad.exe`
-- **SHA-256:** `F2796F6008D5B82A90D61AAF95167FF1675C4EDD55FAEAFAB616E2ABF9E58CA0`
+- **SHA-256:** `D247E9D1C779418E93C17184D7EEF463F6360CA8546B7755900B2F9A4D6808D6`
 <!-- LATEST_SHA256_END -->

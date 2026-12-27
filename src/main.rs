@@ -44,6 +44,8 @@ fn register_keybindings(cx: &mut App) {
         bind_mod!("shift-w", ReopenClosedTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new("ctrl-shift-pageup", MoveTabBackward, None),
+        KeyBinding::new("ctrl-shift-pagedown", MoveTabForward, None),
         bind_mod!("shift-l", CycleTheme, None),
         KeyBinding::new("alt-z", ToggleWordWrap, None),
         bind_mod!("=", ZoomIn, None),

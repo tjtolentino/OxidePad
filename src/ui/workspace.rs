@@ -4,17 +4,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, Context, Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px,
+    App, AppContext, Bounds, Context, Entity, ExternalPaths, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, point,
+    prelude::FluentBuilder, px,
 };
 
 use crate::actions::{
     ClearRecentFiles, CloseActiveTab, CycleTabPosition, CycleTheme, DismissOverlay, FindNextAction,
-    FindPreviousAction, NewTab, NextTab, OpenFile, PreviousTab, QuitApp, ReloadPlugins, RenameTab,
-    ReopenClosedTab, SaveFile, SaveFileAs, SetDefaultFileHandler, SetTabsLeft, SetTabsRight,
-    SetTabsTop, ShowAbout,
-    ShowFind, ShowGoToLine, ShowReplace, ToggleAutoReloadChangedFiles, ToggleAutosave,
+    FindPreviousAction, MoveTabBackward, MoveTabForward, NewTab, NextTab, OpenFile, PreviousTab,
+    QuitApp, ReloadPlugins, RenameTab, ReopenClosedTab, SaveFile, SaveFileAs,
+    SetDefaultFileHandler, SetTabsLeft, SetTabsRight, SetTabsTop, ShowAbout, ShowFind,
+    ShowGoToLine, ShowReplace, ToggleAutoReloadChangedFiles, ToggleAutosave,
     ToggleCheckUpdatesOnStartup, ToggleLineNumbers, ToggleWordWrap, UseSpacesIndentation,
     UseTabsIndentation, ZoomIn, ZoomOut, ZoomReset,
 };
@@ -32,7 +33,9 @@ use crate::syntax::{SyntaxInfo, SyntaxRegistry};
 use crate::theme::{ThemePalette, ThemeRegistry};
 use crate::ui::about_modal::{APP_VERSION, render_about_modal};
 use crate::ui::close_confirm_modal::render_close_confirm_modal;
-use crate::ui::context_menu::{render_editor_context_menu, render_tab_context_menu};
+use crate::ui::context_menu::{
+    TabContextMenuProps, render_editor_context_menu, render_tab_context_menu,
+};
 use crate::ui::editor_view::{EditorView, EditorViewEvent};
 use crate::ui::find_bar::{OverlayBarProps, OverlayMode, render_overlay_bar};
 use crate::ui::indent_popover::{
@@ -48,8 +51,9 @@ use crate::ui::reload_conflict_modal::{
 };
 use crate::ui::status_bar::{StatusSnapshot, render_status_bar};
 use crate::ui::tab_bar::{
-    TabScrollState, TabSummary, compute_horizontal_scroll_step, compute_vertical_scroll_step,
-    next_scroll_offset, render_horizontal_tabs, render_vertical_tabs,
+    DRAG_AUTOSCROLL_STEP_PX, TabBarProps, TabDragState, TabDropTarget, TabScrollState, TabSummary,
+    compute_horizontal_scroll_step, compute_vertical_scroll_step, insert_index_for_target,
+    next_scroll_offset, render_horizontal_tabs, render_vertical_tabs, target_index_after_removal,
 };
 use crate::ui::update_modal::{UpdatePromptState, render_update_modal};
 use crate::updater::UpdateCheckOutcome;
@@ -106,6 +110,7 @@ pub struct OxideWorkspace {
     rename_input: Entity<MiniTextInput>,
     indent_spaces_input: Entity<MiniTextInput>,
     renaming_tab_doc_id: Option<String>,
+    tab_drag_state: Option<TabDragState>,
     horizontal_tab_scroll: ScrollHandle,
     vertical_tab_scroll: ScrollHandle,
     horizontal_tab_scroll_state: TabScrollState,
@@ -417,6 +422,7 @@ impl OxideWorkspace {
             rename_input,
             indent_spaces_input,
             renaming_tab_doc_id: None,
+            tab_drag_state: None,
             horizontal_tab_scroll: ScrollHandle::new(),
             vertical_tab_scroll: ScrollHandle::new(),
             horizontal_tab_scroll_state: TabScrollState::default(),
@@ -1331,6 +1337,13 @@ impl OxideWorkspace {
             {
                 self.tab_context_menu = None;
             }
+            if self
+                .tab_drag_state
+                .as_ref()
+                .is_some_and(|drag| drag.dragged_doc_id == id)
+            {
+                self.tab_drag_state = None;
+            }
             self.external_change_notices.remove(&id);
             self.pending_reload_conflicts.remove_doc(&id);
             let _ = self.session_store.remove_tab_recovery_files(&id);
@@ -1377,15 +1390,182 @@ impl OxideWorkspace {
         self.run_recovery_flush(cx);
     }
 
-    fn scroll_active_tab_into_view(&self, cx: &App) {
-        let ed = self.editor.read(cx);
-        let active_index = ed.active_index;
-        match ed.settings.tab_position {
-            TabPosition::Top => self.horizontal_tab_scroll.scroll_to_item(active_index),
+    pub fn tab_count(&self, cx: &App) -> usize {
+        self.editor.read(cx).documents.len()
+    }
+
+    pub fn horizontal_tab_scroll_bounds(&self) -> Bounds<Pixels> {
+        self.horizontal_tab_scroll.bounds()
+    }
+
+    pub fn vertical_tab_scroll_bounds(&self) -> Bounds<Pixels> {
+        self.vertical_tab_scroll.bounds()
+    }
+
+    pub fn vertical_tab_scroll_offset_y(&self) -> f32 {
+        f32::from(self.vertical_tab_scroll.offset().y)
+    }
+
+    pub fn set_tab_drag_target(
+        &mut self,
+        doc_id: &str,
+        target: TabDropTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let next = TabDragState {
+            dragged_doc_id: doc_id.to_owned(),
+            target: Some(target),
+        };
+        if self.tab_drag_state.as_ref() != Some(&next) {
+            self.tab_drag_state = Some(next);
+            cx.notify();
+        }
+    }
+
+    pub fn clear_tab_drag_target(&mut self, doc_id: &str, cx: &mut Context<Self>) {
+        let next = TabDragState {
+            dragged_doc_id: doc_id.to_owned(),
+            target: None,
+        };
+        if self.tab_drag_state.as_ref() != Some(&next) {
+            self.tab_drag_state = Some(next);
+            cx.notify();
+        }
+    }
+
+    pub fn nudge_horizontal_tab_scroll(&mut self, direction: i8, cx: &mut Context<Self>) {
+        let current_x = f32::from(self.horizontal_tab_scroll.offset().x);
+        let max_x = f32::from(self.horizontal_tab_scroll.max_offset().x);
+        if max_x <= 0.0 {
+            return;
+        }
+        let next_x = next_scroll_offset(current_x, max_x, direction, DRAG_AUTOSCROLL_STEP_PX);
+        if (next_x - current_x).abs() > 0.1 {
+            self.horizontal_tab_scroll
+                .set_offset(point(px(next_x), px(0.0)));
+            self.horizontal_tab_scroll_state = self
+                .horizontal_tab_scroll_state
+                .with_live_edges(next_x, max_x);
+            cx.notify();
+        }
+    }
+
+    pub fn nudge_vertical_tab_scroll(&mut self, direction: i8, cx: &mut Context<Self>) {
+        let current_y = f32::from(self.vertical_tab_scroll.offset().y);
+        let max_y = f32::from(self.vertical_tab_scroll.max_offset().y);
+        if max_y <= 0.0 {
+            return;
+        }
+        let next_y = next_scroll_offset(current_y, max_y, direction, DRAG_AUTOSCROLL_STEP_PX);
+        if (next_y - current_y).abs() > 0.1 {
+            self.vertical_tab_scroll
+                .set_offset(point(px(0.0), px(next_y)));
+            self.vertical_tab_scroll_state = self
+                .vertical_tab_scroll_state
+                .with_live_edges(next_y, max_y);
+            cx.notify();
+        }
+    }
+
+    /// Completes an active drag-and-drop reorder using the last valid tab drop target.
+    pub fn finish_tab_drag_drop(
+        &mut self,
+        dragged_doc_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.tab_drag_state.take();
+        if self.has_active_modal() {
+            cx.notify();
+            return;
+        }
+        let Some(target) = state
+            .filter(|s| s.dragged_doc_id == dragged_doc_id)
+            .and_then(|s| s.target)
+        else {
+            cx.notify();
+            return;
+        };
+
+        let destination = {
+            let ed = self.editor.read(cx);
+            let tab_count = ed.documents.len();
+            ed.documents
+                .iter()
+                .position(|d| d.id == dragged_doc_id)
+                .and_then(|from_index| {
+                    let insert_index = insert_index_for_target(target, tab_count);
+                    target_index_after_removal(from_index, insert_index, tab_count)
+                        .map(|to_index| (from_index, to_index))
+                })
+        };
+
+        if let Some((from_index, to_index)) = destination {
+            self.reorder_tab(from_index, to_index, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Moves the tab at `index` backward (`delta < 0`) or forward (`delta > 0`) by `delta` slots.
+    pub fn move_tab_by_offset(
+        &mut self,
+        index: usize,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_active_modal() || delta == 0 {
+            return;
+        }
+        let tab_count = self.tab_count(cx);
+        if tab_count <= 1 || index >= tab_count {
+            return;
+        }
+        let target = index as isize + delta;
+        if target < 0 || (target as usize) >= tab_count {
+            return;
+        }
+        self.reorder_tab(index, target as usize, window, cx);
+    }
+
+    fn reorder_tab(
+        &mut self,
+        from_index: usize,
+        to_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_rename_tab(window, cx);
+        self.tab_drag_state = None;
+        let moved = self.editor.update(cx, |ed, cx| {
+            let changed =
+                reorder_slice_tracking_active(&mut ed.documents, &mut ed.active_index, from_index, to_index);
+            if changed {
+                cx.notify();
+            }
+            changed
+        });
+        if moved {
+            self.scroll_tab_into_view(to_index, cx);
+            self.focus_editor(window, cx);
+            self.run_recovery_flush(cx);
+            cx.notify();
+        }
+    }
+
+    fn scroll_tab_into_view(&self, index: usize, cx: &App) {
+        match self.editor.read(cx).settings.tab_position {
+            TabPosition::Top => self.horizontal_tab_scroll.scroll_to_item(index),
             TabPosition::Left | TabPosition::Right => {
-                self.vertical_tab_scroll.scroll_to_item(active_index);
+                self.vertical_tab_scroll.scroll_to_item(index);
             }
         }
+    }
+
+    fn scroll_active_tab_into_view(&self, cx: &App) {
+        let active_index = self.editor.read(cx).active_index;
+        self.scroll_tab_into_view(active_index, cx);
     }
 
     pub fn scroll_horizontal_tabs(&mut self, direction: i8, cx: &mut Context<Self>) {
@@ -1961,6 +2141,7 @@ impl OxideWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.tab_drag_state = None;
         self.editor.update(cx, |ed, cx| {
             ed.settings.tab_position = position;
             cx.notify();
@@ -2835,6 +3016,11 @@ impl OxideWorkspace {
     }
 
     pub fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.stop_active_drag(window) || self.tab_drag_state.is_some() {
+            self.tab_drag_state = None;
+            cx.notify();
+            return;
+        }
         if self.update_prompt.is_some() {
             self.dismiss_update_prompt(window, cx);
             return;
@@ -3045,6 +3231,9 @@ impl Focusable for OxideWorkspace {
 
 impl Render for OxideWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_active_drag() && self.tab_drag_state.is_some() {
+            self.tab_drag_state = None;
+        }
         let viewport_size = window.viewport_size();
         let (
             settings,
@@ -3071,6 +3260,7 @@ impl Render for OxideWorkspace {
                 .enumerate()
                 .map(|(idx, d)| TabSummary {
                     index: idx,
+                    doc_id: d.id.clone(),
                     title: d.display_title(),
                     is_dirty: d.is_dirty(),
                     is_active: idx == ed.active_index,
@@ -3269,6 +3459,20 @@ impl Render for OxideWorkspace {
                 }
                 ws.cycle_tab(false, window, cx);
             }))
+            .on_action(cx.listener(|ws, _: &MoveTabBackward, window, cx| {
+                if ws.has_active_modal() {
+                    return;
+                }
+                let idx = ws.editor.read(cx).active_index;
+                ws.move_tab_by_offset(idx, -1, window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &MoveTabForward, window, cx| {
+                if ws.has_active_modal() {
+                    return;
+                }
+                let idx = ws.editor.read(cx).active_index;
+                ws.move_tab_by_offset(idx, 1, window, cx);
+            }))
             .on_action(cx.listener(|ws, _: &CycleTabPosition, window, cx| {
                 if ws.has_active_modal() {
                     return;
@@ -3432,11 +3636,14 @@ impl Render for OxideWorkspace {
             .child(render_menu_bar(self.open_menu, palette, cx))
             .when(tab_pos == TabPosition::Top, |root| {
                 root.child(render_horizontal_tabs(
-                    &tabs,
-                    renaming_tab,
-                    &self.horizontal_tab_scroll,
-                    horizontal_scroll_state,
-                    palette,
+                    TabBarProps {
+                        tabs: &tabs,
+                        renaming_tab,
+                        drag_state: self.tab_drag_state.as_ref(),
+                        scroll_handle: &self.horizontal_tab_scroll,
+                        scroll_state: horizontal_scroll_state,
+                        palette,
+                    },
                     cx,
                 ))
             })
@@ -3448,12 +3655,15 @@ impl Render for OxideWorkspace {
                     .overflow_hidden()
                     .when(tab_pos == TabPosition::Left, |body| {
                         body.child(render_vertical_tabs(
-                            &tabs,
-                            renaming_tab,
+                            TabBarProps {
+                                tabs: &tabs,
+                                renaming_tab,
+                                drag_state: self.tab_drag_state.as_ref(),
+                                scroll_handle: &self.vertical_tab_scroll,
+                                scroll_state: vertical_scroll_state,
+                                palette,
+                            },
                             TabPosition::Left,
-                            &self.vertical_tab_scroll,
-                            vertical_scroll_state,
-                            palette,
                             cx,
                         ))
                     })
@@ -3482,12 +3692,15 @@ impl Render for OxideWorkspace {
                     )
                     .when(tab_pos == TabPosition::Right, |body| {
                         body.child(render_vertical_tabs(
-                            &tabs,
-                            renaming_tab,
+                            TabBarProps {
+                                tabs: &tabs,
+                                renaming_tab,
+                                drag_state: self.tab_drag_state.as_ref(),
+                                scroll_handle: &self.vertical_tab_scroll,
+                                scroll_state: vertical_scroll_state,
+                                palette,
+                            },
                             TabPosition::Right,
-                            &self.vertical_tab_scroll,
-                            vertical_scroll_state,
-                            palette,
                             cx,
                         ))
                     }),
@@ -3568,11 +3781,15 @@ impl Render for OxideWorkspace {
             })
             .when_some(tab_context_menu_info, |root, (tab_idx, is_untitled, pos)| {
                 root.child(render_tab_context_menu(
-                    tab_idx,
-                    is_untitled,
-                    pos,
-                    viewport_size,
-                    palette,
+                    TabContextMenuProps {
+                        tab_index: tab_idx,
+                        tab_count: tabs.len(),
+                        tab_position: tab_pos,
+                        is_untitled,
+                        anchor_pos: pos,
+                        viewport_size,
+                        palette,
+                    },
                     cx,
                 ))
             })
@@ -3618,6 +3835,31 @@ impl Render for OxideWorkspace {
                 root.child(render_update_modal(state, palette, cx))
             })
     }
+}
+
+/// Reorders `items` by moving the element at `from_index` to `to_index` while updating
+/// `active_index` so it continues pointing to the same active element.
+fn reorder_slice_tracking_active<T>(
+    items: &mut Vec<T>,
+    active_index: &mut usize,
+    from_index: usize,
+    to_index: usize,
+) -> bool {
+    let len = items.len();
+    if len <= 1 || from_index >= len || to_index >= len || from_index == to_index {
+        return false;
+    }
+    let moved = items.remove(from_index);
+    items.insert(to_index, moved);
+
+    if *active_index == from_index {
+        *active_index = to_index;
+    } else if from_index < to_index && *active_index > from_index && *active_index <= to_index {
+        *active_index -= 1;
+    } else if from_index > to_index && *active_index >= to_index && *active_index < from_index {
+        *active_index += 1;
+    }
+    true
 }
 
 fn format_indent_notice(style: IndentStyle, spaces: usize) -> String {
@@ -3934,5 +4176,48 @@ mod tests {
             .expect("warmup thread should not panic");
         assert!(open_ok, "CLSID_FileOpenDialog COM prewarm should succeed");
         assert!(save_ok, "CLSID_FileSaveDialog COM prewarm should succeed");
+    }
+
+    #[test]
+    fn reorder_slice_tracking_active_preserves_active_tab_across_moves() {
+        // Move active tab forward: [A*, B, C, D] -> [B, C, A*, D].
+        let mut items = vec!["A", "B", "C", "D"];
+        let mut active = 0;
+        assert!(reorder_slice_tracking_active(&mut items, &mut active, 0, 2));
+        assert_eq!(items, vec!["B", "C", "A", "D"]);
+        assert_eq!(active, 2);
+        assert_eq!(items[active], "A");
+
+        // Move active tab backward: [B, C, A*, D] -> [A*, B, C, D].
+        assert!(reorder_slice_tracking_active(&mut items, &mut active, 2, 0));
+        assert_eq!(items, vec!["A", "B", "C", "D"]);
+        assert_eq!(active, 0);
+        assert_eq!(items[active], "A");
+
+        // Move inactive tab from before active to after active: [A, B*, C, D] -> [B*, C, A, D].
+        active = 1;
+        assert!(reorder_slice_tracking_active(&mut items, &mut active, 0, 2));
+        assert_eq!(items, vec!["B", "C", "A", "D"]);
+        assert_eq!(active, 0);
+        assert_eq!(items[active], "B");
+
+        // Move inactive tab from after active to before active: [B*, C, A, D] -> [D, B*, C, A].
+        assert!(reorder_slice_tracking_active(&mut items, &mut active, 3, 0));
+        assert_eq!(items, vec!["D", "B", "C", "A"]);
+        assert_eq!(active, 1);
+        assert_eq!(items[active], "B");
+
+        // Move inactive tab strictly after active: [D, B*, C, A] -> [D, B*, A, C].
+        assert!(reorder_slice_tracking_active(&mut items, &mut active, 3, 2));
+        assert_eq!(items, vec!["D", "B", "A", "C"]);
+        assert_eq!(active, 1);
+        assert_eq!(items[active], "B");
+
+        // No-op and out-of-bounds calls leave items and active untouched.
+        assert!(!reorder_slice_tracking_active(&mut items, &mut active, 1, 1));
+        assert!(!reorder_slice_tracking_active(&mut items, &mut active, 0, 9));
+        assert!(!reorder_slice_tracking_active(&mut items, &mut active, 9, 0));
+        assert_eq!(items, vec!["D", "B", "A", "C"]);
+        assert_eq!(active, 1);
     }
 }

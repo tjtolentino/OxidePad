@@ -3,6 +3,7 @@ use gpui::{
     Point, SharedString, Size, Styled, div, px,
 };
 
+use crate::storage::TabPosition;
 use crate::theme::ThemePalette;
 use crate::ui::workspace::OxideWorkspace;
 
@@ -183,21 +184,43 @@ pub fn render_editor_context_menu(
         .children(items)
 }
 
+pub struct TabContextMenuProps {
+    pub tab_index: usize,
+    pub tab_count: usize,
+    pub tab_position: TabPosition,
+    pub is_untitled: bool,
+    pub anchor_pos: Point<Pixels>,
+    pub viewport_size: Size<Pixels>,
+    pub palette: ThemePalette,
+}
+
 pub fn render_tab_context_menu(
-    tab_index: usize,
-    is_untitled: bool,
-    anchor_pos: Point<Pixels>,
-    viewport_size: Size<Pixels>,
-    palette: ThemePalette,
+    props: TabContextMenuProps,
     cx: &mut Context<OxideWorkspace>,
 ) -> impl IntoElement {
-    const TAB_MENU_WIDTH: f32 = 188.0;
-    const TAB_MENU_ESTIMATED_HEIGHT: f32 = 76.0;
+    let TabContextMenuProps {
+        tab_index,
+        tab_count,
+        tab_position,
+        is_untitled,
+        anchor_pos,
+        viewport_size,
+        palette,
+    } = props;
+    const TAB_MENU_WIDTH: f32 = 236.0;
+    const TAB_MENU_ESTIMATED_HEIGHT: f32 = 148.0;
 
     let max_x = (f32::from(viewport_size.width) - TAB_MENU_WIDTH - 8.0).max(6.0);
     let max_y = (f32::from(viewport_size.height) - TAB_MENU_ESTIMATED_HEIGHT - 8.0).max(34.0);
     let left_px = px(f32::from(anchor_pos.x).clamp(6.0, max_x));
     let top_px = px(f32::from(anchor_pos.y).clamp(34.0, max_y));
+
+    let (move_prev_label, move_next_label) = match tab_position {
+        TabPosition::Top => ("Move Tab Left", "Move Tab Right"),
+        TabPosition::Left | TabPosition::Right => ("Move Tab Up", "Move Tab Down"),
+    };
+    let can_move_prev = tab_index > 0;
+    let can_move_next = tab_index + 1 < tab_count;
 
     let items: Vec<AnyElement> = vec![
         ctx_item(
@@ -210,6 +233,28 @@ pub fn render_tab_context_menu(
                 ws.begin_rename_tab(tab_index, window, cx);
             }),
         ),
+        ctx_separator(palette),
+        ctx_item(
+            move_prev_label,
+            Some("Ctrl+Shift+PgUp"),
+            can_move_prev,
+            palette,
+            cx.listener(move |ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.move_tab_by_offset(tab_index, -1, window, cx);
+            }),
+        ),
+        ctx_item(
+            move_next_label,
+            Some("Ctrl+Shift+PgDn"),
+            can_move_next,
+            palette,
+            cx.listener(move |ws, _, window, cx| {
+                ws.close_menus(cx);
+                ws.move_tab_by_offset(tab_index, 1, window, cx);
+            }),
+        ),
+        ctx_separator(palette),
         ctx_item(
             "Close Tab",
             None,

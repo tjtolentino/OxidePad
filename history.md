@@ -48,4 +48,5 @@
 ## 2026-12-27
 
 - Opening files from Explorer now reuses an existing open OxidePad window instead of launching a new one.
+- Added tab reordering via drag-and-drop, right-click menu, and keyboard shortcuts in both horizontal and vertical layouts.
 - Cleanup history.md
