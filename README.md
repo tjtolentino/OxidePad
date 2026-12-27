@@ -54,7 +54,7 @@ OxidePad is a fast, minimal, GPU-accelerated tabbed notepad replacement built in
 ### Latest Release Checksum
 
 <!-- LATEST_SHA256_START -->
-- **Version:** `26.12.27`
+- **Version:** `26.12.28`
 - **File:** `oxidepad.exe`
-- **SHA-256:** `9FC4D19F1C7CB80958F185E8B6DC1F3F36D2EEF71F042F6EC0D1B2AC6B6FF2C4`
+- **SHA-256:** `15540263BD0B6F77376FDC70F4E9BE564224EDD227A82F74C2F33DC43B3332B5`
 <!-- LATEST_SHA256_END -->

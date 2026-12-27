@@ -8,12 +8,14 @@ use oxidepad::storage::{
     MAX_STATUS_LOG_ENTRIES, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, RecentFilesRef, SessionStore,
     StarToggleOutcome, StartupAction, StatusLog, TabPosition, WINDOWS_CAPABILITIES_SUBKEY,
     WINDOWS_GENERIC_PROG_ID, WINDOWS_REGISTERED_APP_NAME, build_windows_association_plan,
-    coordinate_startup, current_local_timestamp, file_fingerprint, format_unix_timestamp_utc,
-    inspect_external_file_change, is_recent_file_starred, is_status_log_path,
-    normalize_startup_untitled, read_regular_file_with_fingerprint, record_recent_file,
-    resolve_cli_paths, resolve_icon_location_for_group, sanitize_display_name, sanitize_extension,
+    coordinate_startup, current_local_date, current_local_timestamp, file_fingerprint,
+    format_unix_timestamp_utc, inspect_external_file_change, is_recent_file_starred,
+    is_status_log_path, is_valid_calendar_date, normalize_startup_untitled,
+    read_regular_file_with_fingerprint, record_recent_file, resolve_cli_paths,
+    resolve_icon_location_for_group, sanitize_display_name, sanitize_extension,
     sanitize_icon_stem, sanitize_prog_id_suffix, sanitize_recent_file_list,
-    strip_status_log_documents, toggle_starred_recent_file, validate_and_decode_request,
+    should_run_startup_update_check, strip_status_log_documents, toggle_starred_recent_file,
+    validate_and_decode_request,
 };
 use oxidepad::syntax::{SyntaxFileTypeGroup, SyntaxRegistry};
 
@@ -1587,6 +1589,105 @@ fn zoom_percent_and_show_whitespace_persist_and_sanitize_cleanly() {
     };
     high.sanitize();
     assert_eq!(high.zoom_percent, MAX_ZOOM_PERCENT);
+}
+
+#[test]
+fn startup_update_check_date_validation_and_daily_throttle() {
+    let today = current_local_date();
+    assert!(
+        is_valid_calendar_date(&today),
+        "current_local_date should produce valid YYYY-MM-DD: {today}"
+    );
+
+    // Valid dates including leap years.
+    assert!(is_valid_calendar_date("2026-12-28"));
+    assert!(is_valid_calendar_date("2024-02-29"));
+    assert!(is_valid_calendar_date("2000-02-29"));
+
+    // Invalid dates and malformed formats.
+    assert!(!is_valid_calendar_date("2026-02-29"));
+    assert!(!is_valid_calendar_date("2100-02-29"));
+    assert!(!is_valid_calendar_date("2026-13-01"));
+    assert!(!is_valid_calendar_date("2026-00-10"));
+    assert!(!is_valid_calendar_date("2026-04-31"));
+    assert!(!is_valid_calendar_date("2026-12-00"));
+    assert!(!is_valid_calendar_date("1969-12-31"));
+    assert!(!is_valid_calendar_date("2026/12/28"));
+    assert!(!is_valid_calendar_date("2026-12-28 00:00:00"));
+    assert!(!is_valid_calendar_date(""));
+
+    // Daily startup eligibility rules.
+    assert!(should_run_startup_update_check(None, "2026-12-28"));
+    assert!(should_run_startup_update_check(
+        Some("2026-12-27"),
+        "2026-12-28"
+    ));
+    assert!(!should_run_startup_update_check(
+        Some("2026-12-28"),
+        "2026-12-28"
+    ));
+    // Clock rollback or corrupt stored date recovers cleanly by running a check.
+    assert!(should_run_startup_update_check(
+        Some("2027-01-01"),
+        "2026-12-28"
+    ));
+    assert!(should_run_startup_update_check(
+        Some("not-a-date"),
+        "2026-12-28"
+    ));
+}
+
+#[test]
+fn last_update_check_date_persists_sanitizes_and_inherits_to_secondary_windows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_root = dir.path().join("app_data");
+    let primary = SessionStore::acquire_instance_slot(app_root.clone()).expect("primary lock");
+
+    let settings = AppSettings {
+        last_update_check_date: Some("2026-12-28".to_owned()),
+        ..AppSettings::default()
+    };
+    let mut docs = vec![Document::new_untitled("tab-1", 1)];
+    primary
+        .perform_autosave(&settings, &mut docs, 0, 2, &[])
+        .expect("autosave primary session");
+
+    let reg = SyntaxRegistry::new_plain_only();
+    let (manifest, _) = primary.load_session(&reg).expect("reload primary session");
+    assert_eq!(
+        manifest.settings.last_update_check_date.as_deref(),
+        Some("2026-12-28")
+    );
+
+    // Secondary window inherits last_update_check_date so it skips duplicate startup checks.
+    let secondary = SessionStore::acquire_instance_slot(app_root).expect("secondary lock");
+    let inherited = secondary
+        .load_session_with_report(&reg)
+        .expect("secondary should inherit settings");
+    assert_eq!(
+        inherited.manifest.settings.last_update_check_date.as_deref(),
+        Some("2026-12-28")
+    );
+
+    // Invalid stored dates sanitize back to None, and legacy JSON without the field defaults to None.
+    let mut bad = AppSettings {
+        last_update_check_date: Some("2026-02-30".to_owned()),
+        ..AppSettings::default()
+    };
+    bad.sanitize();
+    assert_eq!(bad.last_update_check_date, None);
+
+    let legacy_json = r#"{
+        "theme_id": "oxide-dark",
+        "word_wrap": false,
+        "show_line_numbers": true,
+        "font_size": 14.0,
+        "autosave_enabled": true,
+        "autosave_interval_secs": 3
+    }"#;
+    let parsed: AppSettings = serde_json::from_str(legacy_json).expect("legacy settings parse");
+    assert_eq!(parsed.last_update_check_date, None);
+    assert!(parsed.check_updates_on_startup);
 }
 
 

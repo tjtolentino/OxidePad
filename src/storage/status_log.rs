@@ -261,3 +261,53 @@ pub fn format_unix_timestamp_utc(unix_secs: u64) -> String {
 
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
 }
+
+/// Returns the current local calendar date formatted as `YYYY-MM-DD`.
+pub fn current_local_date() -> String {
+    current_local_timestamp().chars().take(10).collect()
+}
+
+/// Validates an ASCII `YYYY-MM-DD` calendar date, including Gregorian leap years.
+pub fn is_valid_calendar_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let Ok(year) = value[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = value[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = value[8..10].parse::<u32>() else {
+        return false;
+    };
+    if year < 1970 || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100))
+                || year.is_multiple_of(400);
+            if is_leap { 29 } else { 28 }
+        }
+        _ => return false,
+    };
+    day <= max_day
+}
+
+/// Returns `true` when the once-per-day startup update check has not yet succeeded on `today`.
+///
+/// Comparing `last != today` (instead of `today > last`) ensures a system clock rollback
+/// recovers cleanly rather than blocking startup checks indefinitely.
+pub fn should_run_startup_update_check(last_checked_date: Option<&str>, today: &str) -> bool {
+    if !is_valid_calendar_date(today) {
+        return true;
+    }
+    match last_checked_date.filter(|date| is_valid_calendar_date(date)) {
+        Some(last) => last != today,
+        None => true,
+    }
+}

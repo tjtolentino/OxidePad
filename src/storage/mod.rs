@@ -29,6 +29,7 @@ pub use single_instance::{
     resolve_cli_paths, validate_and_decode_request,
 };
 pub use status_log::{
-    MAX_STATUS_LOG_ENTRIES, STATUS_LOG_FILENAME, StatusLog, current_local_timestamp,
-    format_unix_timestamp_utc,
+    MAX_STATUS_LOG_ENTRIES, STATUS_LOG_FILENAME, StatusLog, current_local_date,
+    current_local_timestamp, format_unix_timestamp_utc, is_valid_calendar_date,
+    should_run_startup_update_check,
 };

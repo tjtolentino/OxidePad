@@ -114,6 +114,8 @@ pub struct AppSettings {
     pub autosave_interval_secs: u64,
     #[serde(default = "default_check_updates_on_startup")]
     pub check_updates_on_startup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update_check_date: Option<String>,
     #[serde(default = "default_auto_reload_changed_files")]
     pub auto_reload_changed_files: bool,
 }
@@ -133,6 +135,7 @@ impl Default for AppSettings {
             autosave_enabled: true,
             autosave_interval_secs: 3,
             check_updates_on_startup: true,
+            last_update_check_date: None,
             auto_reload_changed_files: true,
         }
     }
@@ -171,6 +174,13 @@ impl AppSettings {
         self.zoom_percent = self.clamped_zoom_percent();
         self.tab_spaces = self.clamped_tab_spaces();
         self.autosave_interval_secs = self.clamped_autosave_interval_secs();
+        if self
+            .last_update_check_date
+            .as_deref()
+            .is_some_and(|date| !crate::storage::is_valid_calendar_date(date))
+        {
+            self.last_update_check_date = None;
+        }
     }
 }
 

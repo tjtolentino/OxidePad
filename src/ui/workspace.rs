@@ -26,15 +26,15 @@ use crate::storage::{
     AppSettings, DEFAULT_ZOOM_PERCENT, ExternalFileChange, FileFingerprint,
     MAX_STARRED_RECENT_FILES, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, OpenRequestReceiver,
     RecentFilesRef, SessionStore, SingleInstanceHandle, StarToggleOutcome, StatusLog, TabPosition,
-    ZOOM_STEP_PERCENT, bring_current_process_window_to_foreground, file_fingerprint,
-    inspect_external_file_change, is_recent_file_starred, is_status_log_path,
+    ZOOM_STEP_PERCENT, bring_current_process_window_to_foreground, current_local_date,
+    file_fingerprint, inspect_external_file_change, is_recent_file_starred, is_status_log_path,
     normalize_startup_untitled, paths_match, read_regular_file_with_fingerprint,
-    record_recent_file, register_as_windows_default_handler, strip_status_log_documents,
-    toggle_starred_recent_file, write_file_atomic,
+    record_recent_file, register_as_windows_default_handler, should_run_startup_update_check,
+    strip_status_log_documents, toggle_starred_recent_file, write_file_atomic,
 };
 use crate::syntax::{SyntaxInfo, SyntaxRegistry};
 use crate::theme::{ThemePalette, ThemeRegistry};
-use crate::ui::about_modal::{APP_VERSION, render_about_modal};
+use crate::ui::about_modal::{APP_VERSION, AboutUpdateCheckState, render_about_modal};
 use crate::ui::close_confirm_modal::render_close_confirm_modal;
 use crate::ui::context_menu::{
     TabContextMenuProps, render_editor_context_menu, render_tab_context_menu,
@@ -128,6 +128,8 @@ pub struct OxideWorkspace {
     show_indent_picker: bool,
     indent_input_error: Option<String>,
     show_about: bool,
+    about_update_state: AboutUpdateCheckState,
+    about_update_check_request_id: u64,
     hash_verify_state: Option<HashVerifyState>,
     hash_verify_request_id: u64,
     pending_close_doc_id: Option<String>,
@@ -455,6 +457,8 @@ impl OxideWorkspace {
             show_indent_picker: false,
             indent_input_error: None,
             show_about: false,
+            about_update_state: AboutUpdateCheckState::Idle,
+            about_update_check_request_id: 0,
             hash_verify_state: None,
             hash_verify_request_id: 0,
             pending_close_doc_id: None,
@@ -644,6 +648,20 @@ impl OxideWorkspace {
         // Remove any leftover `oxidepadupdater.exe.old` renamed aside during a previous update.
         crate::updater::cleanup_old_updater_binary();
 
+        // Limit automatic startup update checks to at most once per local calendar day.
+        let today = current_local_date();
+        let already_checked_today = !should_run_startup_update_check(
+            self.editor
+                .read(cx)
+                .settings
+                .last_update_check_date
+                .as_deref(),
+            &today,
+        );
+        if already_checked_today {
+            return;
+        }
+
         cx.spawn(async move |weak_ws, cx| {
             let check_result = cx
                 .background_executor()
@@ -656,6 +674,14 @@ impl OxideWorkspace {
                     // the background request was still in flight.
                     if !ws.editor.read(cx).settings.check_updates_on_startup {
                         return;
+                    }
+                    // Record today's date only after a completed remote check so transient
+                    // offline/network failures can still retry on a later launch the same day.
+                    if check_result.is_ok() {
+                        ws.editor.update(cx, |ed, _| {
+                            ed.settings.last_update_check_date = Some(today.clone());
+                        });
+                        ws.schedule_recovery_flush(cx);
                     }
                     match check_result {
                         Ok(UpdateCheckOutcome::UpdateAvailable(update_info)) => {
@@ -1295,7 +1321,7 @@ impl OxideWorkspace {
             });
             self.scroll_active_tab_into_view(cx);
             self.close_menus(cx);
-            self.show_about = false;
+            self.dismiss_about_overlay();
             self.pending_close_doc_id = Some(doc_id);
             cx.notify();
             return;
@@ -1708,7 +1734,7 @@ impl OxideWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.close_menus(cx);
-        self.show_about = false;
+        self.dismiss_about_overlay();
 
         let mut opened_any = false;
         let mut skipped_dirs = 0usize;
@@ -1760,7 +1786,7 @@ impl OxideWorkspace {
     ) {
         self.commit_rename_tab(window, cx);
         self.close_menus(cx);
-        self.show_about = false;
+        self.dismiss_about_overlay();
 
         bring_current_process_window_to_foreground();
         window.activate_window();
@@ -2011,16 +2037,95 @@ impl OxideWorkspace {
         self.run_autosave_pass(true, cx);
     }
 
+    fn dismiss_about_overlay(&mut self) {
+        self.show_about = false;
+        self.about_update_state = AboutUpdateCheckState::Idle;
+        self.about_update_check_request_id = self.about_update_check_request_id.wrapping_add(1);
+    }
+
     pub fn open_about(&mut self, cx: &mut Context<Self>) {
         self.close_menus(cx);
         self.hash_verify_state = None;
         self.show_about = true;
+        self.start_about_update_check(cx);
+    }
+
+    /// Manually triggers a GitHub update check from Help -> About OxidePad.
+    ///
+    /// Unlike startup checks, this always runs regardless of `last_update_check_date` or
+    /// `check_updates_on_startup`, and intentionally does not modify `last_update_check_date`.
+    pub fn start_about_update_check(&mut self, cx: &mut Context<Self>) {
+        self.about_update_check_request_id = self.about_update_check_request_id.wrapping_add(1);
+        let request_id = self.about_update_check_request_id;
+        self.about_update_state = AboutUpdateCheckState::Checking;
+        self.set_status_notice("Checking for updates...");
         cx.notify();
+
+        cx.spawn(async move |weak_ws, cx| {
+            let check_result = cx
+                .background_executor()
+                .spawn(async move { crate::updater::check_for_update_detailed(APP_VERSION) })
+                .await;
+
+            cx.update(|cx| {
+                let _ = weak_ws.update(cx, |ws, cx| {
+                    if ws.about_update_check_request_id != request_id || !ws.show_about {
+                        return;
+                    }
+                    match check_result {
+                        Ok(UpdateCheckOutcome::UpdateAvailable(update_info)) => {
+                            let latest_version = update_info.latest_version.clone();
+                            ws.set_status_notice(format!("Update v{latest_version} available"));
+                            if matches!(ws.update_prompt, Some(UpdatePromptState::Installing { .. }))
+                            {
+                                ws.about_update_state =
+                                    AboutUpdateCheckState::UpdateAvailable { latest_version };
+                            } else {
+                                ws.dismiss_about_overlay();
+                                ws.update_prompt = Some(UpdatePromptState::Available(update_info));
+                            }
+                            cx.notify();
+                        }
+                        Ok(UpdateCheckOutcome::UpToDate { latest_version }) => {
+                            let msg = if latest_version == APP_VERSION {
+                                format!("Up to date (v{APP_VERSION})")
+                            } else {
+                                format!("Up to date (v{APP_VERSION}; latest: v{latest_version})")
+                            };
+                            ws.set_status_notice(msg);
+                            ws.about_update_state =
+                                AboutUpdateCheckState::UpToDate { latest_version };
+                            cx.notify();
+                        }
+                        Ok(UpdateCheckOutcome::MissingReleaseAsset { latest_version, .. }) => {
+                            ws.set_status_notice(format!(
+                                "Release v{latest_version} found on GitHub, but no .zip asset is attached"
+                            ));
+                            ws.about_update_state =
+                                AboutUpdateCheckState::MissingReleaseAsset { latest_version };
+                            cx.notify();
+                        }
+                        Ok(UpdateCheckOutcome::Unavailable) => {
+                            ws.set_status_notice("No publishable release found on GitHub");
+                            ws.about_update_state = AboutUpdateCheckState::Unavailable;
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            ws.set_status_notice(format!("Update check failed: {err}"));
+                            ws.about_update_state =
+                                AboutUpdateCheckState::Failed(err.to_string());
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     pub fn close_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.show_about {
-            self.show_about = false;
+            self.dismiss_about_overlay();
             self.focus_editor(window, cx);
             cx.notify();
         }
@@ -2028,7 +2133,7 @@ impl OxideWorkspace {
 
     pub fn open_verify_hashes(&mut self, cx: &mut Context<Self>) {
         self.close_menus(cx);
-        self.show_about = false;
+        self.dismiss_about_overlay();
         self.hash_verify_request_id = self.hash_verify_request_id.wrapping_add(1);
         let request_id = self.hash_verify_request_id;
         self.hash_verify_state = Some(HashVerifyState::Checking);
@@ -4344,7 +4449,7 @@ impl Render for OxideWorkspace {
                 ))
             })
             .when(self.show_about, |root| {
-                root.child(render_about_modal(palette, cx))
+                root.child(render_about_modal(&self.about_update_state, palette, cx))
             })
             .when_some(self.hash_verify_state.as_ref(), |root, state| {
                 root.child(render_hash_verify_modal(state, palette, cx))
