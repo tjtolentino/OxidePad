@@ -284,7 +284,7 @@ pub fn build_windows_association_plan(
         };
         let group_icon = resolve_icon_location_for_group(icon_stem, icon_dirs, &app_icon);
         let safe_display = sanitize_display_name(&group.display_name);
-        let label = format!("{safe_display} File (OxidePad)");
+        let label = format!("{safe_display} File");
         push_prog_id_writes(&mut writes, &prog_id, &label, &group_icon, &open_command);
         prog_ids.push(prog_id.clone());
 

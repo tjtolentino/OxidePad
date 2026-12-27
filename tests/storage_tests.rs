@@ -1211,7 +1211,7 @@ fn file_associations_harden_names_exe_paths_executable_extensions_and_prog_id_co
     assert!(plan.writes.iter().any(|w| {
         w.subkey == r"Software\Classes\OxidePad.c_sharp"
             && w.value_name.is_none()
-            && w.value_data == "C# File (OxidePad)"
+            && w.value_data == "C# File"
     }));
 }
 

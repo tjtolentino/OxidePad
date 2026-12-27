@@ -66,7 +66,7 @@ pub enum UpdateLogLevel {
     Info,
 }
 
-/// Classifies a line from `oxidepadupdater.log` for visual highlighting in the live log viewer.
+/// Classifies a line from `update.log` for visual highlighting in the live log viewer.
 pub fn classify_update_log_line(line: &str) -> UpdateLogLevel {
     if line.contains("[ERROR]") {
         UpdateLogLevel::Error

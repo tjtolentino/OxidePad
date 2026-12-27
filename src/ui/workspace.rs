@@ -2754,7 +2754,7 @@ impl OxideWorkspace {
         .detach();
     }
 
-    /// Streams `oxidepadupdater.log` in real time every 200ms off the UI thread while the
+    /// Streams `update.log` in real time every 200ms off the UI thread while the
     /// failed update modal's log viewer is expanded.
     fn start_update_log_watcher(&mut self, cx: &mut Context<Self>) {
         if self.update_log_watcher_active {

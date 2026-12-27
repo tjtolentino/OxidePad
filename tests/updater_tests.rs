@@ -748,7 +748,8 @@ fn update_workflow_verifies_hash_replaces_files_logs_and_cleans_up() {
     assert!(notes.contains("# OxidePad v26.12.25"));
     assert!(notes.contains("Standalone updater with SHA-256 verification"));
 
-    // oxidepadupdater.log recorded all steps including SHA-256 verification and cleanup.
+    // update.log recorded all steps including SHA-256 verification and cleanup.
+    assert_eq!(UPDATER_LOG_FILE_NAME, "update.log");
     let log_content = fs::read_to_string(install_dir.join(UPDATER_LOG_FILE_NAME)).unwrap();
     assert!(log_content.contains("Step 1/8"));
     assert!(log_content.contains("Step 7/8"));
@@ -821,7 +822,7 @@ fn update_workflow_aborts_before_modifying_install_dir_on_hash_mismatch() {
     assert!(!install_dir.join("oxidepad.exe.bak").exists());
     assert!(!notes_dest.exists());
 
-    // oxidepadupdater.log recorded the staging mismatch.
+    // update.log recorded the staging mismatch.
     let log_content = fs::read_to_string(install_dir.join(UPDATER_LOG_FILE_NAME)).unwrap();
     assert!(log_content.contains("SHA-256 verification FAILED in staging"));
 }

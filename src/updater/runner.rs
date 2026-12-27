@@ -24,10 +24,10 @@ use crate::updater::version::{
 use crate::updater::zip_extract::extract_update_zip;
 
 pub const UPDATER_EXE_NAME: &str = "oxidepadupdater.exe";
-pub const UPDATER_LOG_FILE_NAME: &str = "oxidepadupdater.log";
+pub const UPDATER_LOG_FILE_NAME: &str = "update.log";
 pub const UPDATER_OLD_EXE_NAME: &str = "oxidepadupdater.exe.old";
 pub const DEFAULT_MAIN_EXE_NAME: &str = "oxidepad.exe";
-/// Maximum trailing bytes read from `oxidepadupdater.log` for the live modal viewer.
+/// Maximum trailing bytes read from `update.log` for the live modal viewer.
 pub const MAX_LIVE_LOG_TAIL_BYTES: u64 = 64 * 1024;
 /// Maximum lines retained in the live update log viewer to keep UI rendering fast.
 pub const MAX_LIVE_LOG_LINES: usize = 250;
@@ -100,13 +100,13 @@ impl UpdateSource for GitHubUpdateSource {
     }
 }
 
-/// Append-only, immediately flushed logger that writes every update step to `oxidepadupdater.log`.
+/// Append-only, immediately flushed logger that writes every update step to `update.log`.
 pub struct UpdateLogger {
     path: PathBuf,
     file: Option<File>,
 }
 
-/// Maximum `oxidepadupdater.log` size (1 MiB) before rotating to `oxidepadupdater.log.1`.
+/// Maximum `update.log` size (1 MiB) before rotating to `update.log.1`.
 const MAX_UPDATER_LOG_BYTES: u64 = 1024 * 1024;
 
 impl UpdateLogger {
@@ -168,13 +168,13 @@ impl UpdateLogger {
     }
 }
 
-/// Resolves the path to `oxidepadupdater.log` in the current OxidePad installation folder.
+/// Resolves the path to `update.log` in the current OxidePad installation folder.
 pub fn resolve_updater_log_path() -> Option<PathBuf> {
     let (install_dir, _) = resolve_current_install_target().ok()?;
     Some(install_dir.join(UPDATER_LOG_FILE_NAME))
 }
 
-/// Reads the trailing lines of `oxidepadupdater.log` starting at `start_offset` (falling back
+/// Reads the trailing lines of `update.log` starting at `start_offset` (falling back
 /// to byte `0` if the file rotated/shrank), refusing symlinks and bounding reads to
 /// [`MAX_LIVE_LOG_TAIL_BYTES`] and [`MAX_LIVE_LOG_LINES`].
 pub fn read_updater_log_tail(log_path: &Path, start_offset: u64) -> Vec<String> {
