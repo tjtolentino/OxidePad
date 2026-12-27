@@ -53,3 +53,4 @@
 - Added editor zoom levels (`View → Zoom` and `Ctrl+Mouse Scroll`) and a `Show Hidden Characters` option for spaces, tabs, line endings, and invisible characters.
 - Added horizontal scrolling (shown only when text extends offscreen with Word Wrap off) and fixed off-screen typing/cursor visibility when Word Wrap is disabled.
 - Added a real-time **View Update Logs** option inside the Update Available dialog whenever an update fails.
+- Updated `oxidepad.exe.sha256` and release packaging so the checksum file only contains the hash for `oxidepad.exe`.

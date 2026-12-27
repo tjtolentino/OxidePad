@@ -235,17 +235,13 @@ function Write-ChecksumFile {
         [string]$Version,
 
         [Parameter(Mandatory)]
-        [string]$ExeSha256,
-
-        [Parameter(Mandatory)]
-        [string]$UpdaterSha256
+        [string]$ExeSha256
     )
 
     $content = @(
         "# OxidePad SHA-256 Checksum"
         "# Version: $Version"
         "$ExeSha256  oxidepad.exe"
-        "$UpdaterSha256  updateoxidepad.exe"
         ""
     ) -join "`n"
 
@@ -335,14 +331,14 @@ try {
     $zipDateStamp = $now.ToString("yyMMdd")
     $zipPath = New-ReleaseArchive -ReleaseBuildDir $releaseBuildDir -PluginsDir $pluginsDir -OutputDir $outputDir -DateStamp $zipDateStamp
 
-    # Step 5: Capture SHA-256 hashes of oxidepad.exe and updateoxidepad.exe and update README.md + oxidepad.exe.sha256.
+    # Step 5: Capture SHA-256 hashes of oxidepad.exe (and log updateoxidepad.exe) and update README.md + oxidepad.exe.sha256.
     # Clean up the newly created ZIP if checksum synchronization fails so no orphaned release artifact remains.
     $exePath = Join-Path -Path $releaseBuildDir -ChildPath "oxidepad.exe"
     $updaterExePath = Join-Path -Path $releaseBuildDir -ChildPath "updateoxidepad.exe"
     try {
         $exeSha256 = Update-ReadmeChecksum -ReadmePath $readmePath -ExePath $exePath -Version $appVersion
         $updaterSha256 = (Get-FileHash -LiteralPath $updaterExePath -Algorithm SHA256).Hash.ToUpperInvariant()
-        Write-ChecksumFile -ChecksumFilePath $checksumFilePath -Version $appVersion -ExeSha256 $exeSha256 -UpdaterSha256 $updaterSha256
+        Write-ChecksumFile -ChecksumFilePath $checksumFilePath -Version $appVersion -ExeSha256 $exeSha256
     }
     catch {
         if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
