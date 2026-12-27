@@ -633,7 +633,7 @@ impl OxideWorkspace {
             return;
         }
 
-        // Remove any leftover `updateoxidepad.exe.old` renamed aside during a previous update.
+        // Remove any leftover `oxidepadupdater.exe.old` renamed aside during a previous update.
         crate::updater::cleanup_old_updater_binary();
 
         cx.spawn(async move |weak_ws, cx| {
@@ -2754,7 +2754,7 @@ impl OxideWorkspace {
         .detach();
     }
 
-    /// Streams `UpdateOxidePad.log` in real time every 200ms off the UI thread while the
+    /// Streams `oxidepadupdater.log` in real time every 200ms off the UI thread while the
     /// failed update modal's log viewer is expanded.
     fn start_update_log_watcher(&mut self, cx: &mut Context<Self>) {
         if self.update_log_watcher_active {
@@ -2851,7 +2851,7 @@ impl OxideWorkspace {
             .map(|meta| meta.len())
             .unwrap_or(0);
 
-        // Persist open tabs and scratch recovery buffers before handing off to updateoxidepad.exe.
+        // Persist open tabs and scratch recovery buffers before handing off to oxidepadupdater.exe.
         self.run_autosave_pass(false, cx);
         let notes_dest = self.session_store.pending_update_notes_path();
         match crate::updater::launch_external_updater(APP_VERSION, Some(notes_dest.as_path())) {

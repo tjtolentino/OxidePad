@@ -10,10 +10,13 @@ use crate::updater::version::normalize_display_version;
 /// Raw GitHub URL pointing to the repository's `oxidepad.exe.sha256` verification file.
 pub const GITHUB_CHECKSUM_FILE_URL: &str =
     "https://raw.githubusercontent.com/tjtolentino/OxidePad/main/oxidepad.exe.sha256";
+/// Raw GitHub URL pointing to the repository's `oxidepadupdater.exe.sha256` verification file.
+pub const GITHUB_UPDATER_CHECKSUM_FILE_URL: &str =
+    "https://raw.githubusercontent.com/tjtolentino/OxidePad/main/oxidepadupdater.exe.sha256";
 
 /// Parsed metadata from `oxidepad.exe.sha256`.
 /// Supports both single-entry legacy manifests and multi-binary manifests
-/// (e.g. `oxidepad.exe` + `updateoxidepad.exe`).
+/// (e.g. `oxidepad.exe` + `oxidepadupdater.exe`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedChecksum {
     pub version: Option<String>,
@@ -34,6 +37,19 @@ impl ExpectedChecksum {
             return Some(exact.as_str());
         }
         if self.file_hashes.is_empty() && key == "oxidepad.exe" {
+            return Some(self.sha256.as_str());
+        }
+        None
+    }
+
+    /// Looks up the expected SHA-256 digest for `filename`, accepting an unnamed bare-hash
+    /// manifest for dedicated single-binary checksum files (e.g. `oxidepadupdater.exe.sha256`).
+    pub fn bare_or_named_hash_for(&self, filename: &str) -> Option<&str> {
+        let key = filename.trim().to_ascii_lowercase();
+        if let Some(exact) = self.file_hashes.get(&key) {
+            return Some(exact.as_str());
+        }
+        if self.file_hashes.is_empty() {
             return Some(self.sha256.as_str());
         }
         None
@@ -375,6 +391,56 @@ impl Sha256 {
         self.state[5] = self.state[5].wrapping_add(f);
         self.state[6] = self.state[6].wrapping_add(g);
         self.state[7] = self.state[7].wrapping_add(h);
+    }
+}
+
+/// Compares two SHA-256 hexadecimal digests after normalization using constant-time equality.
+/// Returns `false` if either input is not a valid 64-character hex digest.
+pub fn hashes_match(a: &str, b: &str) -> bool {
+    let Ok(norm_a) = normalize_sha256_hex(a) else {
+        return false;
+    };
+    let Ok(norm_b) = normalize_sha256_hex(b) else {
+        return false;
+    };
+    constant_time_ascii_eq(norm_a.as_bytes(), norm_b.as_bytes())
+}
+
+/// Result of comparing locally installed executable SHA-256 hashes against remote manifests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestHashComparison {
+    pub expected_exe_hash: String,
+    pub local_exe_hash: Option<String>,
+    pub expected_updater_hash: Option<String>,
+    pub local_updater_hash: Option<String>,
+    pub manifest_version: Option<String>,
+}
+
+impl ManifestHashComparison {
+    /// Returns `true` when the main executable is missing locally or its SHA-256 differs
+    /// from the remote manifest.
+    pub fn exe_differs(&self) -> bool {
+        match self.local_exe_hash.as_deref() {
+            Some(local) => !hashes_match(local, &self.expected_exe_hash),
+            None => true,
+        }
+    }
+
+    /// Returns `true` when the local updater binary exists and its SHA-256 differs from
+    /// its remote manifest hash.
+    pub fn updater_differs(&self) -> bool {
+        match (
+            self.local_updater_hash.as_deref(),
+            self.expected_updater_hash.as_deref(),
+        ) {
+            (Some(local), Some(expected)) => !hashes_match(local, expected),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when any tracked local executable differs from the remote manifest.
+    pub fn update_needed(&self) -> bool {
+        self.exe_differs() || self.updater_differs()
     }
 }
 

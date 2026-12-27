@@ -17,7 +17,7 @@ fn main() -> ExitCode {
     match parse_args_and_run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("UpdateOxidePad error: {err:#}");
+            eprintln!("oxidepadupdater error: {err:#}");
             ExitCode::from(1)
         }
     }
@@ -37,13 +37,13 @@ fn parse_args_and_run() -> Result<()> {
 }
 
 fn resolve_default_install_dir() -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("failed to resolve updateoxidepad.exe path")?;
+    let exe = std::env::current_exe().context("failed to resolve oxidepadupdater.exe path")?;
     let canonical = std::fs::canonicalize(&exe).unwrap_or(exe);
     let cleaned = strip_windows_verbatim_prefix(canonical);
     cleaned
         .parent()
         .map(Path::to_path_buf)
-        .context("could not determine UpdateOxidePad installation directory")
+        .context("could not determine oxidepadupdater.exe installation directory")
 }
 
 fn normalize_dir_for_compare(path: &Path) -> String {
@@ -201,7 +201,7 @@ where
             }
             "-h" | "--help" => {
                 println!(
-                    "UpdateOxidePad - Standalone OxidePad updater\n\
+                    "oxidepadupdater - Standalone OxidePad updater\n\
                      Options:\n\
                        --install-dir <DIR>         OxidePad installation folder (must match updater folder)\n\
                        --current-version <VER>     Currently installed OxidePad version\n\

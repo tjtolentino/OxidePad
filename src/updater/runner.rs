@@ -9,7 +9,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::storage::current_local_timestamp;
 use crate::updater::checksum::{
-    GITHUB_CHECKSUM_FILE_URL, parse_sha256_manifest, verify_file_sha256,
+    GITHUB_CHECKSUM_FILE_URL, GITHUB_UPDATER_CHECKSUM_FILE_URL, ManifestHashComparison,
+    compute_file_sha256, parse_sha256_manifest, verify_file_sha256,
 };
 use crate::updater::http;
 use crate::updater::installer::{
@@ -17,21 +18,21 @@ use crate::updater::installer::{
     verify_dir_writable,
 };
 use crate::updater::version::{
-    LATEST_RELEASE_API_URL, UpdateCheckOutcome, evaluate_release_update, format_release_notes_tab,
-    normalize_display_version, parse_version,
+    LATEST_RELEASE_API_URL, UpdateCheckOutcome, format_release_notes_tab,
+    normalize_display_version, parse_version, resolve_latest_release,
 };
 use crate::updater::zip_extract::extract_update_zip;
 
-pub const UPDATER_EXE_NAME: &str = "updateoxidepad.exe";
-pub const UPDATER_LOG_FILE_NAME: &str = "UpdateOxidePad.log";
-pub const UPDATER_OLD_EXE_NAME: &str = "updateoxidepad.exe.old";
+pub const UPDATER_EXE_NAME: &str = "oxidepadupdater.exe";
+pub const UPDATER_LOG_FILE_NAME: &str = "oxidepadupdater.log";
+pub const UPDATER_OLD_EXE_NAME: &str = "oxidepadupdater.exe.old";
 pub const DEFAULT_MAIN_EXE_NAME: &str = "oxidepad.exe";
-/// Maximum trailing bytes read from `UpdateOxidePad.log` for the live modal viewer.
+/// Maximum trailing bytes read from `oxidepadupdater.log` for the live modal viewer.
 pub const MAX_LIVE_LOG_TAIL_BYTES: u64 = 64 * 1024;
 /// Maximum lines retained in the live update log viewer to keep UI rendering fast.
 pub const MAX_LIVE_LOG_LINES: usize = 250;
 
-/// Configuration passed into the standalone `UpdateOxidePad` workflow.
+/// Configuration passed into the standalone `oxidepadupdater` workflow.
 #[derive(Debug, Clone)]
 pub struct UpdateConfig {
     pub install_dir: PathBuf,
@@ -42,6 +43,7 @@ pub struct UpdateConfig {
     pub skip_relaunch: bool,
     pub release_api_url: String,
     pub checksum_url: String,
+    pub updater_checksum_url: Option<String>,
 }
 
 impl UpdateConfig {
@@ -55,6 +57,7 @@ impl UpdateConfig {
             skip_relaunch: false,
             release_api_url: LATEST_RELEASE_API_URL.to_owned(),
             checksum_url: GITHUB_CHECKSUM_FILE_URL.to_owned(),
+            updater_checksum_url: Some(GITHUB_UPDATER_CHECKSUM_FILE_URL.to_owned()),
         }
     }
 }
@@ -97,13 +100,13 @@ impl UpdateSource for GitHubUpdateSource {
     }
 }
 
-/// Append-only, immediately flushed logger that writes every update step to `UpdateOxidePad.log`.
+/// Append-only, immediately flushed logger that writes every update step to `oxidepadupdater.log`.
 pub struct UpdateLogger {
     path: PathBuf,
     file: Option<File>,
 }
 
-/// Maximum `UpdateOxidePad.log` size (1 MiB) before rotating to `UpdateOxidePad.log.1`.
+/// Maximum `oxidepadupdater.log` size (1 MiB) before rotating to `oxidepadupdater.log.1`.
 const MAX_UPDATER_LOG_BYTES: u64 = 1024 * 1024;
 
 impl UpdateLogger {
@@ -165,13 +168,13 @@ impl UpdateLogger {
     }
 }
 
-/// Resolves the path to `UpdateOxidePad.log` in the current OxidePad installation folder.
+/// Resolves the path to `oxidepadupdater.log` in the current OxidePad installation folder.
 pub fn resolve_updater_log_path() -> Option<PathBuf> {
     let (install_dir, _) = resolve_current_install_target().ok()?;
     Some(install_dir.join(UPDATER_LOG_FILE_NAME))
 }
 
-/// Reads the trailing lines of `UpdateOxidePad.log` starting at `start_offset` (falling back
+/// Reads the trailing lines of `oxidepadupdater.log` starting at `start_offset` (falling back
 /// to byte `0` if the file rotated/shrank), refusing symlinks and bounding reads to
 /// [`MAX_LIVE_LOG_TAIL_BYTES`] and [`MAX_LIVE_LOG_LINES`].
 pub fn read_updater_log_tail(log_path: &Path, start_offset: u64) -> Vec<String> {
@@ -233,14 +236,104 @@ pub fn read_updater_log_tail(log_path: &Path, start_offset: u64) -> Vec<String> 
     lines
 }
 
-/// Runs the complete `UpdateOxidePad` workflow:
-/// 1. Verify latest version on GitHub against `current_version`.
-/// 2. Fetch and validate `oxidepad.exe.sha256` from GitHub.
+/// Fetches the remote SHA-256 checksum manifest(s) and compares them against the locally
+/// installed main executable (and `oxidepadupdater.exe`, if present in `install_dir`).
+pub fn compare_local_hashes_against_manifest(
+    install_dir: &Path,
+    exe_name: &str,
+    checksum_url: &str,
+    updater_checksum_url: Option<&str>,
+    user_agent: &str,
+    source: &dyn UpdateSource,
+    mut log: Option<&mut UpdateLogger>,
+) -> Result<ManifestHashComparison> {
+    let checksum_raw = source
+        .fetch_checksum_text(checksum_url, user_agent)
+        .context("failed to fetch oxidepad.exe.sha256 from GitHub")?;
+    let expected_checksum =
+        parse_sha256_manifest(&checksum_raw).context("failed to parse oxidepad.exe.sha256")?;
+
+    let expected_exe_hash = expected_checksum
+        .bare_or_named_hash_for(exe_name)
+        .with_context(|| {
+            format!(
+                "oxidepad.exe.sha256 does not contain a SHA-256 entry for '{}'",
+                exe_name
+            )
+        })?
+        .to_owned();
+
+    let target_exe = install_dir.join(exe_name);
+    let local_exe_hash = if target_exe.is_file() {
+        Some(compute_file_sha256(&target_exe)?)
+    } else {
+        None
+    };
+
+    let updater_exe = install_dir.join(UPDATER_EXE_NAME);
+    let local_updater_hash = if !exe_name.eq_ignore_ascii_case(UPDATER_EXE_NAME)
+        && updater_exe.is_file()
+    {
+        Some(compute_file_sha256(&updater_exe)?)
+    } else {
+        None
+    };
+
+    let mut expected_updater_hash = expected_checksum
+        .hash_for(UPDATER_EXE_NAME)
+        .map(ToOwned::to_owned);
+
+    if expected_updater_hash.is_none()
+        && local_updater_hash.is_some()
+        && let Some(url) = updater_checksum_url
+    {
+        if let Some(logger) = &mut log {
+            logger.info(&format!(
+                "Fetching official updater SHA-256 checksum from {url}"
+            ));
+        }
+        match source.fetch_checksum_text(url, user_agent) {
+            Ok(raw) => match parse_sha256_manifest(&raw) {
+                Ok(parsed) => {
+                    expected_updater_hash = parsed
+                        .bare_or_named_hash_for(UPDATER_EXE_NAME)
+                        .map(ToOwned::to_owned);
+                }
+                Err(err) => {
+                    if let Some(logger) = log {
+                        logger.warn(&format!(
+                            "Could not parse {UPDATER_EXE_NAME}.sha256 ({err}); comparing main executable hash only."
+                        ));
+                    }
+                }
+            },
+            Err(err) => {
+                if let Some(logger) = log {
+                    logger.warn(&format!(
+                        "Could not fetch {UPDATER_EXE_NAME}.sha256 ({err}); comparing main executable hash only."
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(ManifestHashComparison {
+        expected_exe_hash,
+        local_exe_hash,
+        expected_updater_hash,
+        local_updater_hash,
+        manifest_version: expected_checksum.version,
+    })
+}
+
+/// Runs the complete `oxidepadupdater` workflow:
+/// 1. Fetch `oxidepad.exe.sha256` (and `oxidepadupdater.exe.sha256`) and compare against installed hashes.
+/// 2. Fetch GitHub latest release metadata to locate the downloadable `.zip` package.
 /// 3. Download and safely extract the release `.zip` into a temporary staging folder.
-/// 4. Terminate running `oxidepad.exe` instances in the same install folder.
-/// 5. Back up the existing `oxidepad.exe` to `oxidepad.exe.bak`.
-/// 6. Copy extracted files into `install_dir`.
-/// 7. Verify the SHA-256 hash of the replaced `oxidepad.exe`; restore the backup on mismatch.
+/// 4. Pre-verify SHA-256 hashes inside staging before touching the install folder.
+/// 5. Terminate running `oxidepad.exe` instances in the same install folder.
+/// 6. Back up existing files and copy extracted files into `install_dir`.
+/// 7. Verify the SHA-256 hash of the replaced `oxidepad.exe`; restore backups on mismatch.
 /// 8. Write release notes (if requested), clean up backup + staging files, and relaunch.
 pub fn run_update_workflow(
     config: &UpdateConfig,
@@ -260,7 +353,7 @@ pub fn run_update_workflow(
 
     log.info("============================================================");
     log.info(&format!(
-        "UpdateOxidePad started (current_version={}, install_dir='{}', target_exe='{}', parent_pid={:?})",
+        "oxidepadupdater started (current_version={}, install_dir='{}', target_exe='{}', parent_pid={:?})",
         config.current_version,
         install_dir.display(),
         config.exe_name,
@@ -295,34 +388,77 @@ fn execute_update_steps(
     log: &mut UpdateLogger,
 ) -> Result<UpdateRunOutcome> {
     let user_agent = format!(
-        "UpdateOxidePad/{}",
+        "OxidePadUpdater/{}",
         normalize_display_version(&config.current_version)
     );
 
-    // Step 1: Verify the latest release version from GitHub.
+    // Step 1: Fetch official SHA-256 manifest(s) and compare against installed binary hashes.
     log.info(&format!(
-        "Step 1/8: Checking latest release metadata from {}",
+        "Step 1/8: Fetching official SHA-256 manifest from {} and comparing local hashes...",
+        config.checksum_url
+    ));
+    let comparison = compare_local_hashes_against_manifest(
+        install_dir,
+        &config.exe_name,
+        &config.checksum_url,
+        config.updater_checksum_url.as_deref(),
+        &user_agent,
+        source,
+        Some(log),
+    )?;
+
+    log.info(&format!(
+        "{} SHA-256 — installed: {}, manifest: {}",
+        config.exe_name,
+        comparison.local_exe_hash.as_deref().unwrap_or("<missing>"),
+        comparison.expected_exe_hash
+    ));
+    if let (Some(local_upd), Some(expected_upd)) = (
+        comparison.local_updater_hash.as_deref(),
+        comparison.expected_updater_hash.as_deref(),
+    ) {
+        log.info(&format!(
+            "{UPDATER_EXE_NAME} SHA-256 — installed: {local_upd}, manifest: {expected_upd}"
+        ));
+    }
+
+    if !comparison.update_needed() {
+        return Ok(UpdateRunOutcome::Skipped {
+            reason: format!(
+                "already up to date (installed binary hashes match manifest: {} = {})",
+                config.exe_name, comparison.expected_exe_hash
+            ),
+        });
+    }
+
+    let expected_exe_hash = comparison.expected_exe_hash;
+    let mut expected_updater_hash = comparison.expected_updater_hash;
+    let manifest_version = comparison.manifest_version;
+
+    // Step 2: Fetch latest release metadata from GitHub to locate the release archive.
+    log.info(&format!(
+        "Step 2/8: Hash differs from manifest; fetching latest release package metadata from {}",
         config.release_api_url
     ));
     let release_json = source
         .fetch_release_json(&config.release_api_url, &user_agent)
         .context("failed to fetch GitHub latest release metadata")?;
 
-    let update_info = match evaluate_release_update(&release_json, &config.current_version)? {
+    let update_info = match resolve_latest_release(
+        &release_json,
+        &config.current_version,
+        manifest_version.as_deref(),
+    )? {
         UpdateCheckOutcome::UpdateAvailable(info) => {
             log.info(&format!(
-                "Version verified: update available v{} -> v{} (asset: '{}', tag: '{}')",
-                info.current_version, info.latest_version, info.asset_name, info.tag_name
+                "Release package resolved: v{} (asset: '{}', tag: '{}')",
+                info.latest_version, info.asset_name, info.tag_name
             ));
             info
         }
         UpdateCheckOutcome::UpToDate { latest_version } => {
             return Ok(UpdateRunOutcome::Skipped {
-                reason: format!(
-                    "already up to date (current v{}, latest v{})",
-                    normalize_display_version(&config.current_version),
-                    latest_version
-                ),
+                reason: format!("already up to date (latest v{latest_version})"),
             });
         }
         UpdateCheckOutcome::MissingReleaseAsset { latest_version, .. } => {
@@ -332,36 +468,12 @@ fn execute_update_steps(
         }
         UpdateCheckOutcome::Unavailable => {
             return Ok(UpdateRunOutcome::Skipped {
-                reason: "no publishable release version was found on GitHub".to_owned(),
+                reason: "no publishable release package was found on GitHub".to_owned(),
             });
         }
     };
 
-    // Step 2: Fetch and parse `oxidepad.exe.sha256` before interrupting the running app.
-    log.info(&format!(
-        "Step 2/8: Fetching official SHA-256 checksum from {}",
-        config.checksum_url
-    ));
-    let checksum_raw = source
-        .fetch_checksum_text(&config.checksum_url, &user_agent)
-        .context("failed to fetch oxidepad.exe.sha256 from GitHub")?;
-    let expected_checksum =
-        parse_sha256_manifest(&checksum_raw).context("failed to parse oxidepad.exe.sha256")?;
-
-    let expected_exe_hash = expected_checksum
-        .hash_for(&config.exe_name)
-        .with_context(|| {
-            format!(
-                "oxidepad.exe.sha256 does not contain a SHA-256 entry for '{}'",
-                config.exe_name
-            )
-        })?
-        .to_owned();
-    let expected_updater_hash = expected_checksum
-        .hash_for(UPDATER_EXE_NAME)
-        .map(ToOwned::to_owned);
-
-    if let Some(checksum_ver) = expected_checksum.version.as_deref() {
+    if let Some(checksum_ver) = manifest_version.as_deref() {
         let same_version =
             match (parse_version(checksum_ver), parse_version(&update_info.latest_version)) {
                 (Some(a), Some(b)) => a == b,
@@ -461,6 +573,32 @@ fn execute_update_steps(
     let mut files_to_install = extracted.relative_files.clone();
     let staged_updater = extracted.payload_root.join(UPDATER_EXE_NAME);
     if staged_updater.is_file() {
+        if expected_updater_hash.is_none()
+            && let Some(updater_checksum_url) = config.updater_checksum_url.as_deref()
+        {
+            log.info(&format!(
+                "Fetching official updater SHA-256 checksum from {updater_checksum_url}"
+            ));
+            match source.fetch_checksum_text(updater_checksum_url, &user_agent) {
+                Ok(raw) => match parse_sha256_manifest(&raw) {
+                    Ok(parsed) => {
+                        expected_updater_hash = parsed
+                            .bare_or_named_hash_for(UPDATER_EXE_NAME)
+                            .map(ToOwned::to_owned);
+                    }
+                    Err(err) => {
+                        log.warn(&format!(
+                            "Could not parse {UPDATER_EXE_NAME}.sha256 ({err}); skipping updater binary replacement."
+                        ));
+                    }
+                },
+                Err(err) => {
+                    log.warn(&format!(
+                        "Could not fetch {UPDATER_EXE_NAME}.sha256 ({err}); skipping updater binary replacement."
+                    ));
+                }
+            }
+        }
         if let Some(expected_upd) = expected_updater_hash.as_deref() {
             let (upd_ok, actual_upd) = match verify_file_sha256(&staged_updater, expected_upd) {
                 Ok(res) => res,
@@ -473,9 +611,9 @@ fn execute_update_steps(
                 "Staged {UPDATER_EXE_NAME} SHA-256 — expected: {expected_upd}, actual: {actual_upd}"
             ));
             if !upd_ok {
-                log.error(
-                    "SHA-256 verification FAILED for staged updateoxidepad.exe! Aborting update.",
-                );
+                log.error(&format!(
+                    "SHA-256 verification FAILED for staged {UPDATER_EXE_NAME}! Aborting update."
+                ));
                 cleanup_staging_dir(&staging_dir, log);
                 bail!(
                     "SHA-256 mismatch for '{UPDATER_EXE_NAME}' (expected {expected_upd}, got {actual_upd}); existing installation left untouched"
@@ -483,7 +621,7 @@ fn execute_update_steps(
             }
         } else {
             log.warn(&format!(
-                "oxidepad.exe.sha256 has no entry for {UPDATER_EXE_NAME}; skipping unauthenticated updater binary replacement."
+                "No SHA-256 checksum available for {UPDATER_EXE_NAME}; skipping unauthenticated updater binary replacement."
             ));
             files_to_install.retain(|rel| {
                 !(rel.components().count() == 1
@@ -834,7 +972,7 @@ fn install_extracted_files(
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.eq_ignore_ascii_case(main_exe_name));
 
-        // Handle self-updating `updateoxidepad.exe`: Windows allows renaming a running .exe
+        // Handle self-updating `oxidepadupdater.exe`: Windows allows renaming a running .exe
         // in place so the new version can be written to the original filename cleanly.
         let is_updater_self = is_root_single
             && rel_path

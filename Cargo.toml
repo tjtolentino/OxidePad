@@ -11,7 +11,7 @@ name = "oxidepad"
 path = "src/main.rs"
 
 [[bin]]
-name = "updateoxidepad"
+name = "oxidepadupdater"
 path = "src/bin/update_oxidepad.rs"
 
 [dependencies]

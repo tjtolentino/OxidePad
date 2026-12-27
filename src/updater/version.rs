@@ -288,6 +288,46 @@ struct GitHubAsset {
     size: Option<u64>,
 }
 
+/// Resolves the latest non-draft, non-prerelease GitHub release package without comparing
+/// version numbers (used after SHA-256 manifest comparison determines an update is needed).
+pub fn resolve_latest_release(
+    json_bytes: &[u8],
+    current_version: &str,
+    fallback_version: Option<&str>,
+) -> Result<UpdateCheckOutcome> {
+    let release: GitHubRelease =
+        serde_json::from_slice(json_bytes).context("failed to parse GitHub release JSON")?;
+
+    if release.draft || release.prerelease {
+        return Ok(UpdateCheckOutcome::Unavailable);
+    }
+
+    let selected_asset = select_release_zip_asset(&release.assets);
+    let raw_candidate = resolve_release_version(&release, selected_asset);
+    let latest_version = raw_candidate
+        .as_deref()
+        .map(normalize_display_version)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            fallback_version
+                .map(normalize_display_version)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let tag = normalize_display_version(&release.tag_name);
+            (!tag.is_empty()).then_some(tag)
+        })
+        .unwrap_or_else(|| normalize_display_version(current_version));
+
+    Ok(build_release_outcome(
+        &release,
+        selected_asset,
+        current_version,
+        raw_candidate.as_deref(),
+        latest_version,
+    ))
+}
+
 /// Evaluates GitHub's `/releases/latest` JSON payload against `current_version` and returns a
 /// detailed outcome (update available, already up to date, missing `.zip` asset, or unavailable).
 pub fn evaluate_release_update(
@@ -311,6 +351,22 @@ pub fn evaluate_release_update(
         return Ok(UpdateCheckOutcome::UpToDate { latest_version });
     }
 
+    Ok(build_release_outcome(
+        &release,
+        selected_asset,
+        current_version,
+        Some(&raw_candidate),
+        latest_version,
+    ))
+}
+
+fn build_release_outcome(
+    release: &GitHubRelease,
+    selected_asset: Option<&GitHubAsset>,
+    current_version: &str,
+    raw_candidate: Option<&str>,
+    latest_version: String,
+) -> UpdateCheckOutcome {
     let release_url = if validate_https_github_url(&release.html_url).is_ok() {
         release.html_url.trim().to_owned()
     } else {
@@ -318,14 +374,18 @@ pub fn evaluate_release_update(
     };
 
     let Some(asset) = selected_asset else {
-        return Ok(UpdateCheckOutcome::MissingReleaseAsset {
+        return UpdateCheckOutcome::MissingReleaseAsset {
             latest_version,
             release_url,
-        });
+        };
     };
 
     let tag_name = if release.tag_name.trim().is_empty() {
-        raw_candidate.trim().to_owned()
+        raw_candidate
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&latest_version)
+            .to_owned()
     } else {
         release.tag_name.trim().to_owned()
     };
@@ -344,7 +404,7 @@ pub fn evaluate_release_update(
         .replace("\r\n", "\n")
         .replace('\r', "\n");
 
-    Ok(UpdateCheckOutcome::UpdateAvailable(UpdateInfo {
+    UpdateCheckOutcome::UpdateAvailable(UpdateInfo {
         current_version: normalize_display_version(current_version),
         latest_version,
         tag_name,
@@ -354,17 +414,24 @@ pub fn evaluate_release_update(
         asset_size: asset.size,
         published_at,
         release_notes,
-    }))
+    })
 }
 
 /// Formats GitHub release metadata and notes into a readable Markdown document shown in the
 /// `"New Updates"` tab right after OxidePad finishes updating and relaunches.
 pub fn format_release_notes_tab(info: &UpdateInfo) -> String {
     let mut out = format!("# OxidePad v{}\n\n", info.latest_version);
-    out.push_str(&format!(
-        "Updated from v{} to v{}\n",
-        info.current_version, info.latest_version
-    ));
+    if info.current_version.eq_ignore_ascii_case(&info.latest_version) {
+        out.push_str(&format!(
+            "Updated to latest build of v{}\n",
+            info.latest_version
+        ));
+    } else {
+        out.push_str(&format!(
+            "Updated from v{} to v{}\n",
+            info.current_version, info.latest_version
+        ));
+    }
     if let Some(published) = info.published_at.as_deref().filter(|s| !s.is_empty()) {
         out.push_str(&format!("Published: {published}\n"));
     }

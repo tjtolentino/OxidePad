@@ -177,8 +177,8 @@ fn compile_windows_resources(manifest_dir: &Path, out_dir: &Path) {
             "OxidePad - Fast GPU-accelerated tabbed notepad",
         ),
         (
-            "updateoxidepad",
-            "updateoxidepad.exe",
+            "oxidepadupdater",
+            "oxidepadupdater.exe",
             "OxidePad Standalone Updater",
         ),
     ];

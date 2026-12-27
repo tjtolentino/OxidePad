@@ -8,9 +8,10 @@ $ErrorActionPreference = "Stop"
 
 <#
 .SYNOPSIS
-    Builds release binaries (oxidepad.exe and updateoxidepad.exe), packages them with
-    target/release/plugins into release/oxidepad_<YYMMDD><a-z>.zip, and updates README.md
-    and oxidepad.exe.sha256 with the latest oxidepad.exe SHA-256 checksum and version.
+    Builds release binaries (oxidepad.exe and oxidepadupdater.exe), packages them with
+    target/release/plugins into release/oxidepad_<YYMMDD><a-z>.zip, updates README.md
+    with the latest oxidepad.exe SHA-256 checksum and version, and writes bare SHA-256
+    hash files (oxidepad.exe.sha256 and oxidepadupdater.exe.sha256).
 #>
 
 function Get-CargoVersion {
@@ -164,7 +165,7 @@ function New-ReleaseArchive {
     )
 
     $exePath = Join-Path -Path $ReleaseBuildDir -ChildPath "oxidepad.exe"
-    $updaterExePath = Join-Path -Path $ReleaseBuildDir -ChildPath "updateoxidepad.exe"
+    $updaterExePath = Join-Path -Path $ReleaseBuildDir -ChildPath "oxidepadupdater.exe"
 
     if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
         throw "Expected release executable not found at '$exePath'."
@@ -193,7 +194,7 @@ function New-ReleaseArchive {
         )
         $level = [System.IO.Compression.CompressionLevel]::Optimal
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $exePath, "oxidepad.exe", $level) | Out-Null
-        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $updaterExePath, "updateoxidepad.exe", $level) | Out-Null
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $updaterExePath, "oxidepadupdater.exe", $level) | Out-Null
 
         $pluginFiles = Get-ChildItem -LiteralPath $resolvedPlugins -Recurse -File | Sort-Object -Property FullName
         foreach ($file in $pluginFiles) {
@@ -232,21 +233,11 @@ function Write-ChecksumFile {
         [string]$ChecksumFilePath,
 
         [Parameter(Mandatory)]
-        [string]$Version,
-
-        [Parameter(Mandatory)]
-        [string]$ExeSha256
+        [string]$Sha256
     )
 
-    $content = @(
-        "# OxidePad SHA-256 Checksum"
-        "# Version: $Version"
-        "$ExeSha256  oxidepad.exe"
-        ""
-    ) -join "`n"
-
     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-    [System.IO.File]::WriteAllText($ChecksumFilePath, $content, $utf8NoBom)
+    [System.IO.File]::WriteAllText($ChecksumFilePath, $Sha256.Trim().ToUpperInvariant(), $utf8NoBom)
 }
 
 function Update-ReadmeChecksum {
@@ -307,6 +298,7 @@ try {
     $cargoTomlPath = Join-Path -Path $resolvedRoot -ChildPath "Cargo.toml"
     $readmePath = Join-Path -Path $resolvedRoot -ChildPath "README.md"
     $checksumFilePath = Join-Path -Path $resolvedRoot -ChildPath "oxidepad.exe.sha256"
+    $updaterChecksumFilePath = Join-Path -Path $resolvedRoot -ChildPath "oxidepadupdater.exe.sha256"
     $releaseBuildDir = Join-Path -Path $resolvedRoot -ChildPath "target\release"
     $outputDir = Join-Path -Path $resolvedRoot -ChildPath "release"
     $now = Get-Date
@@ -317,7 +309,7 @@ try {
     # $null = Sync-CargoVersion -CargoTomlPath $cargoTomlPath -ExpectedVersion $expectedVersion
     $appVersion = Get-CargoVersion -CargoTomlPath $cargoTomlPath
 
-    # Steps 2 & 3: Build release binaries (oxidepad.exe + updateoxidepad.exe) and stop on errors.
+    # Steps 2 & 3: Build release binaries (oxidepad.exe + oxidepadupdater.exe) and stop on errors.
     $buildExitCode = Invoke-ReleaseBuild -WorkingDirectory $resolvedRoot
     if ($buildExitCode -ne 0) {
         Write-Host ""
@@ -326,19 +318,21 @@ try {
         exit $buildExitCode
     }
 
-    # Step 4: Zip oxidepad.exe, updateoxidepad.exe, and repo plugins/ using `/` ZIP entry separators.
+    # Step 4: Zip oxidepad.exe, oxidepadupdater.exe, and repo plugins/ using `/` ZIP entry separators.
     $pluginsDir = Join-Path -Path $resolvedRoot -ChildPath "plugins"
     $zipDateStamp = $now.ToString("yyMMdd")
     $zipPath = New-ReleaseArchive -ReleaseBuildDir $releaseBuildDir -PluginsDir $pluginsDir -OutputDir $outputDir -DateStamp $zipDateStamp
 
-    # Step 5: Capture SHA-256 hashes of oxidepad.exe (and log updateoxidepad.exe) and update README.md + oxidepad.exe.sha256.
+    # Step 5: Capture SHA-256 hashes of oxidepad.exe and oxidepadupdater.exe, update README.md,
+    # and write bare SHA-256 hash manifest files for each executable.
     # Clean up the newly created ZIP if checksum synchronization fails so no orphaned release artifact remains.
     $exePath = Join-Path -Path $releaseBuildDir -ChildPath "oxidepad.exe"
-    $updaterExePath = Join-Path -Path $releaseBuildDir -ChildPath "updateoxidepad.exe"
+    $updaterExePath = Join-Path -Path $releaseBuildDir -ChildPath "oxidepadupdater.exe"
     try {
         $exeSha256 = Update-ReadmeChecksum -ReadmePath $readmePath -ExePath $exePath -Version $appVersion
         $updaterSha256 = (Get-FileHash -LiteralPath $updaterExePath -Algorithm SHA256).Hash.ToUpperInvariant()
-        Write-ChecksumFile -ChecksumFilePath $checksumFilePath -Version $appVersion -ExeSha256 $exeSha256
+        Write-ChecksumFile -ChecksumFilePath $checksumFilePath -Sha256 $exeSha256
+        Write-ChecksumFile -ChecksumFilePath $updaterChecksumFilePath -Sha256 $updaterSha256
     }
     catch {
         if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
@@ -350,9 +344,9 @@ try {
     Write-Host ""
     Write-Host "Successfully packaged release archive: $zipPath" -ForegroundColor Green
     Write-Host "oxidepad.exe (v$appVersion) SHA-256: $exeSha256" -ForegroundColor Cyan
-    Write-Host "updateoxidepad.exe (v$appVersion) SHA-256: $updaterSha256" -ForegroundColor Cyan
+    Write-Host "oxidepadupdater.exe (v$appVersion) SHA-256: $updaterSha256" -ForegroundColor Cyan
     Write-Host "Updated latest SHA-256 checksum in: $readmePath" -ForegroundColor Green
-    Write-Host "Updated checksum manifest: $checksumFilePath" -ForegroundColor Green
+    Write-Host "Updated checksum manifests: $checksumFilePath, $updaterChecksumFilePath" -ForegroundColor Green
 }
 catch {
     Write-Host ""

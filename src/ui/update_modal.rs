@@ -50,6 +50,14 @@ pub fn format_package_summary(info: &UpdateInfo) -> String {
     }
 }
 
+pub fn format_version_badge(info: &UpdateInfo) -> String {
+    if info.current_version.eq_ignore_ascii_case(&info.latest_version) {
+        format!("v{} (New Build)", info.latest_version)
+    } else {
+        format!("v{}  →  v{}", info.current_version, info.latest_version)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateLogLevel {
     Error,
@@ -58,7 +66,7 @@ pub enum UpdateLogLevel {
     Info,
 }
 
-/// Classifies a line from `UpdateOxidePad.log` for visual highlighting in the live log viewer.
+/// Classifies a line from `oxidepadupdater.log` for visual highlighting in the live log viewer.
 pub fn classify_update_log_line(line: &str) -> UpdateLogLevel {
     if line.contains("[ERROR]") {
         UpdateLogLevel::Error
@@ -93,10 +101,12 @@ pub fn render_update_modal(
     } = props;
     let info = state.info();
     let is_busy = state.is_busy();
-    let version_badge = SharedString::from(format!(
-        "v{}  →  v{}",
-        info.current_version, info.latest_version
-    ));
+    let version_badge = SharedString::from(format_version_badge(info));
+    let prompt_message = if info.current_version.eq_ignore_ascii_case(&info.latest_version) {
+        "An updated build of OxidePad is available. Would you like to download and install it now?"
+    } else {
+        "A newer version of OxidePad is available. Would you like to download and install it now?"
+    };
     let package_summary = SharedString::from(format_package_summary(info));
     let release_url = info.release_url.clone();
 
@@ -104,7 +114,7 @@ pub fn render_update_modal(
         UpdatePromptState::Available(_) => None,
         UpdatePromptState::Installing(_) => Some((
             SharedString::from(
-                "UpdateOxidePad is verifying, downloading, and installing the update...",
+                "oxidepadupdater.exe is verifying, downloading, and installing the update...",
             ),
             false,
         )),
@@ -208,9 +218,7 @@ pub fn render_update_modal(
                             div()
                                 .text_size(px(13.0))
                                 .text_color(palette.text_primary)
-                                .child(
-                                    "A newer version of OxidePad is available. Would you like to download and install it now?",
-                                ),
+                                .child(prompt_message),
                         )
                         .child(
                             div()
@@ -551,6 +559,7 @@ pub fn render_update_modal(
 mod tests {
     use super::{
         UpdateLogLevel, classify_update_log_line, format_asset_size, format_package_summary,
+        format_version_badge,
     };
     use crate::updater::UpdateInfo;
 
@@ -606,5 +615,11 @@ mod tests {
             format_package_summary(&info),
             "Package: oxidepad_261221a.zip (3.0 MB)"
         );
+        assert_eq!(format_version_badge(&info), "v26.12.20  →  v26.12.21");
+
+        let mut same_day = info;
+        same_day.current_version = "26.12.27".to_owned();
+        same_day.latest_version = "26.12.27".to_owned();
+        assert_eq!(format_version_badge(&same_day), "v26.12.27 (New Build)");
     }
 }

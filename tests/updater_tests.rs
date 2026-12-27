@@ -9,9 +9,10 @@ use oxidepad::editor::Document;
 use oxidepad::storage::{AppSettings, SessionStore};
 use oxidepad::syntax::SyntaxRegistry;
 use oxidepad::updater::{
-    LATEST_RELEASE_API_URL, MAX_LIVE_LOG_LINES, MAX_LIVE_LOG_TAIL_BYTES, UPDATER_EXE_NAME,
-    UPDATER_LOG_FILE_NAME, UPDATER_OLD_EXE_NAME, UpdateCheckOutcome, UpdateConfig, UpdateLogger,
-    UpdateRunOutcome, UpdateSource, compute_file_sha256, evaluate_release_update,
+    GITHUB_CHECKSUM_FILE_URL, GITHUB_UPDATER_CHECKSUM_FILE_URL, LATEST_RELEASE_API_URL,
+    MAX_LIVE_LOG_LINES, MAX_LIVE_LOG_TAIL_BYTES, UPDATER_EXE_NAME, UPDATER_LOG_FILE_NAME,
+    UPDATER_OLD_EXE_NAME, UpdateCheckOutcome, UpdateConfig, UpdateLogger, UpdateRunOutcome,
+    UpdateSource, check_for_update_with_source, compute_file_sha256, evaluate_release_update,
     extract_update_zip, format_multi_sha256_manifest, format_release_notes_tab,
     format_sha256_manifest, is_allowed_release_entry_path, is_newer_version,
     is_safe_archive_entry_path, parse_release_update, parse_sha256_manifest, parse_version,
@@ -655,7 +656,7 @@ fn update_workflow_verifies_hash_replaces_files_logs_and_cleans_up() {
     let notes_dest = app_data_dir.join("pending_update_notes.md");
     fs::create_dir_all(install_dir.join("plugins/syntax")).unwrap();
 
-    // Seed old installation files (including an existing UpdateOxidePad.exe).
+    // Seed old installation files (including an existing oxidepadupdater.exe).
     fs::write(install_dir.join("oxidepad.exe"), b"old-binary-v1").unwrap();
     fs::write(install_dir.join(UPDATER_EXE_NAME), b"old-updater-v1").unwrap();
     fs::write(install_dir.join("plugins/syntax/rust.toml"), b"old-rust").unwrap();
@@ -747,7 +748,7 @@ fn update_workflow_verifies_hash_replaces_files_logs_and_cleans_up() {
     assert!(notes.contains("# OxidePad v26.12.25"));
     assert!(notes.contains("Standalone updater with SHA-256 verification"));
 
-    // UpdateOxidePad.log recorded all steps including SHA-256 verification and cleanup.
+    // oxidepadupdater.log recorded all steps including SHA-256 verification and cleanup.
     let log_content = fs::read_to_string(install_dir.join(UPDATER_LOG_FILE_NAME)).unwrap();
     assert!(log_content.contains("Step 1/8"));
     assert!(log_content.contains("Step 7/8"));
@@ -820,7 +821,7 @@ fn update_workflow_aborts_before_modifying_install_dir_on_hash_mismatch() {
     assert!(!install_dir.join("oxidepad.exe.bak").exists());
     assert!(!notes_dest.exists());
 
-    // UpdateOxidePad.log recorded the staging mismatch.
+    // oxidepadupdater.log recorded the staging mismatch.
     let log_content = fs::read_to_string(install_dir.join(UPDATER_LOG_FILE_NAME)).unwrap();
     assert!(log_content.contains("SHA-256 verification FAILED in staging"));
 }
@@ -832,13 +833,13 @@ fn sha256_manifest_handles_multibyte_utf8_without_panicking_and_rejects_conflict
 
     // Multi-byte UTF-8 lines where byte offset 8 falls inside a multi-byte char must never panic.
     let utf8_manifest = format!(
-        "# 日本語テスト\n# Version: 26.12.25\n🚀🔥✨\n{valid_hash}  oxidepad.exe\n{other_hash}  updateoxidepad.exe\n"
+        "# 日本語テスト\n# Version: 26.12.25\n🚀🔥✨\n{valid_hash}  oxidepad.exe\n{other_hash}  oxidepadupdater.exe\n"
     );
     let parsed = parse_sha256_manifest(&utf8_manifest).expect("UTF-8 comments should parse safely");
     assert_eq!(parsed.version.as_deref(), Some("26.12.25"));
     assert_eq!(parsed.hash_for("oxidepad.exe"), Some(valid_hash.as_str()));
     assert_eq!(
-        parsed.hash_for("updateoxidepad.exe"),
+        parsed.hash_for("oxidepadupdater.exe"),
         Some(other_hash.as_str())
     );
 
@@ -851,7 +852,7 @@ fn sha256_manifest_handles_multibyte_utf8_without_panicking_and_rejects_conflict
 fn zip_allowlist_blocks_dlls_scripts_and_duplicate_entries() {
     assert!(is_allowed_release_entry_path("oxidepad.exe", "oxidepad.exe"));
     assert!(is_allowed_release_entry_path(
-        "updateoxidepad.exe",
+        "oxidepadupdater.exe",
         "oxidepad.exe"
     ));
     assert!(is_allowed_release_entry_path(
@@ -947,23 +948,25 @@ fn redirect_url_resolution_blocks_untrusted_hosts_and_non_443_ports() {
 }
 
 #[test]
-fn update_workflow_skips_when_up_to_date_and_rejects_checksum_version_mismatch() {
+fn update_workflow_skips_when_hashes_match_and_rejects_checksum_version_mismatch() {
     let root = tempfile::tempdir().expect("tempdir");
     let install_dir = root.path().join("app_folder");
     fs::create_dir_all(&install_dir).unwrap();
-    fs::write(install_dir.join("oxidepad.exe"), b"current-exe").unwrap();
+    let current_exe_path = install_dir.join("oxidepad.exe");
+    fs::write(&current_exe_path, b"current-exe").unwrap();
+    let current_exe_hash = compute_file_sha256(&current_exe_path).unwrap();
 
-    // 1. Already up to date -> skips without touching binary.
+    // 1. Installed hash matches manifest -> skips even when the GitHub release carries a higher version.
     let up_to_date_source = MockUpdateSource {
         release_json: br#"{
-            "tag_name": "v26.12.24",
+            "tag_name": "v26.12.28",
             "assets": [{
-                "name": "oxidepad_261224a.zip",
-                "browser_download_url": "https://github.com/tjtolentino/OxidePad/releases/download/v26.12.24/oxidepad_261224a.zip"
+                "name": "oxidepad_261228a.zip",
+                "browser_download_url": "https://github.com/tjtolentino/OxidePad/releases/download/v26.12.28/oxidepad_261228a.zip"
             }]
         }"#
         .to_vec(),
-        checksum_text: String::new(),
+        checksum_text: current_exe_hash,
         zip_bytes: Vec::new(),
     };
 
@@ -977,7 +980,7 @@ fn update_workflow_skips_when_up_to_date_and_rejects_checksum_version_mismatch()
         b"current-exe"
     );
 
-    // 2. Version mismatch between release (26.12.25) and oxidepad.exe.sha256 (26.12.24) aborts safely.
+    // 2. Version mismatch between release (26.12.25) and legacy oxidepad.exe.sha256 (26.12.24) aborts safely.
     let stale_checksum_source = MockUpdateSource {
         release_json: br#"{
             "tag_name": "v26.12.25",
@@ -1083,4 +1086,250 @@ fn read_updater_log_tail_streams_incrementally_handles_rotation_and_enforces_cap
             .unwrap()
             .contains(&format!("line-{:04}", MAX_LIVE_LOG_LINES + 99))
     );
+}
+
+#[test]
+fn update_workflow_verifies_separate_bare_hash_manifests_for_both_exes() {
+    struct SplitChecksumMockSource {
+        release_json: Vec<u8>,
+        exe_hash_only: String,
+        updater_hash_only: String,
+        zip_bytes: Vec<u8>,
+    }
+
+    impl UpdateSource for SplitChecksumMockSource {
+        fn fetch_release_json(&self, _url: &str, _user_agent: &str) -> anyhow::Result<Vec<u8>> {
+            Ok(self.release_json.clone())
+        }
+
+        fn fetch_checksum_text(&self, url: &str, _user_agent: &str) -> anyhow::Result<String> {
+            if url.ends_with("oxidepadupdater.exe.sha256") {
+                Ok(self.updater_hash_only.clone())
+            } else {
+                Ok(self.exe_hash_only.clone())
+            }
+        }
+
+        fn download_zip(
+            &self,
+            _url: &str,
+            _user_agent: &str,
+            dest_path: &Path,
+        ) -> anyhow::Result<u64> {
+            fs::write(dest_path, &self.zip_bytes)?;
+            Ok(self.zip_bytes.len() as u64)
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let install_dir = dir.path().join("install");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::write(install_dir.join("oxidepad.exe"), b"old-exe").unwrap();
+    fs::write(install_dir.join(UPDATER_EXE_NAME), b"old-updater").unwrap();
+
+    let new_exe = b"new-oxidepad-bare-hash-payload";
+    let new_updater = b"new-updater-bare-hash-payload";
+    let tmp_exe = dir.path().join("tmp_exe.bin");
+    let tmp_upd = dir.path().join("tmp_upd.bin");
+    fs::write(&tmp_exe, new_exe).unwrap();
+    fs::write(&tmp_upd, new_updater).unwrap();
+    let expected_exe_hash = compute_file_sha256(&tmp_exe).unwrap();
+    let expected_upd_hash = compute_file_sha256(&tmp_upd).unwrap();
+
+    let zip_bytes = build_deflated_zip(&[
+        ("oxidepad.exe", new_exe),
+        (UPDATER_EXE_NAME, new_updater),
+    ]);
+    let release_json = br#"{
+        "tag_name": "v26.12.27",
+        "html_url": "https://github.com/tjtolentino/OxidePad/releases/tag/v26.12.27",
+        "assets": [{
+            "name": "oxidepad_261227f.zip",
+            "browser_download_url": "https://github.com/tjtolentino/OxidePad/releases/download/v26.12.27/oxidepad_261227f.zip",
+            "size": 100
+        }]
+    }"#
+    .to_vec();
+
+    let mut config = UpdateConfig::new(install_dir.clone(), "26.12.26".to_owned());
+    config.skip_relaunch = true;
+
+    // 1. Mismatched bare updater hash aborts safely without modifying install_dir.
+    let bad_source = SplitChecksumMockSource {
+        release_json: release_json.clone(),
+        exe_hash_only: expected_exe_hash.clone(),
+        updater_hash_only: "0".repeat(64),
+        zip_bytes: zip_bytes.clone(),
+    };
+    assert!(run_update_workflow(&config, &bad_source).is_err());
+    assert_eq!(fs::read(install_dir.join("oxidepad.exe")).unwrap(), b"old-exe");
+    assert_eq!(fs::read(install_dir.join(UPDATER_EXE_NAME)).unwrap(), b"old-updater");
+
+    // 2. Valid bare hashes update and verify both oxidepad.exe and oxidepadupdater.exe.
+    let good_source = SplitChecksumMockSource {
+        release_json,
+        exe_hash_only: expected_exe_hash.clone(),
+        updater_hash_only: expected_upd_hash,
+        zip_bytes,
+    };
+    let outcome = run_update_workflow(&config, &good_source).expect("bare-hash update should pass");
+    assert_eq!(
+        outcome,
+        UpdateRunOutcome::Updated {
+            from_version: "26.12.26".to_owned(),
+            to_version: "26.12.27".to_owned(),
+            verified_sha256: expected_exe_hash,
+        }
+    );
+    assert_eq!(fs::read(install_dir.join("oxidepad.exe")).unwrap(), new_exe);
+    assert_eq!(fs::read(install_dir.join(UPDATER_EXE_NAME)).unwrap(), new_updater);
+}
+
+#[test]
+fn hash_comparison_triggers_same_version_and_updater_only_updates_and_skips_matching_hashes() {
+    struct SplitHashCheckSource {
+        release_json: Option<Vec<u8>>,
+        exe_hash: String,
+        updater_hash: String,
+        zip_bytes: Vec<u8>,
+    }
+
+    impl UpdateSource for SplitHashCheckSource {
+        fn fetch_release_json(&self, _url: &str, _user_agent: &str) -> anyhow::Result<Vec<u8>> {
+            self.release_json
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("release API should not be called when hashes match"))
+        }
+
+        fn fetch_checksum_text(&self, url: &str, _user_agent: &str) -> anyhow::Result<String> {
+            if url.ends_with("oxidepadupdater.exe.sha256") {
+                Ok(self.updater_hash.clone())
+            } else {
+                Ok(self.exe_hash.clone())
+            }
+        }
+
+        fn download_zip(
+            &self,
+            _url: &str,
+            _user_agent: &str,
+            dest_path: &Path,
+        ) -> anyhow::Result<u64> {
+            fs::write(dest_path, &self.zip_bytes)?;
+            Ok(self.zip_bytes.len() as u64)
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let install_dir = dir.path().join("install");
+    fs::create_dir_all(&install_dir).unwrap();
+
+    let exe_v1 = b"oxidepad-26.12.27-build-a";
+    let exe_v2 = b"oxidepad-26.12.27-build-b";
+    let upd_v1 = b"oxidepadupdater-26.12.27-build-a";
+    let upd_v2 = b"oxidepadupdater-26.12.27-build-b";
+
+    fs::write(install_dir.join("oxidepad.exe"), exe_v1).unwrap();
+    fs::write(install_dir.join(UPDATER_EXE_NAME), upd_v1).unwrap();
+
+    let hash_exe_v1 = compute_file_sha256(&install_dir.join("oxidepad.exe")).unwrap();
+    let hash_upd_v1 = compute_file_sha256(&install_dir.join(UPDATER_EXE_NAME)).unwrap();
+
+    let tmp_exe_v2 = dir.path().join("exe_v2.bin");
+    let tmp_upd_v2 = dir.path().join("upd_v2.bin");
+    fs::write(&tmp_exe_v2, exe_v2).unwrap();
+    fs::write(&tmp_upd_v2, upd_v2).unwrap();
+    let hash_exe_v2 = compute_file_sha256(&tmp_exe_v2).unwrap();
+    let hash_upd_v2 = compute_file_sha256(&tmp_upd_v2).unwrap();
+
+    let same_version_release_json = br#"{
+        "tag_name": "v26.12.27",
+        "name": "OxidePad v26.12.27",
+        "html_url": "https://github.com/tjtolentino/OxidePad/releases/tag/v26.12.27",
+        "body": "- Same-day hotfix",
+        "assets": [{
+            "name": "oxidepad_261227b.zip",
+            "browser_download_url": "https://github.com/tjtolentino/OxidePad/releases/download/v26.12.27/oxidepad_261227b.zip",
+            "size": 2048
+        }]
+    }"#
+    .to_vec();
+
+    // 1. Both local hashes match manifests -> UpToDate WITHOUT calling GitHub Releases API.
+    let matching_source = SplitHashCheckSource {
+        release_json: None,
+        exe_hash: hash_exe_v1.clone(),
+        updater_hash: hash_upd_v1.clone(),
+        zip_bytes: Vec::new(),
+    };
+    let outcome = check_for_update_with_source(
+        &install_dir,
+        "oxidepad.exe",
+        "26.12.27",
+        GITHUB_CHECKSUM_FILE_URL,
+        Some(GITHUB_UPDATER_CHECKSUM_FILE_URL),
+        LATEST_RELEASE_API_URL,
+        &matching_source,
+    )
+    .expect("matching hashes should succeed without hitting releases API");
+    assert_eq!(
+        outcome,
+        UpdateCheckOutcome::UpToDate {
+            latest_version: "26.12.27".to_owned()
+        }
+    );
+
+    // 2. Main exe matches, but oxidepadupdater.exe hash differs -> triggers UpdateAvailable!
+    let updater_diff_source = SplitHashCheckSource {
+        release_json: Some(same_version_release_json.clone()),
+        exe_hash: hash_exe_v1.clone(),
+        updater_hash: hash_upd_v2.clone(),
+        zip_bytes: build_deflated_zip(&[("oxidepad.exe", exe_v1), (UPDATER_EXE_NAME, upd_v2)]),
+    };
+    match check_for_update_with_source(
+        &install_dir,
+        "oxidepad.exe",
+        "26.12.27",
+        GITHUB_CHECKSUM_FILE_URL,
+        Some(GITHUB_UPDATER_CHECKSUM_FILE_URL),
+        LATEST_RELEASE_API_URL,
+        &updater_diff_source,
+    )
+    .unwrap()
+    {
+        UpdateCheckOutcome::UpdateAvailable(info) => {
+            assert_eq!(info.current_version, "26.12.27");
+            assert_eq!(info.latest_version, "26.12.27");
+            assert!(format_release_notes_tab(&info).contains("Updated to latest build of v26.12.27"));
+        }
+        other => panic!("expected UpdateAvailable for updater hash mismatch, got {other:?}"),
+    }
+
+    // 3. Same-version build (`26.12.27` -> `26.12.27`) with different hashes installs cleanly.
+    let same_day_source = SplitHashCheckSource {
+        release_json: Some(same_version_release_json),
+        exe_hash: hash_exe_v2.clone(),
+        updater_hash: hash_upd_v2.clone(),
+        zip_bytes: build_deflated_zip(&[("oxidepad.exe", exe_v2), (UPDATER_EXE_NAME, upd_v2)]),
+    };
+    let mut config = UpdateConfig::new(install_dir.clone(), "26.12.27".to_owned());
+    config.skip_relaunch = true;
+
+    let run_outcome =
+        run_update_workflow(&config, &same_day_source).expect("same-version hash update should run");
+    assert_eq!(
+        run_outcome,
+        UpdateRunOutcome::Updated {
+            from_version: "26.12.27".to_owned(),
+            to_version: "26.12.27".to_owned(),
+            verified_sha256: hash_exe_v2.clone(),
+        }
+    );
+    assert_eq!(fs::read(install_dir.join("oxidepad.exe")).unwrap(), exe_v2);
+    assert_eq!(fs::read(install_dir.join(UPDATER_EXE_NAME)).unwrap(), upd_v2);
+
+    // 4. Re-running after install skips because both installed hashes now match manifests.
+    let post_outcome =
+        run_update_workflow(&config, &same_day_source).expect("post-update run should skip");
+    assert!(matches!(post_outcome, UpdateRunOutcome::Skipped { .. }));
 }

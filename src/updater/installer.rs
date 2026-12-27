@@ -185,9 +185,9 @@ pub fn validate_update_zip(zip_path: &Path, expected_exe_name: &str) -> Result<(
     validate_zip_archive(zip_path, expected_exe_name)
 }
 
-/// Spawns `updateoxidepad.exe` located beside the running `oxidepad.exe` to perform version
-/// verification, download, main-app shutdown, backup, extraction, SHA-256 verification, rollback,
-/// cleanup, and relaunch.
+/// Spawns `oxidepadupdater.exe` located beside the running `oxidepad.exe` to perform SHA-256
+/// manifest comparison, download, main-app shutdown, backup, extraction, SHA-256 verification,
+/// rollback, cleanup, and relaunch.
 pub fn launch_external_updater(
     current_version: &str,
     release_notes_dest: Option<&Path>,
@@ -239,12 +239,15 @@ pub fn launch_external_updater(
     })
 }
 
-/// Removes any leftover `updateoxidepad.exe.old` renamed aside during a previous self-update.
+/// Removes any leftover `oxidepadupdater.exe.old` (or legacy `updateoxidepad.exe.old`)
+/// renamed aside during a previous self-update.
 pub fn cleanup_old_updater_binary() {
     if let Ok((install_dir, _)) = resolve_current_install_target() {
-        let old_updater = install_dir.join(UPDATER_OLD_EXE_NAME);
-        if old_updater.is_file() {
-            let _ = fs::remove_file(old_updater);
+        for stale_name in [UPDATER_OLD_EXE_NAME, "updateoxidepad.exe.old"] {
+            let old_updater = install_dir.join(stale_name);
+            if old_updater.is_file() {
+                let _ = fs::remove_file(old_updater);
+            }
         }
     }
 }
