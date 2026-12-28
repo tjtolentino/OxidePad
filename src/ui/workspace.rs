@@ -274,8 +274,10 @@ impl OxideWorkspace {
                         .unwrap_or("Untitled")
                         .to_owned();
                     let syntax = syntax_registry.detect_syntax_id(Some(&path));
+                    let (indent_style, indent_spaces) = syntax_registry.default_indent_for(&syntax);
                     record_recent_file(&mut recent_files, path.clone());
                     let mut doc = Document::from_raw_text(id, title, Some(path), &raw, syntax);
+                    doc.apply_indent_config(indent_style, indent_spaces);
                     doc.disk_fingerprint = fp;
                     doc.mark_saved();
                     docs.push(doc);
@@ -303,7 +305,9 @@ impl OxideWorkspace {
                 }
             };
             let syntax = syntax_registry.detect_syntax_id(Some(Path::new("New Updates.md")));
-            let doc = Document::from_raw_text(id, "New Updates", None, &update_notes, syntax);
+            let (indent_style, indent_spaces) = syntax_registry.default_indent_for(&syntax);
+            let mut doc = Document::from_raw_text(id, "New Updates", None, &update_notes, syntax);
+            doc.apply_indent_config(indent_style, indent_spaces);
             docs.push(doc);
             active_idx = docs.len() - 1;
             opened_update_notes = true;
@@ -1241,7 +1245,12 @@ impl OxideWorkspace {
             if doc.syntax_id == "plain" {
                 let detected = ed.syntax_registry.detect_syntax_id(Some(Path::new(&doc.title)));
                 if detected != "plain" {
+                    let (indent_style, indent_spaces) =
+                        ed.syntax_registry.default_indent_for(&detected);
                     doc.syntax_id = detected;
+                    if !doc.indent_customized {
+                        doc.apply_indent_config(indent_style, indent_spaces);
+                    }
                 }
             }
             let title = doc.display_title();
@@ -1932,6 +1941,7 @@ impl OxideWorkspace {
 
             let id = ed.allocate_tab_id();
             let syntax = ed.syntax_registry.detect_syntax_id(Some(&path));
+            let (indent_style, indent_spaces) = ed.syntax_registry.default_indent_for(&syntax);
             let mut doc = Document::from_raw_text(
                 id,
                 display_name.clone(),
@@ -1939,6 +1949,7 @@ impl OxideWorkspace {
                 &raw,
                 syntax,
             );
+            doc.apply_indent_config(indent_style, indent_spaces);
             doc.disk_fingerprint = fp;
             doc.mark_saved();
 
@@ -2377,7 +2388,14 @@ impl OxideWorkspace {
                 Ok(()) => {
                     let should_update_syntax = detected != "plain"
                         && (doc.syntax_id == "plain" || update_syntax_from_path);
+                    let syntax_changed =
+                        should_update_syntax && !doc.syntax_id.eq_ignore_ascii_case(&detected);
                     doc.set_file_path(path.clone(), should_update_syntax.then_some(detected));
+                    if syntax_changed && !doc.indent_customized {
+                        let (indent_style, indent_spaces) =
+                            ed.syntax_registry.default_indent_for(&doc.syntax_id);
+                        doc.apply_indent_config(indent_style, indent_spaces);
+                    }
                     doc.disk_fingerprint = file_fingerprint(&path);
                     doc.mark_saved();
                     save_result = Ok(Some((doc.id.clone(), doc.display_title())));
@@ -2751,6 +2769,11 @@ impl OxideWorkspace {
                         target_path.clone(),
                         should_update_syntax.then_some(detected),
                     );
+                    if should_update_syntax && !doc.indent_customized {
+                        let (indent_style, indent_spaces) =
+                            ed.syntax_registry.default_indent_for(&doc.syntax_id);
+                        doc.apply_indent_config(indent_style, indent_spaces);
+                    }
                     doc.disk_fingerprint = file_fingerprint(&target_path);
                     doc.mark_saved();
                     save_result = Ok(Some((doc.id.clone(), doc.display_title())));
@@ -3377,6 +3400,7 @@ impl OxideWorkspace {
         let current_spaces = self.editor.update(cx, |ed, cx| {
             let doc = ed.active_doc_mut();
             doc.indent_style = IndentStyle::Spaces;
+            doc.indent_customized = true;
             let count = doc.clamped_indent_spaces();
             cx.notify();
             count
@@ -3405,6 +3429,7 @@ impl OxideWorkspace {
         let notice = self.editor.update(cx, |ed, cx| {
             let doc = ed.active_doc_mut();
             doc.indent_style = style;
+            doc.indent_customized = true;
             let spaces = doc.clamped_indent_spaces();
             cx.notify();
             format_indent_notice(style, spaces)
@@ -3420,6 +3445,7 @@ impl OxideWorkspace {
         let (spaces, notice) = self.editor.update(cx, |ed, cx| {
             let doc = ed.active_doc_mut();
             doc.indent_style = IndentStyle::Spaces;
+            doc.indent_customized = true;
             let count = doc.clamped_indent_spaces();
             cx.notify();
             (count, format_indent_notice(IndentStyle::Spaces, count))
@@ -3440,6 +3466,7 @@ impl OxideWorkspace {
             let doc = ed.active_doc_mut();
             doc.indent_style = IndentStyle::Spaces;
             doc.indent_spaces = clamped;
+            doc.indent_customized = true;
             cx.notify();
         });
         self.show_indent_picker = false;
@@ -3465,11 +3492,18 @@ impl OxideWorkspace {
     }
 
     pub fn select_syntax(&mut self, syntax_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, |ed, cx| {
-            ed.active_doc_mut().syntax_id = syntax_id;
+        let notice = self.editor.update(cx, |ed, cx| {
+            let (indent_style, indent_spaces) = ed.syntax_registry.default_indent_for(&syntax_id);
+            let syntax_name = ed.syntax_registry.display_name(&syntax_id);
+            let doc = ed.active_doc_mut();
+            doc.syntax_id = syntax_id;
+            doc.apply_indent_config(indent_style, indent_spaces);
+            doc.indent_customized = false;
             cx.notify();
+            format!("Syntax: {} ({})", syntax_name, doc.indent_status_label())
         });
         self.show_syntax_picker = false;
+        self.set_status_notice(notice);
         self.focus_editor(window, cx);
         self.run_autosave_pass(false, cx);
     }
@@ -3493,6 +3527,13 @@ impl OxideWorkspace {
         let new_palette = self.editor.update(cx, |ed, cx| {
             ed.syntax_registry = syn_reg;
             ed.syntax_generation = ed.syntax_generation.wrapping_add(1);
+            for doc in &mut ed.documents {
+                if !doc.indent_customized {
+                    let (indent_style, indent_spaces) =
+                        ed.syntax_registry.default_indent_for(&doc.syntax_id);
+                    doc.apply_indent_config(indent_style, indent_spaces);
+                }
+            }
             ed.theme_registry = theme_reg;
             if let Some(resolved) = ed.theme_registry.resolve_id(&ed.settings.theme_id) {
                 ed.settings.theme_id = resolved;

@@ -1690,6 +1690,82 @@ fn last_update_check_date_persists_sanitizes_and_inherits_to_secondary_windows()
     assert!(parsed.check_updates_on_startup);
 }
 
+#[test]
+fn session_restore_falls_back_to_syntax_indent_when_legacy_entry_omits_indent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+    store.ensure_dirs().unwrap();
+
+    let yaml_file = dir.path().join("config.yaml");
+    let rs_file = dir.path().join("lib.rs");
+    fs::write(&yaml_file, "name: oxidepad\n").unwrap();
+    fs::write(&rs_file, "fn hi() {}\n").unwrap();
+
+    let manifest_json = serde_json::json!({
+        "settings": AppSettings::default(),
+        "active_tab_index": 0,
+        "next_untitled_index": 4,
+        "tabs": [
+            {
+                "id": "tab-1",
+                "title": "config.yaml",
+                "file_path": yaml_file,
+                "syntax_id": "yaml",
+                "line_ending": "lf",
+                "cursor_offset": 0,
+                "has_unsaved_buffer": false
+            },
+            {
+                "id": "tab-2",
+                "title": "lib.rs",
+                "file_path": rs_file,
+                "syntax_id": "rust",
+                "line_ending": "lf",
+                "indent_style": "spaces",
+                "indent_spaces": 8,
+                "cursor_offset": 0,
+                "has_unsaved_buffer": false
+            },
+            {
+                "id": "tab-3",
+                "title": "Untitled 1",
+                "file_path": null,
+                "syntax_id": "plain",
+                "line_ending": "crlf",
+                "cursor_offset": 0,
+                "has_unsaved_buffer": false
+            }
+        ],
+        "recent_files": []
+    });
+    fs::write(
+        store.manifest_path(),
+        serde_json::to_vec_pretty(&manifest_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut reg = SyntaxRegistry::new_plain_only();
+    reg.load_plugins_dir(Path::new("plugins/syntax"));
+
+    let (_, restored) = store.load_session(&reg).expect("session restores");
+    assert_eq!(restored.len(), 3);
+
+    // Legacy YAML entry without indent fields adopts yaml.toml (Spaces: 2).
+    assert_eq!(restored[0].document.indent_style, IndentStyle::Spaces);
+    assert_eq!(restored[0].document.clamped_indent_spaces(), 2);
+    assert!(!restored[0].document.indent_customized);
+
+    // Explicit per-tab override (Spaces, width 8 on Rust) is preserved and marked customized.
+    assert_eq!(restored[1].document.indent_style, IndentStyle::Spaces);
+    assert_eq!(restored[1].document.clamped_indent_spaces(), 8);
+    assert!(restored[1].document.indent_customized);
+
+    // Plain Text without indent fields defaults to Tabs (4).
+    assert_eq!(restored[2].document.indent_style, IndentStyle::Tabs);
+    assert_eq!(restored[2].document.clamped_indent_spaces(), 4);
+    assert!(!restored[2].document.indent_customized);
+}
+
 
 
 

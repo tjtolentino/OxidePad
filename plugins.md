@@ -8,6 +8,8 @@ Create a `.toml` file in `plugins/syntax/` (or `%LOCALAPPDATA%\OxidePad\plugins\
 id = "lua"
 name = "Lua"
 extensions = ["lua"]
+indent_style = "spaces" # optional: "tabs" (default) or "spaces"
+indent_spaces = 2       # optional: 1-16 (default: 4)
 line_comments = ["--"]
 block_comment_start = "--[["
 block_comment_end = "]]"

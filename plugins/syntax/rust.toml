@@ -1,6 +1,8 @@
 id = "rust"
 name = "Rust"
 extensions = ["rs"]
+indent_style = "tabs"
+indent_spaces = 4
 line_comments = ["//"]
 block_comment_start = "/*"
 block_comment_end = "*/"

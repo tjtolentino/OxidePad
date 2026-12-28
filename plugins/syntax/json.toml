@@ -1,6 +1,8 @@
 id = "json"
 name = "JSON"
 extensions = ["json", "jsonc", "jsonl"]
+indent_style = "spaces"
+indent_spaces = 2
 line_comments = ["//"]
 block_comment_start = "/*"
 block_comment_end = "*/"

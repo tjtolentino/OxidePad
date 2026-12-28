@@ -1,6 +1,8 @@
 id = "yaml"
 name = "YAML"
 extensions = ["yaml", "yml"]
+indent_style = "spaces"
+indent_spaces = 2
 line_comments = ["#"]
 
 [[rules]]

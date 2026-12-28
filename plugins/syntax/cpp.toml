@@ -1,6 +1,8 @@
 id = "cpp"
 name = "C / C++"
 extensions = ["c", "h", "cpp", "hpp", "cc", "cxx", "hxx"]
+indent_style = "tabs"
+indent_spaces = 4
 line_comments = ["//"]
 block_comment_start = "/*"
 block_comment_end = "*/"

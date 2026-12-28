@@ -2,6 +2,7 @@
 name = "oxidepad"
 version = "26.12.28"
 edition = "2024"
+default-run = "oxidepad"
 authors = ["tjtolentino"]
 description = "Clean, GPU-accelerated tabbed notepad replacement built with Rust and GPUI"
 license = "MIT"

@@ -4,6 +4,7 @@ use std::path::Path;
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::editor::{DEFAULT_INDENT_SPACES, IndentStyle, MAX_INDENT_SPACES, MIN_INDENT_SPACES};
 use crate::syntax::{CompiledRule, RegexSyntaxModule, TokenKind};
 
 /// Maximum plugin manifest file size (256 KiB) to prevent memory exhaustion from malformed files.
@@ -32,6 +33,10 @@ pub struct PluginSyntaxManifest {
     pub name: String,
     #[serde(default)]
     pub extensions: Vec<String>,
+    #[serde(default, alias = "indent_type")]
+    pub indent_style: Option<IndentStyle>,
+    #[serde(default, alias = "indent_size")]
+    pub indent_spaces: Option<usize>,
     #[serde(default)]
     pub line_comments: Vec<String>,
     #[serde(default)]
@@ -160,12 +165,27 @@ impl PluginSyntaxManifest {
             );
         }
 
+        let indent_style = self.indent_style.unwrap_or(IndentStyle::Tabs);
+        let indent_spaces = match self.indent_spaces {
+            Some(spaces) if (MIN_INDENT_SPACES..=MAX_INDENT_SPACES).contains(&spaces) => spaces,
+            Some(spaces) => bail!(
+                "syntax plugin '{}' indent_spaces ({}) must be between {} and {}",
+                trimmed_id,
+                spaces,
+                MIN_INDENT_SPACES,
+                MAX_INDENT_SPACES
+            ),
+            None => DEFAULT_INDENT_SPACES,
+        };
+
         let normalized_id = trimmed_id.to_ascii_lowercase();
         Ok(RegexSyntaxModule {
             icon_name: normalized_id.clone(),
             id: normalized_id,
             name: trimmed_name.to_owned(),
             extensions,
+            indent_style,
+            indent_spaces,
             line_comments,
             block_comment,
             rules: compiled_rules,

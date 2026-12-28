@@ -649,47 +649,54 @@ pub fn render_active_submenu(
         palette,
     } = props;
 
-    let (raw_top, raw_left, raw_width, items) = match submenu {
+    let (raw_top, raw_left, raw_width, raw_max_height, items) = match submenu {
         ActiveSubmenu::RecentFiles => (
             88.0_f32,
             276.0_f32,
-            316.0_f32,
+            420.0_f32,
+            480.0_f32,
             build_recent_files_submenu_items(recent_files, starred_recent_files, palette, cx),
         ),
         ActiveSubmenu::TabPosition => (
             124.0_f32,
             388.0_f32,
             214.0_f32,
+            360.0_f32,
             build_tab_position_submenu_items(settings, palette, cx),
         ),
         ActiveSubmenu::Themes => (
             152.0_f32,
             388.0_f32,
             224.0_f32,
+            360.0_f32,
             build_themes_submenu_items(themes, resolved_theme_id, palette, cx),
         ),
         ActiveSubmenu::FontFamily => (
             180.0_f32,
             388.0_f32,
             244.0_f32,
+            360.0_f32,
             build_font_family_submenu_items(settings, preferred_fonts, other_fonts, palette, cx),
         ),
         ActiveSubmenu::FontSize => (
             208.0_f32,
             388.0_f32,
             180.0_f32,
+            360.0_f32,
             build_font_size_submenu_items(settings, palette, cx),
         ),
         ActiveSubmenu::Zoom => (
             236.0_f32,
             388.0_f32,
             220.0_f32,
+            360.0_f32,
             build_zoom_submenu_items(settings, palette, cx),
         ),
         ActiveSubmenu::Indentation => (
             264.0_f32,
             388.0_f32,
             220.0_f32,
+            360.0_f32,
             build_indentation_submenu_items(
                 active_indent_style,
                 active_indent_spaces,
@@ -699,16 +706,16 @@ pub fn render_active_submenu(
         ),
     };
 
-    const SUBMENU_MAX_HEIGHT: f32 = 360.0;
     const EDGE_MARGIN: f32 = 8.0;
     let viewport_w = f32::from(viewport_size.width);
     let viewport_h = f32::from(viewport_size.height);
     let clamped_width = raw_width.min((viewport_w - EDGE_MARGIN * 2.0).max(160.0));
     let max_left = (viewport_w - clamped_width - EDGE_MARGIN).max(EDGE_MARGIN);
-    let max_height = SUBMENU_MAX_HEIGHT.min((viewport_h - 48.0).max(120.0));
+    let max_height = raw_max_height.min((viewport_h - 48.0).max(120.0));
     let max_top = (viewport_h - max_height - EDGE_MARGIN).max(32.0);
     let left_px = px(raw_left.clamp(EDGE_MARGIN, max_left));
     let top_px = px(raw_top.clamp(32.0, max_top));
+    let is_recent_files = submenu == ActiveSubmenu::RecentFiles;
 
     div()
         .id("active-flyout-submenu")
@@ -723,10 +730,10 @@ pub fn render_active_submenu(
         .border_1()
         .border_color(palette.border)
         .bg(palette.elevated_bg)
-        .p(px(5.0))
+        .p(px(if is_recent_files { 6.0 } else { 5.0 }))
         .flex()
         .flex_col()
-        .gap(px(1.0))
+        .gap(px(if is_recent_files { 2.0 } else { 1.0 }))
         .text_size(px(12.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
@@ -844,9 +851,10 @@ fn render_recent_file_row(
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
-        .px(px(6.0))
-        .py(px(4.0))
+        .min_h(px(28.0))
+        .gap(px(12.0))
+        .px(px(8.0))
+        .py(px(6.0))
         .rounded(px(4.0))
         .overflow_hidden()
         .text_color(palette.text_primary)
@@ -865,7 +873,7 @@ fn render_recent_file_row(
                 .flex_1()
                 .min_w(px(0.0))
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .overflow_hidden()
                 .child(
                     div()
@@ -874,8 +882,8 @@ fn render_recent_file_row(
                         .flex_shrink_0()
                         .items_center()
                         .justify_center()
-                        .w(px(20.0))
-                        .h(px(20.0))
+                        .w(px(22.0))
+                        .h(px(22.0))
                         .rounded(px(4.0))
                         .text_size(px(13.0))
                         .text_color(star_color)
@@ -904,7 +912,7 @@ fn render_recent_file_row(
         .child(
             div()
                 .flex_shrink_0()
-                .text_size(px(10.5))
+                .text_size(px(11.0))
                 .text_color(palette.text_muted)
                 .child(SharedString::from(parent_hint)),
         )
@@ -1201,7 +1209,7 @@ fn format_recent_file_label(path: &Path) -> (String, String) {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let max_parent_chars = 22usize;
+    let max_parent_chars = 28usize;
     let char_count = parent_str.chars().count();
     let compact_parent = if char_count <= max_parent_chars {
         parent_str

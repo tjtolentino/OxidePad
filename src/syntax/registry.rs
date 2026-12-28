@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::editor::Document;
+use crate::editor::{DEFAULT_INDENT_SPACES, Document, IndentStyle};
 use crate::syntax::{
     HighlightSpan, RegexSyntaxModule, SyntaxModule, load_plugins_from_dir,
 };
@@ -122,6 +122,14 @@ impl SyntaxRegistry {
         self.get(id)
             .map(|m| m.name().to_owned())
             .unwrap_or_else(|| "Plain Text".to_owned())
+    }
+
+    /// Returns `(indent_style, indent_spaces)` configured for `syntax_id`, falling back
+    /// to `(IndentStyle::Tabs, DEFAULT_INDENT_SPACES)` when missing or unknown.
+    pub fn default_indent_for(&self, syntax_id: &str) -> (IndentStyle, usize) {
+        self.get(syntax_id)
+            .map(|m| (m.default_indent_style(), m.default_indent_spaces()))
+            .unwrap_or((IndentStyle::Tabs, DEFAULT_INDENT_SPACES))
     }
 
     pub fn available_syntaxes(&self) -> Vec<SyntaxInfo> {

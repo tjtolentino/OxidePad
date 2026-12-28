@@ -14,6 +14,14 @@ const MAX_REPLACE_ALL_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum document byte budget enforced on clipboard pastes (matches `MAX_DOCUMENT_FILE_BYTES`).
 pub const MAX_DOCUMENT_BYTES: usize = 50 * 1024 * 1024;
 const MAX_FIND_MATCHES: usize = 100_000;
+/// Maximum selection byte length eligible for automatic same-text occurrence highlighting.
+const MAX_SELECTION_OCCURRENCE_BYTES: usize = 512;
+/// Maximum viewport byte window scanned for selection occurrences (guards minified blobs).
+const MAX_SELECTION_OCCURRENCE_WINDOW_BYTES: usize = 256 * 1024;
+/// Maximum occurrence highlights collected in a single viewport pass.
+const MAX_SELECTION_OCCURRENCES_PER_VIEW: usize = 2_048;
+/// Maximum byte distance scanned in one direction when locating a matching bracket partner.
+const MAX_BRACKET_SCAN_BYTES: usize = 256 * 1024;
 
 /// Allowed bounds and default width for space-based indentation.
 pub const MIN_INDENT_SPACES: usize = 1;
@@ -23,8 +31,10 @@ pub const DEFAULT_INDENT_SPACES: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum IndentStyle {
+    #[serde(alias = "space")]
     Spaces,
     #[default]
+    #[serde(alias = "tab")]
     Tabs,
 }
 
@@ -194,6 +204,7 @@ pub struct Document {
     pub line_ending: LineEnding,
     pub indent_style: IndentStyle,
     pub indent_spaces: usize,
+    pub indent_customized: bool,
     pub disk_fingerprint: Option<(u64, Option<SystemTime>)>,
     rope: Rope,
     anchor: usize,
@@ -225,6 +236,7 @@ impl Document {
             line_ending: default_line_ending,
             indent_style: IndentStyle::default(),
             indent_spaces: DEFAULT_INDENT_SPACES,
+            indent_customized: false,
             disk_fingerprint: None,
             rope: Rope::new(),
             anchor: 0,
@@ -263,6 +275,7 @@ impl Document {
             line_ending,
             indent_style: IndentStyle::default(),
             indent_spaces: DEFAULT_INDENT_SPACES,
+            indent_customized: false,
             disk_fingerprint: None,
             rope: Rope::from_str(&normalized),
             anchor: 0,
@@ -456,6 +469,11 @@ impl Document {
 
     pub fn clamped_indent_spaces(&self) -> usize {
         self.indent_spaces.clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES)
+    }
+
+    pub fn apply_indent_config(&mut self, style: IndentStyle, spaces: usize) {
+        self.indent_style = style;
+        self.indent_spaces = spaces.clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES);
     }
 
     pub fn indent_status_label(&self) -> String {
@@ -1752,6 +1770,190 @@ impl Document {
 
     pub fn file_extension(&self) -> Option<String> {
         path_extension_or_filename(self.file_path.as_deref())
+    }
+
+    /// Finds exact (case-sensitive) occurrences of the currently selected text intersecting
+    /// `visible_range`, excluding any match that overlaps the active selection itself.
+    pub fn find_selection_occurrences_in_range(
+        &self,
+        visible_range: Range<usize>,
+    ) -> Vec<Range<usize>> {
+        if !self.has_selection() {
+            return Vec::new();
+        }
+        let sel = self.selected_range();
+        if sel.len() > MAX_SELECTION_OCCURRENCE_BYTES {
+            return Vec::new();
+        }
+        let needle = self.slice_bytes(sel.clone());
+        if needle.trim().is_empty() {
+            return Vec::new();
+        }
+
+        let total = self.len_bytes();
+        let vis_start = self.clamp_to_char_boundary(visible_range.start.min(total));
+        let vis_end = self
+            .clamp_to_char_boundary(visible_range.end.min(total))
+            .max(vis_start);
+        if vis_start == vis_end {
+            return Vec::new();
+        }
+
+        // Expand slightly past the viewport edges so multi-line matches straddling the top
+        // or bottom visible line are still detected cleanly.
+        let scan_start = self.clamp_to_char_boundary(vis_start.saturating_sub(needle.len()));
+        let scan_end = self.clamp_to_char_boundary(vis_end.saturating_add(needle.len()).min(total));
+        let mut matches = Vec::new();
+
+        if scan_end.saturating_sub(scan_start) <= MAX_SELECTION_OCCURRENCE_WINDOW_BYTES {
+            let window_text = self.slice_bytes(scan_start..scan_end);
+            find_matches_in_str_into(
+                &window_text,
+                &needle,
+                true,
+                scan_start,
+                MAX_SELECTION_OCCURRENCES_PER_VIEW,
+                &mut matches,
+            );
+        } else if !needle.contains('\n') {
+            // Bounded per-line fallback when the viewport contains multi-MB minified lines.
+            let first_line = self.rope.byte_to_line(vis_start);
+            let last_line = self.rope.byte_to_line(vis_end.saturating_sub(1));
+            let mut scanned_bytes = 0usize;
+            for line_idx in first_line..=last_line {
+                let line_range = self.line_byte_range(line_idx);
+                let budget = MAX_SELECTION_OCCURRENCE_WINDOW_BYTES.saturating_sub(scanned_bytes);
+                if budget < needle.len() {
+                    break;
+                }
+                let capped_end = self.clamp_to_char_boundary(
+                    line_range.start.saturating_add(budget).min(line_range.end),
+                );
+                let line_slice = self.slice_bytes(line_range.start..capped_end);
+                scanned_bytes += line_slice.len();
+                find_matches_in_str_into(
+                    &line_slice,
+                    &needle,
+                    true,
+                    line_range.start,
+                    MAX_SELECTION_OCCURRENCES_PER_VIEW,
+                    &mut matches,
+                );
+                if matches.len() >= MAX_SELECTION_OCCURRENCES_PER_VIEW {
+                    break;
+                }
+            }
+        }
+
+        matches.retain(|m| {
+            m.end > vis_start && m.start < vis_end && (m.end <= sel.start || m.start >= sel.end)
+        });
+        matches
+    }
+
+    /// When the cursor (with no active selection) is at or right after `(`, `[`, `{`
+    /// (or their closing partners `)`, `]`, `}`), returns `(open_range, close_range)`
+    /// for the matching bracket pair.
+    pub fn matching_bracket_pair(&self) -> Option<(Range<usize>, Range<usize>)> {
+        if self.has_selection() {
+            return None;
+        }
+        let cursor = self.clamp_to_char_boundary(self.head);
+        let char_at = self.char_at_byte(cursor);
+        let char_before = self.char_before_byte(cursor);
+
+        // Priority: opening bracket directly at cursor (`|(`), opening bracket right before
+        // cursor (`(|`), closing bracket right before cursor (`)|`), closing bracket at cursor (`|)`).
+        if let Some(open_ch) = char_at
+            && let Some(close_ch) = matching_closing_bracket(open_ch)
+            && let Some(pair) = self.find_matching_closing_bracket(cursor, open_ch, close_ch)
+        {
+            return Some(pair);
+        }
+        if let Some(open_ch) = char_before
+            && let Some(close_ch) = matching_closing_bracket(open_ch)
+            && let Some(prev_byte) = cursor.checked_sub(open_ch.len_utf8())
+            && let Some(pair) = self.find_matching_closing_bracket(prev_byte, open_ch, close_ch)
+        {
+            return Some(pair);
+        }
+        if let Some(close_ch) = char_before
+            && let Some(open_ch) = matching_opening_bracket(close_ch)
+            && let Some(prev_byte) = cursor.checked_sub(close_ch.len_utf8())
+            && let Some(pair) = self.find_matching_opening_bracket(prev_byte, open_ch, close_ch)
+        {
+            return Some(pair);
+        }
+        if let Some(close_ch) = char_at
+            && let Some(open_ch) = matching_opening_bracket(close_ch)
+            && let Some(pair) = self.find_matching_opening_bracket(cursor, open_ch, close_ch)
+        {
+            return Some(pair);
+        }
+        None
+    }
+
+    fn find_matching_closing_bracket(
+        &self,
+        open_byte: usize,
+        open_ch: char,
+        close_ch: char,
+    ) -> Option<(Range<usize>, Range<usize>)> {
+        let start_byte = open_byte + open_ch.len_utf8();
+        let total = self.len_bytes();
+        if start_byte >= total {
+            return None;
+        }
+        let scan_end =
+            self.clamp_to_char_boundary(start_byte.saturating_add(MAX_BRACKET_SCAN_BYTES).min(total));
+        let mut depth = 1usize;
+        let mut offset = start_byte;
+
+        for ch in self.rope.byte_slice(start_byte..scan_end).chars() {
+            if ch == open_ch {
+                depth += 1;
+            } else if ch == close_ch {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((open_byte..start_byte, offset..(offset + ch.len_utf8())));
+                }
+            }
+            offset += ch.len_utf8();
+        }
+        None
+    }
+
+    fn find_matching_opening_bracket(
+        &self,
+        close_byte: usize,
+        open_ch: char,
+        close_ch: char,
+    ) -> Option<(Range<usize>, Range<usize>)> {
+        let scan_start =
+            self.clamp_to_char_boundary(close_byte.saturating_sub(MAX_BRACKET_SCAN_BYTES));
+        let close_char_idx = self.rope.byte_to_char(close_byte);
+        let mut chars = self.rope.chars_at(close_char_idx);
+        let mut depth = 1usize;
+        let mut offset = close_byte;
+
+        while offset > scan_start {
+            let Some(ch) = chars.prev() else {
+                break;
+            };
+            offset = offset.saturating_sub(ch.len_utf8());
+            if ch == close_ch {
+                depth += 1;
+            } else if ch == open_ch {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((
+                        offset..(offset + ch.len_utf8()),
+                        close_byte..(close_byte + close_ch.len_utf8()),
+                    ));
+                }
+            }
+        }
+        None
     }
 }
 

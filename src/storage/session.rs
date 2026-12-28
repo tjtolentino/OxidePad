@@ -192,9 +192,11 @@ pub struct TabSessionEntry {
     pub syntax_id: String,
     pub line_ending: LineEnding,
     #[serde(default)]
-    pub indent_style: IndentStyle,
-    #[serde(default = "default_tab_spaces")]
-    pub indent_spaces: usize,
+    pub indent_style: Option<IndentStyle>,
+    #[serde(default)]
+    pub indent_spaces: Option<usize>,
+    #[serde(default)]
+    pub indent_customized: bool,
     pub cursor_offset: usize,
     pub has_unsaved_buffer: bool,
     #[serde(default)]
@@ -847,8 +849,9 @@ impl SessionStore {
                 file_path: doc.file_path.clone(),
                 syntax_id: doc.syntax_id.clone(),
                 line_ending: doc.line_ending,
-                indent_style: doc.indent_style,
-                indent_spaces: doc.clamped_indent_spaces(),
+                indent_style: Some(doc.indent_style),
+                indent_spaces: Some(doc.clamped_indent_spaces()),
+                indent_customized: doc.indent_customized,
                 cursor_offset: doc.cursor_offset(),
                 has_unsaved_buffer: keep_recovery_buffer,
                 disk_len,
@@ -1003,10 +1006,18 @@ impl SessionStore {
             );
             doc.disk_fingerprint = disk_fp;
             doc.line_ending = entry.line_ending;
-            doc.indent_style = entry.indent_style;
-            doc.indent_spaces = entry
+            let (default_indent_style, default_indent_spaces) =
+                syntax_registry.default_indent_for(&doc.syntax_id);
+            let restored_style = entry.indent_style.unwrap_or(default_indent_style);
+            let restored_spaces = entry
                 .indent_spaces
+                .unwrap_or(default_indent_spaces)
                 .clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES);
+            doc.apply_indent_config(restored_style, restored_spaces);
+            doc.indent_customized = entry.indent_customized
+                || (entry.indent_style.is_some()
+                    && (restored_style != default_indent_style
+                        || restored_spaces != default_indent_spaces));
             doc.set_cursor(entry.cursor_offset);
             if is_recovered_dirty {
                 doc.mark_dirty_recovered();
@@ -1466,8 +1477,9 @@ fn build_manifest_json(
                 file_path: doc.file_path.clone(),
                 syntax_id: doc.syntax_id.clone(),
                 line_ending: doc.line_ending,
-                indent_style: doc.indent_style,
-                indent_spaces: doc.clamped_indent_spaces(),
+                indent_style: Some(doc.indent_style),
+                indent_spaces: Some(doc.clamped_indent_spaces()),
+                indent_customized: doc.indent_customized,
                 cursor_offset: doc.cursor_offset(),
                 has_unsaved_buffer: doc.file_path.is_none() || doc.is_dirty(),
                 disk_len,
@@ -1573,8 +1585,9 @@ impl SessionStore {
                 file_path: doc.file_path.clone(),
                 syntax_id: doc.syntax_id.clone(),
                 line_ending: doc.line_ending,
-                indent_style: doc.indent_style,
-                indent_spaces: doc.clamped_indent_spaces(),
+                indent_style: Some(doc.indent_style),
+                indent_spaces: Some(doc.clamped_indent_spaces()),
+                indent_customized: doc.indent_customized,
                 cursor_offset: doc.cursor_offset(),
                 has_unsaved_buffer: keep_recovery_buffer,
                 disk_len,

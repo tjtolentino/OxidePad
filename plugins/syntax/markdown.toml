@@ -1,6 +1,8 @@
 id = "markdown"
 name = "Markdown"
 extensions = ["md", "markdown", "mdx"]
+indent_style = "spaces"
+indent_spaces = 2
 block_comment_start = "<!--"
 block_comment_end = "-->"
 

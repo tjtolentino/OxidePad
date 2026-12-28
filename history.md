@@ -60,3 +60,7 @@
 ## 2026-12-28
 
 - Limited automatic startup update checks to once per day, while opening **Help → About OxidePad** always triggers a manual update check with live status and a **Check Again** button.
+- Added language-specific indentation defaults (tabs or spaces and indent width) to all syntax plugin files, automatically applied when opening files or switching syntax while defaulting to Tabs if omitted.
+- Highlighted matching occurrences across the editor when selecting text, and highlighted matching `()`, `[]`, and `{}` bracket pairs when the cursor is at or right after a bracket.
+- Widened and increased the height and row spacing of the Recent Files menu so entries are easier to read and click.
+- Added three Matrix-inspired terminal themes (**Terminal Green**, **Terminal Blue**, and **Terminal Orange**) and darkened the **Oxide Dark** theme.

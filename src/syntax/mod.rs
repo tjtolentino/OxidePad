@@ -6,6 +6,8 @@ use std::ops::Range;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
+use crate::editor::{DEFAULT_INDENT_SPACES, IndentStyle};
+
 pub use plugin_loader::{PluginSyntaxManifest, SyntaxRuleSpec, load_plugins_from_dir};
 pub use registry::{FileTypeFilter, SyntaxFileTypeGroup, SyntaxInfo, SyntaxRegistry};
 
@@ -46,6 +48,12 @@ pub trait SyntaxModule: Send + Sync {
         self.id()
     }
     fn extensions(&self) -> &[String];
+    fn default_indent_style(&self) -> IndentStyle {
+        IndentStyle::Tabs
+    }
+    fn default_indent_spaces(&self) -> usize {
+        DEFAULT_INDENT_SPACES
+    }
     fn is_external_plugin(&self) -> bool {
         false
     }
@@ -110,6 +118,8 @@ pub struct RegexSyntaxModule {
     pub name: String,
     pub icon_name: String,
     pub extensions: Vec<String>,
+    pub indent_style: IndentStyle,
+    pub indent_spaces: usize,
     pub line_comments: Vec<String>,
     pub block_comment: Option<(String, String)>,
     pub rules: Vec<CompiledRule>,
@@ -123,6 +133,8 @@ impl RegexSyntaxModule {
             name: "Plain Text".to_owned(),
             icon_name: "plain".to_owned(),
             extensions: vec!["txt".to_owned(), "text".to_owned(), "log".to_owned()],
+            indent_style: IndentStyle::Tabs,
+            indent_spaces: DEFAULT_INDENT_SPACES,
             line_comments: Vec::new(),
             block_comment: None,
             rules: Vec::new(),
@@ -146,6 +158,14 @@ impl SyntaxModule for RegexSyntaxModule {
 
     fn extensions(&self) -> &[String] {
         &self.extensions
+    }
+
+    fn default_indent_style(&self) -> IndentStyle {
+        self.indent_style
+    }
+
+    fn default_indent_spaces(&self) -> usize {
+        self.indent_spaces
     }
 
     fn is_external_plugin(&self) -> bool {

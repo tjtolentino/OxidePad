@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use oxidepad::editor::Document;
+use oxidepad::editor::{Document, IndentStyle};
 use oxidepad::syntax::{SyntaxRegistry, TokenKind};
 
 #[test]
@@ -332,5 +332,82 @@ line_comments = ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"]
     );
     assert_eq!(spans.len(), 1);
     assert_eq!(spans[0].kind, TokenKind::Plain);
+}
+
+#[test]
+fn bundled_syntax_plugins_load_indent_settings_and_default_missing_to_tabs() {
+    let mut reg = SyntaxRegistry::new_plain_only();
+    assert_eq!(reg.default_indent_for("plain"), (IndentStyle::Tabs, 4));
+    assert_eq!(reg.default_indent_for("unknown"), (IndentStyle::Tabs, 4));
+
+    let count = reg.load_plugins_dir(Path::new("plugins/syntax"));
+    assert_eq!(count, 15);
+    assert!(reg.load_warnings.is_empty(), "{:?}", reg.load_warnings);
+
+    let expected = [
+        ("batch", IndentStyle::Tabs, 4),
+        ("cpp", IndentStyle::Tabs, 4),
+        ("css", IndentStyle::Spaces, 2),
+        ("dockerfile", IndentStyle::Tabs, 4),
+        ("go", IndentStyle::Tabs, 4),
+        ("html", IndentStyle::Spaces, 2),
+        ("json", IndentStyle::Spaces, 2),
+        ("markdown", IndentStyle::Spaces, 2),
+        ("python", IndentStyle::Tabs, 4),
+        ("rust", IndentStyle::Tabs, 4),
+        ("shell", IndentStyle::Tabs, 4),
+        ("sql", IndentStyle::Tabs, 4),
+        ("toml", IndentStyle::Spaces, 2),
+        ("typescript", IndentStyle::Spaces, 2),
+        ("yaml", IndentStyle::Spaces, 2),
+    ];
+    for (id, style, spaces) in expected {
+        assert_eq!(
+            reg.default_indent_for(id),
+            (style, spaces),
+            "unexpected indent config for syntax '{id}'"
+        );
+    }
+
+    // Custom plugins: missing fields default to Tabs/4; aliases work; invalid values warn.
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        temp.path().join("no_indent.toml"),
+        "id = \"no_indent\"\nname = \"No Indent\"\nextensions = [\"ni\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("width_only.toml"),
+        "id = \"width_only\"\nname = \"Width Only\"\nextensions = [\"wo\"]\nindent_spaces = 2\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("aliases.toml"),
+        "id = \"aliases\"\nname = \"Aliases\"\nextensions = [\"al\"]\nindent_type = \"space\"\nindent_size = 3\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("zero_spaces.toml"),
+        "id = \"zero_spaces\"\nname = \"Zero\"\nextensions = [\"zs\"]\nindent_style = \"spaces\"\nindent_spaces = 0\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("too_wide.toml"),
+        "id = \"too_wide\"\nname = \"Too Wide\"\nextensions = [\"tw\"]\nindent_style = \"spaces\"\nindent_spaces = 17\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("bad_style.toml"),
+        "id = \"bad_style\"\nname = \"Bad Style\"\nextensions = [\"bs\"]\nindent_style = \"mixed\"\n",
+    )
+    .unwrap();
+
+    let mut custom_reg = SyntaxRegistry::new_plain_only();
+    let loaded = custom_reg.load_plugins_dir(temp.path());
+    assert_eq!(loaded, 3);
+    assert_eq!(custom_reg.load_warnings.len(), 3);
+    assert_eq!(custom_reg.default_indent_for("no_indent"), (IndentStyle::Tabs, 4));
+    assert_eq!(custom_reg.default_indent_for("width_only"), (IndentStyle::Tabs, 2));
+    assert_eq!(custom_reg.default_indent_for("aliases"), (IndentStyle::Spaces, 3));
 }
 

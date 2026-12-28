@@ -1,6 +1,8 @@
 id = "css"
 name = "CSS"
 extensions = ["css", "scss"]
+indent_style = "spaces"
+indent_spaces = 2
 line_comments = ["//"]
 block_comment_start = "/*"
 block_comment_end = "*/"

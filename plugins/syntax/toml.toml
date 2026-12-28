@@ -1,6 +1,8 @@
 id = "toml"
 name = "TOML / INI"
 extensions = ["toml", "ini", "cfg", "conf"]
+indent_style = "spaces"
+indent_spaces = 2
 line_comments = ["#", ";"]
 
 [[rules]]

@@ -10,7 +10,7 @@ OxidePad is a fast, minimal, GPU-accelerated tabbed notepad replacement built in
 - **Flexible Tabbed Workspace**: Position tabs on the **Top**, **Left**, or **Right**, reorder tabs by drag-and-drop, right-click menu, or `Ctrl+Shift+PageUp`/`PageDown`, scroll overflowing tab bars via mouse wheel or arrow controls with a pinned `+` button and auto-scroll to the active tab, double-click empty tab-bar space to open a new tab, rename untitled scratch tabs inline (double-click, right-click, or `F2`), with recent-file history (including starred favorites that survive Clear Recent Files) and closed-tab restoration.
 - **Smart Editing, Zoom & Hidden Characters**: Auto-closes `()`, `[]`, and `{}` pairs (with selection wrapping, smart skip-over, paired `Backspace`, and indented `Enter` expansion), highlights clickable web URLs (`Ctrl+Click`), supports independent editor zoom levels (`50%–300%` via `View → Zoom`, `Ctrl+Mouse Scroll`, or `Ctrl+`/`Ctrl-`/`Ctrl+0`), and includes a **Show Hidden Characters** toggle (`View → Show Hidden Characters` / `Ctrl+Shift+8`) for spaces, tabs, line endings (`CRLF`/`LF`), and invisible characters.
 - **Plugin-Driven Syntax Highlighting**: All language definitions live externally in `plugins\syntax\*.toml` (15 languages included), populate the Save / Save As file-type list and default extension automatically, and can be extended or hot-reloaded without recompiling.
-- **Plugin-Driven Color Themes**: Dark and light schemes load from `plugins\themes\*.toml` (includes Oxide Dark, Oxide Light, Nord, and Paper Light).
+- **Plugin-Driven Color Themes**: Dark and light schemes load from `plugins\themes\*.toml` (includes Oxide Dark, Oxide Light, Nord, Paper Light, Terminal Green, Terminal Blue, and Terminal Orange).
 - **Autosave & Crash-Safe Session Restore**: Flushes private recovery snapshots within ~500ms of edits (plus tab switches, focus loss, and exit), keeps a backup session manifest (`session.json.bak`), recovers missing/offline file-backed tabs and orphan buffers after crashes or power loss, and remembers per-tab indentation and workspace preferences across restarts.
 - **Per-Tab Indentation**: Defaults to **Tabs**, with the option to switch any tab to **Spaces** (presets or custom `1–16` spaces) from the status bar or `View → Indentation`, remembered independently per tab.
 - **Startup Self-Update**: Checks GitHub Releases once at startup (can be toggled under `Help → Check for Updates on Startup`) with status-bar feedback, prompts before updating, safely downloads and extracts the latest release into the same folder as the running app after closing running instances and autosaving open tabs, and opens the GitHub release notes in a new `"New Updates"` tab after relaunching.
@@ -56,5 +56,5 @@ OxidePad is a fast, minimal, GPU-accelerated tabbed notepad replacement built in
 <!-- LATEST_SHA256_START -->
 - **Version:** `26.12.28`
 - **File:** `oxidepad.exe`
-- **SHA-256:** `15540263BD0B6F77376FDC70F4E9BE564224EDD227A82F74C2F33DC43B3332B5`
+- **SHA-256:** `EEDAE03A9135D05341CF55F844431F30B8F5FD08617C17C4C2CDE872040C3787`
 <!-- LATEST_SHA256_END -->

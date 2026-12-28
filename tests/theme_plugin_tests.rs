@@ -7,7 +7,7 @@ use oxidepad::theme::{ThemeAppearance, ThemeRegistry, parse_hex_color};
 fn loads_all_bundled_theme_plugins_and_cycles_cleanly() {
     let mut reg = ThemeRegistry::empty();
     let count = reg.load_themes_dir(Path::new("plugins/themes"));
-    assert_eq!(count, 4, "expected 4 theme plugins in plugins/themes");
+    assert_eq!(count, 7, "expected 7 theme plugins in plugins/themes");
     assert!(
         reg.load_warnings.is_empty(),
         "unexpected theme warnings: {:?}",
@@ -19,6 +19,11 @@ fn loads_all_bundled_theme_plugins_and_cycles_cleanly() {
 
     let light = reg.get("oxide-light").expect("oxide-light loaded");
     assert_eq!(light.appearance, ThemeAppearance::Light);
+
+    for id in ["terminal-green", "terminal-blue", "terminal-orange"] {
+        let theme = reg.get(id).unwrap_or_else(|| panic!("{id} loaded"));
+        assert_eq!(theme.appearance, ThemeAppearance::Dark);
+    }
 
     // Legacy "dark" / "light" session aliases resolve smoothly.
     assert_eq!(reg.resolve_id("dark").as_deref(), Some("oxide-dark"));

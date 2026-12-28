@@ -4,9 +4,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    GlobalElementId, InspectorElementId, LayoutId, ModifiersChangedEvent, MouseButton,
+    App, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Edges, Element,
+    ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
+    Focusable, GlobalElementId, InspectorElementId, LayoutId, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Rgba, ScrollDelta,
     ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, div, fill, point, prelude::*, px, relative, size,
@@ -26,7 +26,7 @@ use crate::editor::{
 };
 use crate::storage::AppSettings;
 use crate::syntax::{HighlightSpan, SyntaxRegistry, TokenKind};
-use crate::theme::{ThemePalette, ThemeRegistry};
+use crate::theme::{ThemeAppearance, ThemePalette, ThemeRegistry};
 
 /// One contiguous non-tab piece of a rendered visual row, positioned at its
 /// tab-stop-aligned horizontal offset from `row.text_left`.
@@ -42,6 +42,16 @@ struct ShapedChunk {
 /// Advances `current_x` to the next shared tab stop multiple of `tab_stop_px`,
 /// guaranteeing at least `min_advance_px` of separation so subpixel rounding
 /// never collapses or double-jumps a tab stop.
+/// Builds a softly rounded, 1px-outlined highlight quad for secondary highlights
+/// (same-text selection occurrences and matching bracket pairs).
+fn make_bordered_highlight_quad(bounds: Bounds<Pixels>, bg: Rgba, border: Rgba) -> PaintQuad {
+    let mut quad = fill(bounds, bg);
+    quad.corner_radii = Corners::all(px(2.0));
+    quad.border_widths = Edges::all(px(1.0));
+    quad.border_color = border.into();
+    quad
+}
+
 fn next_tab_stop_px(current_x: f32, tab_stop_px: f32, min_advance_px: f32) -> f32 {
     if !tab_stop_px.is_finite() || tab_stop_px <= 0.0 {
         return current_x;
@@ -1839,7 +1849,9 @@ struct PaintedRow {
     gutter_line: Option<ShapedLine>,
     gutter_pos: Point<Pixels>,
     active_bg: Option<PaintQuad>,
+    occurrence_quads: Vec<PaintQuad>,
     find_quads: Vec<PaintQuad>,
+    bracket_quads: Vec<PaintQuad>,
     selection_quad: Option<PaintQuad>,
     whitespace_quads: Vec<PaintQuad>,
     tab_marker_positions: Vec<Point<Pixels>>,
@@ -2012,6 +2024,24 @@ impl Element for EditorCanvasElement {
             .line_byte_range(max_logical_end.saturating_sub(1))
             .end;
         let find_matches = view.visible_find_matches(visible_doc_start, visible_doc_end);
+        let selection_occurrences =
+            doc.find_selection_occurrences_in_range(visible_doc_start..visible_doc_end);
+        let matching_brackets = doc.matching_bracket_pair();
+
+        let is_dark_theme = palette.appearance == ThemeAppearance::Dark;
+        let occurrence_bg = palette.accent_soft;
+        let occurrence_border = Rgba {
+            a: if is_dark_theme { 0.48 } else { 0.40 },
+            ..palette.accent
+        };
+        let bracket_bg = Rgba {
+            a: if is_dark_theme { 0.24 } else { 0.18 },
+            ..palette.cursor
+        };
+        let bracket_border = Rgba {
+            a: if is_dark_theme { 0.80 } else { 0.72 },
+            ..palette.cursor
+        };
 
         let approx_char_width = (f32::from(font_size) * 0.6).max(6.0);
         let wrap_cols = ((text_area_width / approx_char_width).floor() as usize).max(16);
@@ -2363,6 +2393,24 @@ impl Element for EditorCanvasElement {
 
             let seg_doc_end = seg.doc_byte_start + raw_slice.len();
 
+            let mut occurrence_quads = Vec::new();
+            for occ in &selection_occurrences {
+                if occ.end > seg.doc_byte_start
+                    && occ.start < seg_doc_end
+                    && !find_matches.iter().any(|fm| fm == occ)
+                {
+                    let x1 = hitbox.x_for_doc_byte(occ.start.max(seg.doc_byte_start));
+                    let x2 = hitbox.x_for_doc_byte(occ.end.min(seg_doc_end));
+                    if x2 > x1 {
+                        occurrence_quads.push(make_bordered_highlight_quad(
+                            Bounds::from_corners(point(x1, row_top), point(x2, row_bottom)),
+                            occurrence_bg,
+                            occurrence_border,
+                        ));
+                    }
+                }
+            }
+
             let mut find_quads = Vec::new();
             for m in &find_matches {
                 if m.end > seg.doc_byte_start && m.start < seg_doc_end {
@@ -2373,6 +2421,23 @@ impl Element for EditorCanvasElement {
                             Bounds::from_corners(point(x1, row_top), point(x2, row_bottom)),
                             palette.find_match_bg,
                         ));
+                    }
+                }
+            }
+
+            let mut bracket_quads = Vec::new();
+            if let Some((ref open_range, ref close_range)) = matching_brackets {
+                for br in [open_range, close_range] {
+                    if br.end > seg.doc_byte_start && br.start < seg_doc_end {
+                        let x1 = hitbox.x_for_doc_byte(br.start.max(seg.doc_byte_start));
+                        let x2 = hitbox.x_for_doc_byte(br.end.min(seg_doc_end));
+                        if x2 > x1 {
+                            bracket_quads.push(make_bordered_highlight_quad(
+                                Bounds::from_corners(point(x1, row_top), point(x2, row_bottom)),
+                                bracket_bg,
+                                bracket_border,
+                            ));
+                        }
                     }
                 }
             }
@@ -2451,7 +2516,9 @@ impl Element for EditorCanvasElement {
                 gutter_line,
                 gutter_pos: point(bounds.left() + px(10.0), row_top),
                 active_bg,
+                occurrence_quads,
                 find_quads,
+                bracket_quads,
                 selection_quad,
                 whitespace_quads,
                 tab_marker_positions,
@@ -2654,8 +2721,14 @@ impl Element for EditorCanvasElement {
                     if let Some(active_bg) = row.active_bg.take() {
                         window.paint_quad(active_bg);
                     }
+                    for oq in row.occurrence_quads.drain(..) {
+                        window.paint_quad(oq);
+                    }
                     for fq in row.find_quads.drain(..) {
                         window.paint_quad(fq);
+                    }
+                    for bq in row.bracket_quads.drain(..) {
+                        window.paint_quad(bq);
                     }
                     if let Some(sel_q) = row.selection_quad.take() {
                         window.paint_quad(sel_q);

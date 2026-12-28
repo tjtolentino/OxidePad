@@ -816,5 +816,155 @@ fn url_hardening_sort_trailing_newline_and_ime_bracket_bypass_work_cleanly() {
     assert!(ime_doc.marked_range.is_none());
 }
 
+#[test]
+fn selection_occurrence_highlighting_matches_exact_text_and_excludes_active_selection() {
+    let source = "alpha beta alpha\nAlpha alpha\n   \nfoo\nbar\nfoo\nbar";
+    let mut doc = Document::from_raw_text("tab-occ-1", "occ.txt", None, source, "plain");
+    let full = 0..doc.len_bytes();
+
+    // No selection -> no occurrence highlights.
+    assert!(doc.find_selection_occurrences_in_range(full.clone()).is_empty());
+
+    // Selecting first "alpha" (0..5) highlights the two other exact "alpha" matches (not "Alpha" or itself).
+    doc.set_selection(0, 5);
+    let occs = doc.find_selection_occurrences_in_range(full.clone());
+    assert_eq!(occs.len(), 2);
+    assert!(occs.iter().all(|r| doc.slice_bytes(r.clone()) == "alpha"));
+    assert!(occs.iter().all(|r| r != &(0..5)));
+
+    // Viewport slicing returns only occurrences intersecting the requested visible range.
+    let line0_only = doc.find_selection_occurrences_in_range(0..16);
+    assert_eq!(line0_only.len(), 1);
+    assert_eq!(line0_only[0], 11..16);
+
+    // Pure-whitespace selection produces no highlights.
+    let ws_start = source.find("   ").unwrap();
+    doc.set_selection(ws_start, ws_start + 3);
+    assert!(doc.find_selection_occurrences_in_range(full.clone()).is_empty());
+
+    // Multi-line selection highlights identical multi-line occurrences outside the active selection.
+    let multi_start = source.find("foo\nbar").unwrap();
+    doc.set_selection(multi_start, multi_start + 7);
+    let multi_occs = doc.find_selection_occurrences_in_range(full);
+    assert_eq!(multi_occs.len(), 1);
+    assert_eq!(doc.slice_bytes(multi_occs[0].clone()), "foo\nbar");
+    assert_ne!(multi_occs[0].start, multi_start);
+
+    // Oversized selections (> 512 bytes) skip occurrence scanning cleanly.
+    let huge = "abc ".repeat(200);
+    let mut big_doc = Document::from_raw_text("tab-occ-2", "big.txt", None, &huge, "plain");
+    big_doc.set_selection(0, 600);
+    assert!(
+        big_doc
+            .find_selection_occurrences_in_range(0..big_doc.len_bytes())
+            .is_empty()
+    );
+}
+
+#[test]
+fn matching_bracket_pair_highlights_open_and_close_for_cursor_at_or_after_brackets() {
+    let source = "fn f(a: [Vec<i32>; 2]) { let x = (1 + (2)); }";
+    let mut doc = Document::from_raw_text("tab-br-1", "br.rs", None, source, "rust");
+
+    // 1. Cursor AT '(' (index 4) and RIGHT AFTER '(' (index 5) both match outer '('.
+    let outer_open = source.find('(').unwrap();
+    let outer_close = source.find(')').unwrap();
+    doc.set_cursor(outer_open);
+    assert_eq!(
+        doc.matching_bracket_pair(),
+        Some((outer_open..(outer_open + 1), outer_close..(outer_close + 1)))
+    );
+    doc.set_cursor(outer_open + 1);
+    assert_eq!(
+        doc.matching_bracket_pair(),
+        Some((outer_open..(outer_open + 1), outer_close..(outer_close + 1)))
+    );
+
+    // 2. Square brackets '[' and ']' match at and right after '['.
+    let sq_open = source.find('[').unwrap();
+    let sq_close = source.find(']').unwrap();
+    doc.set_cursor(sq_open);
+    assert_eq!(
+        doc.matching_bracket_pair(),
+        Some((sq_open..(sq_open + 1), sq_close..(sq_close + 1)))
+    );
+    doc.set_cursor(sq_open + 1);
+    assert_eq!(
+        doc.matching_bracket_pair(),
+        Some((sq_open..(sq_open + 1), sq_close..(sq_close + 1)))
+    );
+
+    // 3. Curly braces '{' and '}' match at and right after '{', and also at/after '}'.
+    let brace_open = source.find('{').unwrap();
+    let brace_close = source.rfind('}').unwrap();
+    doc.set_cursor(brace_open);
+    assert_eq!(
+        doc.matching_bracket_pair(),
+        Some((brace_open..(brace_open + 1), brace_close..(brace_close + 1)))
+    );
+    doc.set_cursor(brace_open + 1);
+    assert_eq!(
+        doc.matching_bracket_pair(),
+        Some((brace_open..(brace_open + 1), brace_close..(brace_close + 1)))
+    );
+    doc.set_cursor(brace_close);
+    assert_eq!(
+        doc.matching_bracket_pair(),
+        Some((brace_open..(brace_open + 1), brace_close..(brace_close + 1)))
+    );
+    doc.set_cursor(brace_close + 1);
+    assert_eq!(
+        doc.matching_bracket_pair(),
+        Some((brace_open..(brace_open + 1), brace_close..(brace_close + 1)))
+    );
+
+    // 4. Nested parentheses "(1 + (2))" resolve outer and inner pairs accurately.
+    let nested_outer_open = source.find("(1").unwrap();
+    let nested_inner_open = source.find("(2").unwrap();
+    let nested_inner_close = nested_inner_open + 2;
+    let nested_outer_close = nested_inner_close + 1;
+
+    doc.set_cursor(nested_outer_open);
+    assert_eq!(
+        doc.matching_bracket_pair(),
+        Some((
+            nested_outer_open..(nested_outer_open + 1),
+            nested_outer_close..(nested_outer_close + 1)
+        ))
+    );
+    doc.set_cursor(nested_inner_open + 1);
+    assert_eq!(
+        doc.matching_bracket_pair(),
+        Some((
+            nested_inner_open..(nested_inner_open + 1),
+            nested_inner_close..(nested_inner_close + 1)
+        ))
+    );
+
+    // 5. Active selection disables bracket-pair highlight.
+    doc.set_selection(outer_open, outer_open + 1);
+    assert_eq!(doc.matching_bracket_pair(), None);
+
+    // 6. Unmatched brackets return None, and Unicode between brackets preserves byte offsets.
+    let mut unmatched = Document::from_raw_text("tab-br-2", "u.txt", None, "(unclosed [ok]", "plain");
+    unmatched.set_cursor(0);
+    assert_eq!(unmatched.matching_bracket_pair(), None);
+
+    let unicode_src = "é(日本語🎉)";
+    let mut udoc = Document::from_raw_text("tab-br-3", "uni.txt", None, unicode_src, "plain");
+    let u_open = unicode_src.find('(').unwrap();
+    let u_close = unicode_src.find(')').unwrap();
+    udoc.set_cursor(u_open + 1);
+    assert_eq!(
+        udoc.matching_bracket_pair(),
+        Some((u_open..(u_open + 1), u_close..(u_close + 1)))
+    );
+    udoc.set_cursor(u_close + 1);
+    assert_eq!(
+        udoc.matching_bracket_pair(),
+        Some((u_open..(u_open + 1), u_close..(u_close + 1)))
+    );
+}
+
 
 
