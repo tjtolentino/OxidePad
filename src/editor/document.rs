@@ -1384,6 +1384,69 @@ impl Document {
         self.rope.char_to_byte(char_idx)
     }
 
+    /// Returns the byte range of the word (or contiguous same-class token) at `byte_offset`
+    /// without crossing line boundaries.
+    ///
+    /// Used by double-click selection and word-level mouse dragging. When `byte_offset` lands
+    /// immediately after a word character (for example, clicking the right half of a word's
+    /// last letter), the preceding word is preferred so the entire word is selected.
+    pub fn word_range_at(&self, byte_offset: usize) -> Range<usize> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum CharClass {
+            Word,
+            HorizontalWhitespace,
+            Punctuation,
+        }
+
+        fn classify(ch: char) -> Option<CharClass> {
+            if ch == '\n' || ch == '\r' {
+                None
+            } else if is_word_char(ch) {
+                Some(CharClass::Word)
+            } else if is_word_whitespace(ch) {
+                Some(CharClass::HorizontalWhitespace)
+            } else {
+                Some(CharClass::Punctuation)
+            }
+        }
+
+        let clamped = self.clamp_to_char_boundary(byte_offset);
+        let total = self.rope.len_chars();
+        if total == 0 {
+            return 0..0;
+        }
+        let char_idx = self.rope.byte_to_char(clamped);
+
+        let right_class = (char_idx < total)
+            .then(|| classify(self.rope.char(char_idx)))
+            .flatten();
+        let left_class = (char_idx > 0)
+            .then(|| classify(self.rope.char(char_idx - 1)))
+            .flatten();
+
+        let (anchor_idx, target_class) = if right_class == Some(CharClass::Word) {
+            (char_idx, CharClass::Word)
+        } else if left_class == Some(CharClass::Word) {
+            (char_idx - 1, CharClass::Word)
+        } else if let Some(cls) = right_class {
+            (char_idx, cls)
+        } else if let Some(cls) = left_class {
+            (char_idx - 1, cls)
+        } else {
+            return clamped..clamped;
+        };
+
+        let mut start = anchor_idx;
+        while start > 0 && classify(self.rope.char(start - 1)) == Some(target_class) {
+            start -= 1;
+        }
+        let mut end = anchor_idx + 1;
+        while end < total && classify(self.rope.char(end)) == Some(target_class) {
+            end += 1;
+        }
+        self.rope.char_to_byte(start)..self.rope.char_to_byte(end)
+    }
+
     pub fn move_left(&mut self, extend: bool) {
         if !extend && self.has_selection() {
             self.set_cursor(self.selected_range().start);

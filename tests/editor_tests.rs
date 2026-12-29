@@ -966,5 +966,42 @@ fn matching_bracket_pair_highlights_open_and_close_for_cursor_at_or_after_bracke
     );
 }
 
+#[test]
+fn word_range_at_selects_full_word_punctuation_whitespace_and_stops_at_line_breaks() {
+    let source = "   hello_world::café\n\nfoo bar";
+    let doc = Document::from_raw_text("tab-wr-1", "words.txt", None, source, "plain");
+
+    // 1. Inside leading spaces selects only the spaces, not the following word.
+    assert_eq!(&source[doc.word_range_at(0)], "   ");
+    assert_eq!(&source[doc.word_range_at(1)], "   ");
+
+    // 2. Clicking anywhere across a word (start, interior, or right half of last letter) selects the whole word.
+    let hello_start = source.find("hello_world").unwrap();
+    let hello_end = hello_start + "hello_world".len();
+    for pos in [hello_start, hello_start + 3, hello_end - 1, hello_end] {
+        assert_eq!(&source[doc.word_range_at(pos)], "hello_world", "pos={pos}");
+    }
+
+    // 3. Punctuation run between words selects only the punctuation run.
+    let colons_start = source.find("::").unwrap();
+    assert_eq!(&source[doc.word_range_at(colons_start + 1)], "::");
+
+    // 4. Multi-byte UTF-8 word before newline selects cleanly, including at line-end boundary.
+    let cafe_start = source.find("café").unwrap();
+    let cafe_end = cafe_start + "café".len();
+    assert_eq!(&source[doc.word_range_at(cafe_start + 3)], "café");
+    assert_eq!(&source[doc.word_range_at(cafe_end)], "café");
+
+    // 5. Empty line returns an empty range at that line without jumping across newlines.
+    let empty_line_offset = cafe_end + 1;
+    assert_eq!(
+        doc.word_range_at(empty_line_offset),
+        empty_line_offset..empty_line_offset
+    );
+
+    // 6. End-of-document click right after last word selects that last word.
+    assert_eq!(&source[doc.word_range_at(source.len())], "bar");
+}
+
 
 

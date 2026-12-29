@@ -4,12 +4,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Edges, Element,
-    ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
+    App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Edges,
+    Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, GlobalElementId, InspectorElementId, LayoutId, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Rgba, ScrollDelta,
     ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, div, fill, point, prelude::*, px, relative, size,
+    UnderlineStyle, Window, div, fill, outline, point, prelude::*, px, relative, size,
 };
 
 use crate::actions::{
@@ -39,11 +39,8 @@ struct ShapedChunk {
     shaped_line: ShapedLine,
 }
 
-/// Advances `current_x` to the next shared tab stop multiple of `tab_stop_px`,
-/// guaranteeing at least `min_advance_px` of separation so subpixel rounding
-/// never collapses or double-jumps a tab stop.
-/// Builds a softly rounded, 1px-outlined highlight quad for secondary highlights
-/// (same-text selection occurrences and matching bracket pairs).
+/// Builds a softly rounded, 1px-outlined highlight quad with a tinted background
+/// (used for matching bracket pairs).
 fn make_bordered_highlight_quad(bounds: Bounds<Pixels>, bg: Rgba, border: Rgba) -> PaintQuad {
     let mut quad = fill(bounds, bg);
     quad.corner_radii = Corners::all(px(2.0));
@@ -52,6 +49,17 @@ fn make_bordered_highlight_quad(bounds: Bounds<Pixels>, bg: Rgba, border: Rgba) 
     quad
 }
 
+/// Builds a softly rounded, 1px border-only quad with a transparent background
+/// so matching occurrences of selected text keep their original text and background colors.
+fn make_outline_highlight_quad(bounds: Bounds<Pixels>, border: Rgba) -> PaintQuad {
+    let mut quad = outline(bounds, border, BorderStyle::Solid);
+    quad.corner_radii = Corners::all(px(2.0));
+    quad
+}
+
+/// Advances `current_x` to the next shared tab stop multiple of `tab_stop_px`,
+/// guaranteeing at least `min_advance_px` of separation so subpixel rounding
+/// never collapses or double-jumps a tab stop.
 fn next_tab_stop_px(current_x: f32, tab_stop_px: f32, min_advance_px: f32) -> f32 {
     if !tab_stop_px.is_finite() || tab_stop_px <= 0.0 {
         return current_x;
@@ -644,6 +652,54 @@ struct HorizontalScrollbarDrag {
     grab_offset_x: f32,
 }
 
+/// Granularity of an active left-button mouse drag selection.
+///
+/// Storing the anchor word/line range ensures minor mouse movement during a
+/// double-click or triple-click keeps the full word or line selected instead
+/// of collapsing back to a character-level drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MouseSelectionMode {
+    Char,
+    Word { anchor_start: usize, anchor_end: usize },
+    Line { anchor_start: usize, anchor_end: usize },
+}
+
+fn apply_mouse_drag_selection(doc: &mut Document, mode: MouseSelectionMode, offset: usize) {
+    match mode {
+        MouseSelectionMode::Char => {
+            doc.extend_selection_to(offset);
+        }
+        MouseSelectionMode::Word {
+            anchor_start,
+            anchor_end,
+        } => {
+            if offset < anchor_start {
+                let word = doc.word_range_at(offset);
+                doc.set_selection(anchor_end, word.start.min(anchor_start));
+            } else if offset > anchor_end {
+                let word = doc.word_range_at(offset);
+                doc.set_selection(anchor_start, word.end.max(anchor_end));
+            } else {
+                doc.set_selection(anchor_start, anchor_end);
+            }
+        }
+        MouseSelectionMode::Line {
+            anchor_start,
+            anchor_end,
+        } => {
+            let (line_idx, _) = doc.byte_to_line_col(offset);
+            let line = doc.line_byte_range(line_idx);
+            if line.start < anchor_start {
+                doc.set_selection(anchor_end, line.start);
+            } else if line.end > anchor_end {
+                doc.set_selection(anchor_start, line.end);
+            } else {
+                doc.set_selection(anchor_start, anchor_end);
+            }
+        }
+    }
+}
+
 pub struct EditorView {
     focus_handle: FocusHandle,
     pub documents: Vec<Document>,
@@ -678,7 +734,7 @@ pub struct EditorView {
     ctrl_held: bool,
     hovered_url_active: bool,
     hovered_url_tooltip: Option<UrlTooltipAnchor>,
-    is_mouse_selecting: bool,
+    mouse_selection: Option<MouseSelectionMode>,
     scroll_zoom_accum_px: f32,
 }
 
@@ -738,7 +794,7 @@ impl EditorView {
             ctrl_held: false,
             hovered_url_active: false,
             hovered_url_tooltip: None,
-            is_mouse_selecting: false,
+            mouse_selection: None,
             scroll_zoom_accum_px: 0.0,
         }
     }
@@ -953,7 +1009,7 @@ impl EditorView {
             && self.scrollbar_drag.is_none()
             && !self.is_h_scrollbar_hovered
             && self.h_scrollbar_drag.is_none()
-            && !self.is_mouse_selecting
+            && self.mouse_selection.is_none()
         {
             self.last_mouse_pos
                 .and_then(|pos| self.url_hover_at_position(pos).map(|(_, anchor)| anchor))
@@ -1072,7 +1128,7 @@ impl EditorView {
         if let Some(sb) = self.last_scrollbar
             && sb.contains_track(event.position)
         {
-            self.is_mouse_selecting = false;
+            self.mouse_selection = None;
             self.pending_scroll_cursor_x = false;
             let click_y = f32::from(event.position.y);
             if sb.contains_thumb(event.position) {
@@ -1095,7 +1151,7 @@ impl EditorView {
         if let Some(hsb) = self.last_h_scrollbar
             && hsb.contains_track(event.position)
         {
-            self.is_mouse_selecting = false;
+            self.mouse_selection = None;
             self.pending_scroll_cursor_x = false;
             let click_x = f32::from(event.position.x);
             if hsb.contains_thumb(event.position) {
@@ -1123,32 +1179,39 @@ impl EditorView {
             && let Some(safe_url) = sanitize_openable_url(raw_url)
         {
             window.focus(&self.focus_handle, cx);
-            self.is_mouse_selecting = false;
+            self.mouse_selection = None;
             cx.open_url(&safe_url);
             return;
         }
 
         window.focus(&self.focus_handle, cx);
-        self.is_mouse_selecting = true;
         self.hovered_url_active = false;
         self.hovered_url_tooltip = None;
         let offset = self.doc_offset_for_mouse(event.position);
         let had_marked = self.active_doc().marked_range.is_some();
         if event.modifiers.shift {
             self.active_doc_mut().extend_selection_to(offset);
+            self.mouse_selection = Some(MouseSelectionMode::Char);
         } else if event.click_count == 2 {
             let doc = self.active_doc_mut();
-            let next_after = doc.next_char_boundary(offset);
-            let start = doc.previous_word_boundary(next_after);
-            let end = doc.next_word_boundary(start);
-            doc.set_selection(start, end);
+            let range = doc.word_range_at(offset);
+            doc.set_selection(range.start, range.end);
+            self.mouse_selection = Some(MouseSelectionMode::Word {
+                anchor_start: range.start,
+                anchor_end: range.end,
+            });
         } else if event.click_count >= 3 {
             let doc = self.active_doc_mut();
             let (line_idx, _) = doc.byte_to_line_col(offset);
             let range = doc.line_byte_range(line_idx);
             doc.set_selection(range.start, range.end);
+            self.mouse_selection = Some(MouseSelectionMode::Line {
+                anchor_start: range.start,
+                anchor_end: range.end,
+            });
         } else {
             self.active_doc_mut().set_cursor(offset);
+            self.mouse_selection = Some(MouseSelectionMode::Char);
         }
         if had_marked {
             self.active_doc_mut().marked_range = None;
@@ -1176,7 +1239,7 @@ impl EditorView {
             return;
         }
         window.focus(&self.focus_handle, cx);
-        self.is_mouse_selecting = false;
+        self.mouse_selection = None;
         self.hovered_url_active = false;
         self.hovered_url_tooltip = None;
         let offset = self.doc_offset_for_mouse(event.position);
@@ -1191,7 +1254,7 @@ impl EditorView {
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.is_mouse_selecting = false;
+        self.mouse_selection = None;
         let drag_ended =
             self.scrollbar_drag.take().is_some() || self.h_scrollbar_drag.take().is_some();
         let hover_changed = self.sync_hovered_url();
@@ -1210,7 +1273,7 @@ impl EditorView {
         self.ctrl_held = event.modifiers.control;
 
         if event.pressed_button != Some(MouseButton::Left) {
-            self.is_mouse_selecting = false;
+            self.mouse_selection = None;
             let cleared =
                 self.scrollbar_drag.take().is_some() || self.h_scrollbar_drag.take().is_some();
             if cleared {
@@ -1249,7 +1312,7 @@ impl EditorView {
             return;
         }
 
-        if self.is_mouse_selecting {
+        if let Some(mode) = self.mouse_selection {
             if !self.settings.word_wrap
                 && let Some(bounds) = self.last_bounds
             {
@@ -1269,7 +1332,7 @@ impl EditorView {
                 }
             }
             let offset = self.doc_offset_for_mouse(event.position);
-            self.active_doc_mut().extend_selection_to(offset);
+            apply_mouse_drag_selection(self.active_doc_mut(), mode, offset);
             window.notify_text_selection_changed(&self.focus_handle);
             cx.emit(EditorViewEvent::SelectionChanged);
             cx.notify();
@@ -2029,9 +2092,9 @@ impl Element for EditorCanvasElement {
         let matching_brackets = doc.matching_bracket_pair();
 
         let is_dark_theme = palette.appearance == ThemeAppearance::Dark;
-        let occurrence_bg = palette.accent_soft;
+        // Border-only highlight for matching occurrences: no background tint, crisp 1px outline.
         let occurrence_border = Rgba {
-            a: if is_dark_theme { 0.48 } else { 0.40 },
+            a: if is_dark_theme { 0.65 } else { 0.55 },
             ..palette.accent
         };
         let bracket_bg = Rgba {
@@ -2402,9 +2465,8 @@ impl Element for EditorCanvasElement {
                     let x1 = hitbox.x_for_doc_byte(occ.start.max(seg.doc_byte_start));
                     let x2 = hitbox.x_for_doc_byte(occ.end.min(seg_doc_end));
                     if x2 > x1 {
-                        occurrence_quads.push(make_bordered_highlight_quad(
+                        occurrence_quads.push(make_outline_highlight_quad(
                             Bounds::from_corners(point(x1, row_top), point(x2, row_bottom)),
-                            occurrence_bg,
                             occurrence_border,
                         ));
                     }
@@ -3127,12 +3189,14 @@ fn push_run_with_overlays(
 #[cfg(test)]
 mod tests {
     use super::{
-        HSCROLLBAR_MIN_THUMB_WIDTH, HSCROLLBAR_TRACK_HEIGHT, HiddenCharKind,
-        HorizontalScrollbarMetrics, SCROLLBAR_MIN_THUMB_HEIGHT, SCROLLBAR_TRACK_WIDTH, ScrollDelta,
-        ScrollbarMetrics, URL_TOOLTIP_EDGE_MARGIN_PX, URL_TOOLTIP_ESTIMATED_HEIGHT,
-        URL_TOOLTIP_ESTIMATED_WIDTH, URL_TOOLTIP_GAP_PX, UrlTooltipAnchor, classify_hidden_char,
+        Bounds, Corners, Document, Edges, HSCROLLBAR_MIN_THUMB_WIDTH, HSCROLLBAR_TRACK_HEIGHT,
+        HiddenCharKind, HorizontalScrollbarMetrics, MouseSelectionMode, Rgba,
+        SCROLLBAR_MIN_THUMB_HEIGHT, SCROLLBAR_TRACK_WIDTH, ScrollDelta, ScrollbarMetrics,
+        URL_TOOLTIP_EDGE_MARGIN_PX, URL_TOOLTIP_ESTIMATED_HEIGHT, URL_TOOLTIP_ESTIMATED_WIDTH,
+        URL_TOOLTIP_GAP_PX, UrlTooltipAnchor, apply_mouse_drag_selection, classify_hidden_char,
         compute_horizontal_scroll_for_cursor, compute_url_tooltip_position,
-        consume_zoom_scroll_delta, estimate_line_prefix_width_px, next_tab_stop_px, point, px,
+        consume_zoom_scroll_delta, estimate_line_prefix_width_px, make_outline_highlight_quad,
+        next_tab_stop_px, point, px,
     };
 
     #[test]
@@ -3412,6 +3476,74 @@ mod tests {
         // Tab-aware prefix width aligns to tab stops cleanly.
         assert!((estimate_line_prefix_width_px("\tab", cell, tab_stop) - 48.0).abs() < 1e-4);
         assert!((estimate_line_prefix_width_px("a\tb", cell, tab_stop) - 40.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn outline_highlight_quad_has_transparent_background_and_border() {
+        let bounds = Bounds::from_corners(point(px(10.0), px(20.0)), point(px(60.0), px(40.0)));
+        let border = Rgba {
+            r: 0.35,
+            g: 0.62,
+            b: 1.0,
+            a: 0.65,
+        };
+        let quad = make_outline_highlight_quad(bounds, border);
+        assert_eq!(quad.background, gpui::transparent_black().into());
+        assert_eq!(quad.border_widths, Edges::all(px(1.0)));
+        assert_eq!(quad.border_color, border.into());
+        assert_eq!(quad.corner_radii, Corners::all(px(2.0)));
+    }
+
+    #[test]
+    fn mouse_drag_selection_preserves_double_click_word_and_triple_click_line_on_jitter() {
+        let mut doc = Document::from_raw_text(
+            "tab-sel-1",
+            "sel.txt",
+            None,
+            "alpha beta gamma\nsecond line here\nthird line",
+            "plain",
+        );
+
+        // 1. Double-clicking "beta" (6..10) keeps the full word selected when mouse jitters inside it.
+        let word = doc.word_range_at(8);
+        assert_eq!(word, 6..10);
+        doc.set_selection(word.start, word.end);
+        let word_mode = MouseSelectionMode::Word {
+            anchor_start: word.start,
+            anchor_end: word.end,
+        };
+        for jitter_offset in 6..=10 {
+            apply_mouse_drag_selection(&mut doc, word_mode, jitter_offset);
+            assert_eq!(doc.selected_text(), "beta");
+        }
+
+        // Dragging right extends to whole next word; dragging left extends to whole previous word.
+        apply_mouse_drag_selection(&mut doc, word_mode, 13);
+        assert_eq!(doc.selected_text(), "beta gamma");
+        apply_mouse_drag_selection(&mut doc, word_mode, 2);
+        assert_eq!(doc.selected_text(), "alpha beta");
+        apply_mouse_drag_selection(&mut doc, word_mode, 7);
+        assert_eq!(doc.selected_text(), "beta");
+
+        // 2. Triple-clicking line 1 ("second line here") keeps the whole line on jitter
+        //    and extends cleanly by whole lines when dragging up or down.
+        let line1 = doc.line_byte_range(1);
+        doc.set_selection(line1.start, line1.end);
+        let line_mode = MouseSelectionMode::Line {
+            anchor_start: line1.start,
+            anchor_end: line1.end,
+        };
+        for jitter_offset in [line1.start, line1.start + 5, line1.start + 10, line1.end] {
+            apply_mouse_drag_selection(&mut doc, line_mode, jitter_offset);
+            assert_eq!(doc.selected_text(), "second line here");
+        }
+        let line2_offset = doc.line_byte_range(2).start + 2;
+        apply_mouse_drag_selection(&mut doc, line_mode, line2_offset);
+        assert_eq!(doc.selected_text(), "second line here\nthird line");
+        apply_mouse_drag_selection(&mut doc, line_mode, 3);
+        assert_eq!(doc.selected_text(), "alpha beta gamma\nsecond line here");
+        apply_mouse_drag_selection(&mut doc, line_mode, line1.start + 1);
+        assert_eq!(doc.selected_text(), "second line here");
     }
 }
 
