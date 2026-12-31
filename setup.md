@@ -77,7 +77,7 @@ The self-contained production folder is `target\release\`, containing:
 - `target\release\plugins\syntax\*.toml` (15 external syntax definitions)
 - `target\release\plugins\themes\*.toml` (4 external theme definitions)
 
-When distributing OxidePad, ship `oxidepad.exe` together with its adjacent `plugins\` folder (custom user `.toml` plugins in `%LOCALAPPDATA%\OxidePad\plugins\{syntax,themes}\` are also loaded automatically).
+When distributing OxidePad, ship `oxidepad.exe` together with its adjacent `plugins\` folder. Settings (`session.json`), crash-recovery buffers (`autosave\`, `sessions\`), logs (`oxidepad.log`, `update.log`), and custom `.toml`/`.ico` plugins are all stored in the same folder as `oxidepad.exe` (falling back to `%LOCALAPPDATA%\OxidePad\` only if the app folder is read-only).
 
 ### Automated Releases (GitHub Actions)
 

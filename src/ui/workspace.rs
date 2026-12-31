@@ -5333,7 +5333,7 @@ fn format_indent_notice(style: IndentStyle, spaces: usize) -> String {
 fn build_syntax_registry(bundled_dir: &Path, user_dir: &Path) -> SyntaxRegistry {
     let mut reg = SyntaxRegistry::new_plain_only();
     reg.load_plugins_dir(bundled_dir);
-    if user_dir != bundled_dir {
+    if !paths_match(user_dir, bundled_dir) {
         reg.load_plugins_dir(user_dir);
     }
     reg
@@ -5342,7 +5342,7 @@ fn build_syntax_registry(bundled_dir: &Path, user_dir: &Path) -> SyntaxRegistry 
 fn build_theme_registry(bundled_dir: &Path, user_dir: &Path) -> ThemeRegistry {
     let mut reg = ThemeRegistry::empty();
     reg.load_themes_dir(bundled_dir);
-    if user_dir != bundled_dir {
+    if !paths_match(user_dir, bundled_dir) {
         reg.load_themes_dir(user_dir);
     }
     reg

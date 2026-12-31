@@ -468,13 +468,28 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
-    pub fn default_app_dir() -> PathBuf {
+    /// Returns the legacy per-user local app-data directory (`%LOCALAPPDATA%\OxidePad` on
+    /// Windows), used as a fallback for read-only install directories and as a one-time
+    /// migration source.
+    pub fn legacy_local_app_dir() -> PathBuf {
         dirs::data_local_dir()
             .or_else(dirs::config_dir)
             .unwrap_or_else(|| {
                 std::env::temp_dir().join(format!("OxidePad-{}", std::process::id()))
             })
             .join("OxidePad")
+    }
+
+    /// Returns the application data root directory, preferring the running executable's
+    /// folder so settings, sessions, recovery buffers, logs, and plugins stay alongside
+    /// `oxidepad.exe`. Falls back to [`Self::legacy_local_app_dir`] if the app folder is read-only.
+    pub fn default_app_dir() -> PathBuf {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .map(|exe| fs::canonicalize(&exe).unwrap_or(exe))
+            .map(strip_windows_verbatim_prefix_local)
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        resolve_app_data_dir(exe_dir.as_deref(), Self::legacy_local_app_dir())
     }
 
     /// Creates an unlocked `SessionStore` rooted at `root_dir` (used by unit tests and
@@ -498,7 +513,6 @@ impl SessionStore {
     ///   multiple OxidePad windows never clobber each other's `session.json` or `.buffer` files.
     pub fn acquire_instance_slot(app_root_dir: PathBuf) -> anyhow::Result<Self> {
         fs::create_dir_all(&app_root_dir)?;
-        restrict_dir_permissions(&app_root_dir);
 
         let primary_lock_path = app_root_dir.join(SESSION_LOCK_FILENAME);
         if let Some(lock) = InstanceLock::try_acquire(&primary_lock_path)? {
@@ -534,11 +548,18 @@ impl SessionStore {
         )
     }
 
-    /// Acquires an exclusive instance slot under the default per-user app data directory,
-    /// falling back to a unique per-process secondary slot if locking fails unexpectedly.
+    /// Acquires an exclusive instance slot under the default application directory,
+    /// performing a one-time non-destructive migration from the legacy `%LOCALAPPDATA%\OxidePad`
+    /// folder on first primary launch in a portable app folder.
     pub fn with_default_instance_slot() -> Self {
         let app_root = Self::default_app_dir();
-        Self::acquire_instance_slot(app_root.clone()).unwrap_or_else(|_| Self::new(app_root))
+        let store = Self::acquire_instance_slot(app_root.clone())
+            .unwrap_or_else(|_| Self::new(app_root.clone()));
+        if !store.is_secondary {
+            let legacy_dir = Self::legacy_local_app_dir();
+            let _ = migrate_legacy_session_dir_if_needed(&legacy_dir, &app_root);
+        }
+        store
     }
 
     pub fn is_secondary_instance(&self) -> bool {
@@ -607,7 +628,6 @@ impl SessionStore {
         fs::create_dir_all(self.user_plugins_syntax_dir())?;
         fs::create_dir_all(self.user_plugins_themes_dir())?;
         fs::create_dir_all(self.user_plugins_icons_dir())?;
-        restrict_dir_permissions(&self.app_root_dir);
         if self.session_dir != self.app_root_dir {
             restrict_dir_permissions(&self.session_dir);
         }
@@ -2106,5 +2126,201 @@ fn create_unique_temp_file(
         "could not allocate unique temp file for '{}'",
         target.display()
     )
+}
+
+fn strip_windows_verbatim_prefix_local(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(raw) = path.to_str()
+            && let Some(stripped) = raw.strip_prefix(r"\\?\")
+        {
+            if let Some(unc) = stripped.strip_prefix("UNC\\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(
+        ".oxidepad_dir_probe.{}.{}.tmp",
+        std::process::id(),
+        seq
+    ));
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Resolves the app data root directory: prefers `exe_dir` when it exists and is writable,
+/// otherwise falls back to `fallback_dir` (e.g. for read-only `Program Files` installs).
+pub fn resolve_app_data_dir(exe_dir: Option<&Path>, fallback_dir: PathBuf) -> PathBuf {
+    if let Some(dir) = exe_dir
+        && is_dir_writable(dir)
+    {
+        return strip_windows_verbatim_prefix_local(dir.to_path_buf());
+    }
+    fallback_dir
+}
+
+/// Performs a one-time, non-destructive copy of legacy settings, sessions, recovery buffers,
+/// and non-conflicting custom plugins from `legacy_dir` into `target_dir` when `target_dir`
+/// has no session manifest yet. Skips symlinks and never overwrites existing files.
+pub fn migrate_legacy_session_dir_if_needed(legacy_dir: &Path, target_dir: &Path) -> bool {
+    if paths_match(legacy_dir, target_dir) || !legacy_dir.is_dir() || !target_dir.is_dir() {
+        return false;
+    }
+    if target_dir.join("session.json").exists() || target_dir.join("session.json.bak").exists() {
+        return false;
+    }
+
+    let mut migrated_any = false;
+
+    for manifest_name in ["session.json", "session.json.bak"] {
+        let src = legacy_dir.join(manifest_name);
+        let dst = target_dir.join(manifest_name);
+        if copy_regular_file_if_missing(&src, &dst, true) {
+            migrated_any = true;
+        }
+    }
+
+    if copy_regular_files_in_dir(
+        &legacy_dir.join("autosave"),
+        &target_dir.join("autosave"),
+        true,
+        |name| name.ends_with(".buffer") || name.ends_with(".snapshot"),
+    ) {
+        migrated_any = true;
+    }
+
+    let legacy_sessions = legacy_dir.join(SECONDARY_SESSIONS_DIRNAME);
+    if let Ok(entries) = fs::read_dir(&legacy_sessions) {
+        let target_sessions = target_dir.join(SECONDARY_SESSIONS_DIRNAME);
+        for entry in entries.flatten() {
+            let slot_src = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&slot_src) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let Some(slot_name) = slot_src.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !slot_name.starts_with("instance-") {
+                continue;
+            }
+            let slot_dst = target_sessions.join(slot_name);
+            let mut slot_copied = false;
+            for manifest_name in ["session.json", "session.json.bak"] {
+                if copy_regular_file_if_missing(
+                    &slot_src.join(manifest_name),
+                    &slot_dst.join(manifest_name),
+                    true,
+                ) {
+                    slot_copied = true;
+                }
+            }
+            if copy_regular_files_in_dir(
+                &slot_src.join("autosave"),
+                &slot_dst.join("autosave"),
+                true,
+                |name| name.ends_with(".buffer") || name.ends_with(".snapshot"),
+            ) {
+                slot_copied = true;
+            }
+            if slot_copied {
+                restrict_dir_permissions(&target_sessions);
+                restrict_dir_permissions(&slot_dst);
+                migrated_any = true;
+            }
+        }
+    }
+
+    for plugin_sub in ["syntax", "themes", "icons"] {
+        let src_dir = legacy_dir.join("plugins").join(plugin_sub);
+        let dst_dir = target_dir.join("plugins").join(plugin_sub);
+        if copy_regular_files_in_dir(&src_dir, &dst_dir, false, |name| {
+            name.ends_with(".toml") || name.ends_with(".ico")
+        }) {
+            migrated_any = true;
+        }
+    }
+
+    migrated_any
+}
+
+fn copy_regular_file_if_missing(src: &Path, dst: &Path, private_mode: bool) -> bool {
+    if dst.exists() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(src) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_DOCUMENT_FILE_BYTES {
+        return false;
+    }
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    if fs::copy(src, dst).is_ok() {
+        if private_mode {
+            restrict_file_permissions(dst);
+        }
+        return true;
+    }
+    false
+}
+
+fn copy_regular_files_in_dir<F>(
+    src_dir: &Path,
+    dst_dir: &Path,
+    private_mode: bool,
+    allow_name: F,
+) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    let Ok(src_meta) = fs::symlink_metadata(src_dir) else {
+        return false;
+    };
+    if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(src_dir) else {
+        return false;
+    };
+    let mut copied_any = false;
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        let Some(name) = src_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !allow_name(name) {
+            continue;
+        }
+        let dst_path = dst_dir.join(name);
+        if copy_regular_file_if_missing(&src_path, &dst_path, private_mode) {
+            copied_any = true;
+        }
+    }
+    if copied_any && private_mode {
+        restrict_dir_permissions(dst_dir);
+    }
+    copied_any
 }
 

@@ -10,9 +10,10 @@ use oxidepad::storage::{
     WINDOWS_GENERIC_PROG_ID, WINDOWS_REGISTERED_APP_NAME, build_windows_association_plan,
     coordinate_startup, current_local_date, current_local_timestamp, file_fingerprint,
     format_unix_timestamp_utc, inspect_external_file_change, is_recent_file_starred,
-    is_status_log_path, is_valid_calendar_date, load_file_content, normalize_startup_untitled,
-    read_regular_file_with_fingerprint, record_recent_file, resolve_cli_paths,
-    resolve_icon_location_for_group, sanitize_display_name, sanitize_extension,
+    is_status_log_path, is_valid_calendar_date, load_file_content,
+    migrate_legacy_session_dir_if_needed, normalize_startup_untitled,
+    read_regular_file_with_fingerprint, record_recent_file, resolve_app_data_dir,
+    resolve_cli_paths, resolve_icon_location_for_group, sanitize_display_name, sanitize_extension,
     sanitize_icon_stem, sanitize_prog_id_suffix, sanitize_recent_file_list,
     should_run_startup_update_check, strip_status_log_documents, toggle_starred_recent_file,
     validate_and_decode_request,
@@ -1878,6 +1879,90 @@ fn deferred_session_metadata_restore_and_loading_tab_persistence_preserve_recove
     assert_eq!(prepared.word_count, 3);
     assert_eq!(prepared.rope.to_string(), "fn main() {}\n");
 }
+
+#[test]
+fn resolve_app_data_dir_prefers_writable_exe_dir_and_falls_back_when_missing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let exe_dir = dir.path().join("app_folder");
+    let fallback_dir = dir.path().join("fallback_appdata");
+    fs::create_dir_all(&exe_dir).unwrap();
+
+    // Writable executable folder is chosen directly.
+    assert_eq!(
+        resolve_app_data_dir(Some(&exe_dir), fallback_dir.clone()),
+        exe_dir
+    );
+
+    // Non-existent or omitted exe_dir falls back cleanly.
+    let missing_dir = dir.path().join("does_not_exist");
+    assert_eq!(
+        resolve_app_data_dir(Some(&missing_dir), fallback_dir.clone()),
+        fallback_dir
+    );
+    assert_eq!(resolve_app_data_dir(None, fallback_dir.clone()), fallback_dir);
+}
+
+#[test]
+fn migrate_legacy_session_dir_copies_once_without_overwriting_bundled_plugins_or_existing_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let legacy_dir = dir.path().join("legacy_localappdata");
+    let app_dir = dir.path().join("oxidepad_app");
+    fs::create_dir_all(legacy_dir.join("autosave")).unwrap();
+    fs::create_dir_all(legacy_dir.join("sessions/instance-1/autosave")).unwrap();
+    fs::create_dir_all(legacy_dir.join("plugins/syntax")).unwrap();
+    fs::create_dir_all(app_dir.join("plugins/syntax")).unwrap();
+
+    // Populate legacy session, backup, buffer, secondary slot, and plugins.
+    fs::write(legacy_dir.join("session.json"), r#"{"settings":{}}"#).unwrap();
+    fs::write(legacy_dir.join("session.json.bak"), r#"{"settings":{}}"#).unwrap();
+    fs::write(legacy_dir.join("autosave/tab-1.buffer"), "legacy scratch").unwrap();
+    fs::write(
+        legacy_dir.join("sessions/instance-1/session.json"),
+        r#"{"settings":{}}"#,
+    )
+    .unwrap();
+    fs::write(
+        legacy_dir.join("sessions/instance-1/autosave/tab-9.buffer"),
+        "secondary scratch",
+    )
+    .unwrap();
+    fs::write(legacy_dir.join("plugins/syntax/rust.toml"), "legacy-rust").unwrap();
+    fs::write(legacy_dir.join("plugins/syntax/custom.toml"), "custom-lang").unwrap();
+
+    // App folder already has bundled `rust.toml` that must NOT be overwritten.
+    fs::write(app_dir.join("plugins/syntax/rust.toml"), "bundled-rust").unwrap();
+
+    assert!(migrate_legacy_session_dir_if_needed(&legacy_dir, &app_dir));
+    assert_eq!(
+        fs::read_to_string(app_dir.join("session.json")).unwrap(),
+        r#"{"settings":{}}"#
+    );
+    assert_eq!(
+        fs::read_to_string(app_dir.join("autosave/tab-1.buffer")).unwrap(),
+        "legacy scratch"
+    );
+    assert_eq!(
+        fs::read_to_string(app_dir.join("sessions/instance-1/autosave/tab-9.buffer")).unwrap(),
+        "secondary scratch"
+    );
+    assert_eq!(
+        fs::read_to_string(app_dir.join("plugins/syntax/rust.toml")).unwrap(),
+        "bundled-rust"
+    );
+    assert_eq!(
+        fs::read_to_string(app_dir.join("plugins/syntax/custom.toml")).unwrap(),
+        "custom-lang"
+    );
+
+    // Second run is a no-op once `session.json` exists in `app_dir`.
+    fs::write(legacy_dir.join("session.json"), r#"{"changed":true}"#).unwrap();
+    assert!(!migrate_legacy_session_dir_if_needed(&legacy_dir, &app_dir));
+    assert_eq!(
+        fs::read_to_string(app_dir.join("session.json")).unwrap(),
+        r#"{"settings":{}}"#
+    );
+}
+
 
 
 

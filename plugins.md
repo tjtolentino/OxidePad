@@ -2,7 +2,7 @@
 
 ## Creating a Custom Syntax Plugin (`plugins\syntax\`)
 
-Create a `.toml` file in `plugins/syntax/` (or `%LOCALAPPDATA%\OxidePad\plugins\syntax\`):
+Create a `.toml` file in `plugins/syntax/` next to `oxidepad.exe` (or `%LOCALAPPDATA%\OxidePad\plugins\syntax\` if the app folder is read-only):
 
 ```toml
 id = "lua"
@@ -35,7 +35,7 @@ Supported semantic `token` values: `plain`, `keyword`, `type_name`, `function`, 
 
 ## Creating a Custom Theme Plugin (`plugins\themes\`)
 
-Create a `.toml` file in `plugins/themes/` (or `%LOCALAPPDATA%\OxidePad\plugins\themes\`) using `#RRGGBB` or `#RRGGBBAA` hex colors:
+Create a `.toml` file in `plugins/themes/` next to `oxidepad.exe` (or `%LOCALAPPDATA%\OxidePad\plugins\themes\` if the app folder is read-only) using `#RRGGBB` or `#RRGGBBAA` hex colors:
 
 ```toml
 id = "midnight"
@@ -82,8 +82,7 @@ constant = "#f7768e"
 
 ## Custom File Type Icons (`plugins\icons\`)
 
-When you run **Help → Set as Default File Handler...** on Windows, OxidePad assigns each supported file-type group a `.ico` icon from `plugins/icons/` (or `%LOCALAPPDATA%\OxidePad\plugins\icons\` for user overrides):
+When you run **Help → Set as Default File Handler...** on Windows, OxidePad assigns each supported file-type group a `.ico` icon from `plugins/icons/` next to `oxidepad.exe` (falling back to `%LOCALAPPDATA%\OxidePad\plugins\icons\` only if the app folder is read-only):
 
 - Each syntax plugin file in `plugins/syntax/<name>.toml` automatically matches `plugins/icons/<name>.ico` (for example, `html.toml` → `html.ico`, `toml.toml` → `toml.ico`, and built-in Plain Text → `plain.ico`).
 - If no matching `<name>.ico` exists, OxidePad uses `plugins/icons/default.ico`.
-- Icons placed in `%LOCALAPPDATA%\OxidePad\plugins\icons\` take precedence over bundled icons of the same name.
