@@ -10,7 +10,7 @@ use oxidepad::storage::{
     WINDOWS_GENERIC_PROG_ID, WINDOWS_REGISTERED_APP_NAME, build_windows_association_plan,
     coordinate_startup, current_local_date, current_local_timestamp, file_fingerprint,
     format_unix_timestamp_utc, inspect_external_file_change, is_recent_file_starred,
-    is_status_log_path, is_valid_calendar_date, normalize_startup_untitled,
+    is_status_log_path, is_valid_calendar_date, load_file_content, normalize_startup_untitled,
     read_regular_file_with_fingerprint, record_recent_file, resolve_cli_paths,
     resolve_icon_location_for_group, sanitize_display_name, sanitize_extension,
     sanitize_icon_stem, sanitize_prog_id_suffix, sanitize_recent_file_list,
@@ -1765,6 +1765,120 @@ fn session_restore_falls_back_to_syntax_indent_when_legacy_entry_omits_indent() 
     assert_eq!(restored[2].document.clamped_indent_spaces(), 4);
     assert!(!restored[2].document.indent_customized);
 }
+
+#[test]
+fn deferred_session_metadata_restore_and_loading_tab_persistence_preserve_recovery_data() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SessionStore::new(dir.path().join("app_data"));
+    let clean_file = dir.path().join("clean.rs");
+    let dirty_file = dir.path().join("dirty.txt");
+    fs::write(&clean_file, "fn main() {}\r\n").unwrap();
+    fs::write(&dirty_file, "disk original\n").unwrap();
+
+    let mut clean_doc = Document::from_raw_text(
+        "tab-1",
+        "clean.rs",
+        Some(clean_file.clone()),
+        "fn main() {}\r\n",
+        "rust",
+    );
+    clean_doc.disk_fingerprint = file_fingerprint(&clean_file);
+    clean_doc.set_cursor(3);
+    clean_doc.mark_saved();
+
+    let mut dirty_doc = Document::from_raw_text(
+        "tab-2",
+        "dirty.txt",
+        Some(dirty_file.clone()),
+        "disk original\n",
+        "plain",
+    );
+    dirty_doc.disk_fingerprint = file_fingerprint(&dirty_file);
+    dirty_doc.mark_saved();
+    dirty_doc.select_all();
+    dirty_doc.insert_text("unsaved edits in buffer");
+    dirty_doc.set_cursor(7);
+
+    let settings = AppSettings {
+        autosave_enabled: false,
+        ..AppSettings::default()
+    };
+    let mut docs = vec![clean_doc, dirty_doc];
+    store
+        .perform_autosave(&settings, &mut docs, 1, 3, &[])
+        .unwrap();
+
+    let mut reg = SyntaxRegistry::new_plain_only();
+    reg.load_plugins_dir(Path::new("plugins/syntax"));
+
+    // 1. Metadata-only restore creates loading placeholders without reading file bodies.
+    let mut meta = store
+        .load_session_metadata(&reg)
+        .expect("metadata restores");
+    assert_eq!(meta.placeholder_documents.len(), 2);
+    assert_eq!(meta.deferred_loads.len(), 2);
+    assert!(meta.placeholder_documents[0].is_loading());
+    assert!(meta.placeholder_documents[1].is_loading());
+    assert!(meta.placeholder_documents[0].is_empty());
+    assert!(meta.placeholder_documents[1].is_empty());
+    assert!(meta.placeholder_documents[1].needs_close_confirmation());
+    assert!(!meta.placeholder_documents[0].needs_close_confirmation());
+
+    // 2. Running recovery flush and background recovery while tabs are still loading MUST NOT
+    //    overwrite or delete existing `.buffer`/`.snapshot` files or lose manifest cursor/dirty flags.
+    let mut cache = None;
+    store
+        .perform_recovery_flush_cached(
+            &settings,
+            &mut meta.placeholder_documents,
+            1,
+            3,
+            &[],
+            &mut cache,
+        )
+        .unwrap();
+    let bg_task = store
+        .prepare_background_recovery_task(
+            &settings,
+            &mut meta.placeholder_documents,
+            1,
+            3,
+            &[],
+        )
+        .unwrap();
+    assert!(bg_task.buffers_to_write.is_empty());
+    assert!(bg_task.buffers_to_remove.is_empty());
+    assert!(bg_task.snapshots_to_write.is_empty());
+    store
+        .execute_background_recovery_task(bg_task, None)
+        .unwrap();
+
+    // 3. Deferred background loads still recover full clean + unsaved buffer contents & cursors.
+    let clean_loaded = store
+        .load_restored_tab_content(&meta.deferred_loads[0])
+        .expect("clean tab loads");
+    assert!(!clean_loaded.is_recovered_dirty);
+    assert!(clean_loaded.snapshot_already_current);
+    assert_eq!(clean_loaded.cursor_offset, 3);
+    assert_eq!(clean_loaded.prepared.rope.to_string(), "fn main() {}\n");
+
+    let dirty_loaded = store
+        .load_restored_tab_content(&meta.deferred_loads[1])
+        .expect("dirty tab loads from preserved .buffer");
+    assert!(dirty_loaded.is_recovered_dirty);
+    assert_eq!(dirty_loaded.cursor_offset, 7);
+    assert_eq!(
+        dirty_loaded.prepared.rope.to_string(),
+        "unsaved edits in buffer"
+    );
+
+    // 4. `load_file_content` prepares Rope + word count + fingerprint off the UI thread.
+    let (prepared, fp) = load_file_content(&clean_file).expect("file loads");
+    assert!(fp.is_some());
+    assert_eq!(prepared.word_count, 3);
+    assert_eq!(prepared.rope.to_string(), "fn main() {}\n");
+}
+
 
 
 

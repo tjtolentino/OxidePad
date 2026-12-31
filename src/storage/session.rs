@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::editor::{
     DEFAULT_INDENT_SPACES, Document, IndentStyle, LineEnding, MAX_INDENT_SPACES, MIN_INDENT_SPACES,
-    normalize_line_endings,
+    PreparedDocumentContent, normalize_line_endings,
 };
 use crate::storage::os_fs::{
     InstanceLock, atomic_replace_file, open_regular_file_no_follow, restrict_dir_permissions,
@@ -320,6 +320,7 @@ pub fn normalize_startup_untitled(
         return changed;
     }
     if documents.len() == 1
+        && !documents[0].is_loading()
         && documents[0].file_path.is_none()
         && documents[0].is_empty()
         && crate::editor::is_default_untitled_title(&documents[0].title)
@@ -403,6 +404,44 @@ fn normalize_win_path_for_compare(path: &Path) -> String {
 
 pub struct RestoredTab {
     pub document: Document,
+}
+
+/// Descriptor for asynchronously loading a single restored session tab off the UI thread.
+#[derive(Debug, Clone)]
+pub struct DeferredTabLoad {
+    pub doc_id: String,
+    pub file_path: Option<PathBuf>,
+    pub line_ending: LineEnding,
+    pub cursor_offset: usize,
+    pub has_unsaved_buffer: bool,
+    pub persisted_fingerprint: Option<FileFingerprint>,
+}
+
+/// Metadata-only startup restore result (reads only `session.json` / `.bak`).
+/// Document contents, recovery buffers, and incident scans are deferred to background tasks.
+pub struct LoadedSessionMetadata {
+    pub manifest: SessionManifest,
+    pub placeholder_documents: Vec<Document>,
+    pub deferred_loads: Vec<DeferredTabLoad>,
+    pub recovered_from_backup_manifest: bool,
+    pub needs_incident_scan: bool,
+}
+
+/// Content loaded on a background thread for one deferred session tab.
+pub struct RestoredTabContent {
+    pub prepared: PreparedDocumentContent,
+    pub line_ending: LineEnding,
+    pub disk_fingerprint: Option<FileFingerprint>,
+    pub cursor_offset: usize,
+    pub is_recovered_dirty: bool,
+    pub recovered_from_incident: bool,
+    pub snapshot_already_current: bool,
+}
+
+/// Orphan recovery buffers and crashed secondary instance tabs discovered off the UI thread.
+pub struct BackgroundIncidentRecovery {
+    pub recovered_tabs: Vec<RestoredTab>,
+    pub recovered_secondary_slots: Vec<PathBuf>,
 }
 
 /// Result of restoring a persisted session, including whether backup manifests,
@@ -761,6 +800,9 @@ impl SessionStore {
         allow_direct_file_save: bool,
     ) -> anyhow::Result<AutosaveOutcome> {
         let any_doc_pending = documents.iter().any(|doc| {
+            if doc.is_loading() {
+                return false;
+            }
             let needs_direct = allow_direct_file_save
                 && settings.autosave_enabled
                 && doc.is_dirty()
@@ -792,6 +834,13 @@ impl SessionStore {
         for doc in documents.iter_mut() {
             let safe_id = validate_buffer_id(&doc.id)?;
             active_ids.push(safe_id.to_owned());
+
+            // Never overwrite or prune recovery files for a tab whose content has not finished
+            // loading yet; preserve its manifest metadata intact for crash safety.
+            if doc.is_loading() {
+                entries.push(build_tab_session_entry(doc));
+                continue;
+            }
 
             // When direct autosave is enabled and allowed for this pass, atomically update
             // file-backed tabs on disk unless read-only, symlinked, or changed externally.
@@ -842,21 +891,7 @@ impl SessionStore {
                 }
             }
 
-            let (disk_len, disk_mtime_nanos) = fingerprint_to_parts(doc.disk_fingerprint);
-            entries.push(TabSessionEntry {
-                id: doc.id.clone(),
-                title: doc.title.clone(),
-                file_path: doc.file_path.clone(),
-                syntax_id: doc.syntax_id.clone(),
-                line_ending: doc.line_ending,
-                indent_style: Some(doc.indent_style),
-                indent_spaces: Some(doc.clamped_indent_spaces()),
-                indent_customized: doc.indent_customized,
-                cursor_offset: doc.cursor_offset(),
-                has_unsaved_buffer: keep_recovery_buffer,
-                disk_len,
-                disk_mtime_nanos,
-            });
+            entries.push(build_tab_session_entry(doc));
         }
 
         let manifest = SessionManifest {
@@ -888,6 +923,251 @@ impl SessionStore {
     ) -> Option<(SessionManifest, Vec<RestoredTab>)> {
         let loaded = self.load_session_with_report(syntax_registry)?;
         Some((loaded.manifest, loaded.tabs))
+    }
+
+    /// Reads only `session.json` (or `session.json.bak`) and constructs lightweight loading
+    /// placeholder documents so startup renders immediately without blocking on large files.
+    pub fn load_session_metadata(
+        &self,
+        syntax_registry: &SyntaxRegistry,
+    ) -> Option<LoadedSessionMetadata> {
+        let primary_manifest = self.read_manifest_file(&self.manifest_path());
+        let (mut manifest, manifest_loaded, recovered_from_backup_manifest) = match primary_manifest
+        {
+            Some(m) => (m, true, false),
+            None => match self.read_manifest_file(&self.backup_manifest_path()) {
+                Some(backup) => (backup, true, true),
+                None => (SessionManifest::default(), false, false),
+            },
+        };
+
+        manifest.settings.sanitize();
+        sanitize_recent_file_list(&mut manifest.recent_files, MAX_RECENT_FILES);
+        sanitize_recent_file_list(&mut manifest.starred_recent_files, MAX_STARRED_RECENT_FILES);
+        manifest.next_untitled_index = manifest.next_untitled_index.clamp(1, usize::MAX - 10_000);
+
+        let mut placeholder_documents = Vec::new();
+        let mut deferred_loads = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mut adjusted_active_index = manifest.active_tab_index;
+        let single_manifest_tab = manifest.tabs.len() == 1;
+
+        for (entry_idx, entry) in manifest.tabs.iter().take(MAX_RESTORED_TABS).enumerate() {
+            if validate_buffer_id(&entry.id).is_err() || !seen_ids.insert(entry.id.clone()) {
+                if entry_idx < manifest.active_tab_index {
+                    adjusted_active_index = adjusted_active_index.saturating_sub(1);
+                }
+                continue;
+            }
+
+            let syntax_id = if syntax_registry.get(&entry.syntax_id).is_some() {
+                entry.syntax_id.clone()
+            } else {
+                syntax_registry.detect_syntax_id(entry.file_path.as_deref())
+            };
+            let clean_title = sanitize_restored_title(&entry.title);
+            let persisted_fp = fingerprint_from_parts(entry.disk_len, entry.disk_mtime_nanos);
+            let (default_indent_style, default_indent_spaces) =
+                syntax_registry.default_indent_for(&syntax_id);
+            let restored_style = entry.indent_style.unwrap_or(default_indent_style);
+            let restored_spaces = entry
+                .indent_spaces
+                .unwrap_or(default_indent_spaces)
+                .clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES);
+            let indent_customized = entry.indent_customized
+                || (entry.indent_style.is_some()
+                    && (restored_style != default_indent_style
+                        || restored_spaces != default_indent_spaces));
+
+            // Fast path for a single empty default untitled tab with no `.buffer` file:
+            // mark it immediately ready so launching with a blank scratchpad has zero loading flash
+            // and opening a CLI file can cleanly replace it.
+            let is_immediately_ready_blank_untitled = single_manifest_tab
+                && entry.file_path.is_none()
+                && !entry.has_unsaved_buffer
+                && crate::editor::is_default_untitled_title(&clean_title)
+                && self
+                    .buffer_path_for_id(&entry.id)
+                    .ok()
+                    .is_none_or(|p| !p.exists());
+
+            let mut doc = if is_immediately_ready_blank_untitled {
+                let mut ready = Document::from_raw_text(
+                    entry.id.clone(),
+                    clean_title,
+                    None,
+                    "",
+                    syntax_id,
+                );
+                ready.line_ending = entry.line_ending;
+                ready.mark_saved();
+                ready
+            } else {
+                deferred_loads.push(DeferredTabLoad {
+                    doc_id: entry.id.clone(),
+                    file_path: entry.file_path.clone(),
+                    line_ending: entry.line_ending,
+                    cursor_offset: entry.cursor_offset,
+                    has_unsaved_buffer: entry.has_unsaved_buffer,
+                    persisted_fingerprint: persisted_fp,
+                });
+                Document::new_loading(
+                    entry.id.clone(),
+                    clean_title,
+                    entry.file_path.clone(),
+                    syntax_id,
+                    entry.line_ending,
+                    persisted_fp,
+                    entry.cursor_offset,
+                    entry.has_unsaved_buffer,
+                )
+            };
+
+            doc.apply_indent_config(restored_style, restored_spaces);
+            doc.indent_customized = indent_customized;
+            placeholder_documents.push(doc);
+        }
+
+        manifest.active_tab_index = if placeholder_documents.is_empty() {
+            0
+        } else {
+            adjusted_active_index.min(placeholder_documents.len() - 1)
+        };
+
+        if !manifest_loaded && placeholder_documents.is_empty() {
+            if self.is_secondary {
+                let primary_manifest = self
+                    .read_manifest_file(&self.app_root_dir.join("session.json"))
+                    .or_else(|| {
+                        self.read_manifest_file(&self.app_root_dir.join("session.json.bak"))
+                    });
+                if let Some(mut inherited) = primary_manifest {
+                    inherited.settings.sanitize();
+                    sanitize_recent_file_list(&mut inherited.recent_files, MAX_RECENT_FILES);
+                    sanitize_recent_file_list(
+                        &mut inherited.starred_recent_files,
+                        MAX_STARRED_RECENT_FILES,
+                    );
+                    inherited.tabs.clear();
+                    inherited.active_tab_index = 0;
+                    inherited.next_untitled_index = 1;
+                    return Some(LoadedSessionMetadata {
+                        manifest: inherited,
+                        placeholder_documents: Vec::new(),
+                        deferred_loads: Vec::new(),
+                        recovered_from_backup_manifest: false,
+                        needs_incident_scan: false,
+                    });
+                }
+            }
+            return None;
+        }
+
+        Some(LoadedSessionMetadata {
+            manifest,
+            placeholder_documents,
+            deferred_loads,
+            recovered_from_backup_manifest,
+            needs_incident_scan: true,
+        })
+    }
+
+    /// Loads one deferred session tab's content (disk file, recovery `.buffer`, or `.snapshot`
+    /// fallback) and builds its `Rope` + word count off the UI thread.
+    /// Returns `None` if a file-backed tab is unreadable and has neither buffer nor snapshot.
+    pub fn load_restored_tab_content(&self, spec: &DeferredTabLoad) -> Option<RestoredTabContent> {
+        let buf_path = self.buffer_path_for_id(&spec.doc_id).ok();
+        let recovery_text = buf_path
+            .as_ref()
+            .and_then(|p| read_file_to_string_limited(p, MAX_DOCUMENT_FILE_BYTES).ok());
+        let snap_path = self.snapshot_path_for_id(&spec.doc_id).ok();
+        let persisted_fp = spec.persisted_fingerprint;
+        let mut disk_fp = None;
+        let mut recovered_from_incident = false;
+
+        let (content, is_recovered_dirty) = match (&spec.file_path, recovery_text) {
+            (Some(file_path), Some(buf)) if spec.has_unsaved_buffer => {
+                disk_fp = persisted_fp.or_else(|| file_fingerprint(file_path));
+                (buf, true)
+            }
+            (Some(file_path), Some(buf)) => match read_regular_file_with_fingerprint(file_path) {
+                Ok((disk_text, current_fp)) => {
+                    if normalize_line_endings(&disk_text) != normalize_line_endings(&buf) {
+                        disk_fp = persisted_fp.or(current_fp);
+                        recovered_from_incident = true;
+                        (buf, true)
+                    } else {
+                        disk_fp = current_fp;
+                        (disk_text, false)
+                    }
+                }
+                Err(_) => {
+                    disk_fp = persisted_fp;
+                    recovered_from_incident = true;
+                    (buf, true)
+                }
+            },
+            (Some(file_path), None) => match read_regular_file_with_fingerprint(file_path) {
+                Ok((disk_text, current_fp)) => {
+                    disk_fp = current_fp;
+                    (disk_text, false)
+                }
+                Err(_) => {
+                    let snap = snap_path.as_ref().and_then(|p| {
+                        read_file_to_string_limited(p, MAX_DOCUMENT_FILE_BYTES).ok()
+                    })?;
+                    disk_fp = persisted_fp;
+                    recovered_from_incident = true;
+                    (snap, true)
+                }
+            },
+            (None, Some(buf)) => {
+                let non_empty = !buf.is_empty();
+                (buf, non_empty)
+            }
+            (None, None) => (String::new(), false),
+        };
+
+        let prepared = PreparedDocumentContent::from_raw_text(&content);
+        let snapshot_already_current = !is_recovered_dirty
+            && persisted_fp.is_some()
+            && persisted_fp == disk_fp
+            && snap_path.as_ref().is_some_and(|p| p.exists());
+
+        Some(RestoredTabContent {
+            prepared,
+            line_ending: spec.line_ending,
+            disk_fingerprint: disk_fp,
+            cursor_offset: spec.cursor_offset,
+            is_recovered_dirty,
+            recovered_from_incident,
+            snapshot_already_current,
+        })
+    }
+
+    /// Scans for orphan `.buffer` files and crashed secondary instance slots off the UI thread.
+    pub fn recover_background_incidents(
+        &self,
+        syntax_registry: &SyntaxRegistry,
+        mut seen_ids: HashSet<String>,
+        mut next_untitled_index: usize,
+    ) -> BackgroundIncidentRecovery {
+        let mut recovered_tabs = Vec::new();
+        let _ = self.recover_orphan_buffers(&mut seen_ids, &mut recovered_tabs);
+        let mut recovered_secondary_slots = Vec::new();
+        if !self.is_secondary {
+            let (_, slots) = self.recover_abandoned_secondary_slots(
+                syntax_registry,
+                &mut seen_ids,
+                &mut recovered_tabs,
+                &mut next_untitled_index,
+            );
+            recovered_secondary_slots = slots;
+        }
+        BackgroundIncidentRecovery {
+            recovered_tabs,
+            recovered_secondary_slots,
+        }
     }
 
     /// Loads the saved session with full crash-recovery fallbacks:
@@ -1382,6 +1662,16 @@ pub fn read_regular_file_with_fingerprint(
     read_file_to_string_with_handle_fingerprint(path, MAX_DOCUMENT_FILE_BYTES)
 }
 
+/// Reads a regular file and builds its normalized `Rope` + word count on the caller's
+/// (background) thread so applying the result on the UI thread is O(1).
+pub fn load_file_content(
+    path: &Path,
+) -> anyhow::Result<(PreparedDocumentContent, Option<FileFingerprint>)> {
+    let (raw, fp) = read_regular_file_with_fingerprint(path)?;
+    let prepared = PreparedDocumentContent::from_raw_text(&raw);
+    Ok((prepared, fp))
+}
+
 /// Checks whether `path` changed or disappeared on disk compared to `expected_fp`.
 /// Refuses symlinks and optionally reads the updated text when `should_read_if_changed` is true.
 pub fn inspect_external_file_change(
@@ -1460,6 +1750,32 @@ fn can_safely_autosave_to_path(
     }
 }
 
+fn build_tab_session_entry(doc: &Document) -> TabSessionEntry {
+    let (disk_len, disk_mtime_nanos) = fingerprint_to_parts(doc.disk_fingerprint);
+    let (cursor_offset, has_unsaved_buffer) = if doc.is_loading() {
+        (
+            doc.pending_cursor_offset(),
+            doc.pending_has_unsaved_buffer(),
+        )
+    } else {
+        (doc.cursor_offset(), doc.file_path.is_none() || doc.is_dirty())
+    };
+    TabSessionEntry {
+        id: doc.id.clone(),
+        title: doc.title.clone(),
+        file_path: doc.file_path.clone(),
+        syntax_id: doc.syntax_id.clone(),
+        line_ending: doc.line_ending,
+        indent_style: Some(doc.indent_style),
+        indent_spaces: Some(doc.clamped_indent_spaces()),
+        indent_customized: doc.indent_customized,
+        cursor_offset,
+        has_unsaved_buffer,
+        disk_len,
+        disk_mtime_nanos,
+    }
+}
+
 fn build_manifest_json(
     settings: &AppSettings,
     documents: &[Document],
@@ -1467,26 +1783,7 @@ fn build_manifest_json(
     next_untitled_index: usize,
     recent: RecentFilesRef<'_>,
 ) -> anyhow::Result<Vec<u8>> {
-    let entries: Vec<TabSessionEntry> = documents
-        .iter()
-        .map(|doc| {
-            let (disk_len, disk_mtime_nanos) = fingerprint_to_parts(doc.disk_fingerprint);
-            TabSessionEntry {
-                id: doc.id.clone(),
-                title: doc.title.clone(),
-                file_path: doc.file_path.clone(),
-                syntax_id: doc.syntax_id.clone(),
-                line_ending: doc.line_ending,
-                indent_style: Some(doc.indent_style),
-                indent_spaces: Some(doc.clamped_indent_spaces()),
-                indent_customized: doc.indent_customized,
-                cursor_offset: doc.cursor_offset(),
-                has_unsaved_buffer: doc.file_path.is_none() || doc.is_dirty(),
-                disk_len,
-                disk_mtime_nanos,
-            }
-        })
-        .collect();
+    let entries: Vec<TabSessionEntry> = documents.iter().map(build_tab_session_entry).collect();
     let manifest = SessionManifest {
         settings: settings.clone(),
         active_tab_index: active_tab_index.min(entries.len().saturating_sub(1)),
@@ -1564,6 +1861,12 @@ impl SessionStore {
             let safe_id = validate_buffer_id(&doc.id)?.to_owned();
             active_ids.push(safe_id.clone());
 
+            // Leave recovery files untouched while a tab's content is still loading.
+            if doc.is_loading() {
+                entries.push(build_tab_session_entry(doc));
+                continue;
+            }
+
             let keep_recovery_buffer = doc.file_path.is_none() || doc.is_dirty();
             if keep_recovery_buffer {
                 if doc.needs_autosave() {
@@ -1578,21 +1881,7 @@ impl SessionStore {
                 }
             }
 
-            let (disk_len, disk_mtime_nanos) = fingerprint_to_parts(doc.disk_fingerprint);
-            entries.push(TabSessionEntry {
-                id: doc.id.clone(),
-                title: doc.title.clone(),
-                file_path: doc.file_path.clone(),
-                syntax_id: doc.syntax_id.clone(),
-                line_ending: doc.line_ending,
-                indent_style: Some(doc.indent_style),
-                indent_spaces: Some(doc.clamped_indent_spaces()),
-                indent_customized: doc.indent_customized,
-                cursor_offset: doc.cursor_offset(),
-                has_unsaved_buffer: keep_recovery_buffer,
-                disk_len,
-                disk_mtime_nanos,
-            });
+            entries.push(build_tab_session_entry(doc));
         }
 
         let manifest = SessionManifest {

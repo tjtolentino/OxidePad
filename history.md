@@ -69,3 +69,8 @@
 
 - Changed matching selected-text highlights to show a border only, keeping text and background colors unchanged.
 - Fixed double-click word selection and triple-click line selection being cut short by slight mouse movement.
+
+## 2027-01-01
+
+- Made file and session loading asynchronous with priority on the opened file or active tab so large files no longer freeze OxidePad on launch.
+- Disabled the editor while a file is loading, re-enabled it automatically once ready, and showed loading progress in the status bar.

@@ -126,7 +126,63 @@ pub fn normalize_line_endings(raw_text: &str) -> String {
     if !raw_text.contains('\r') {
         return raw_text.to_owned();
     }
-    raw_text.replace("\r\n", "\n").replace('\r', "\n")
+    let mut out = String::with_capacity(raw_text.len());
+    let bytes = raw_text.as_bytes();
+    let mut i = 0;
+    let mut chunk_start = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push_str(&raw_text[chunk_start..i]);
+            out.push('\n');
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            chunk_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&raw_text[chunk_start..]);
+    out
+}
+
+fn count_words_str(text: &str) -> usize {
+    let mut count = 0usize;
+    let mut in_word = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            in_word = false;
+        } else if !in_word {
+            in_word = true;
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Pre-normalized text, Rope buffer, and word count prepared on a background thread
+/// so attaching a loaded file on the UI thread is O(1).
+#[derive(Debug, Clone)]
+pub struct PreparedDocumentContent {
+    pub line_ending: LineEnding,
+    pub rope: Rope,
+    pub word_count: usize,
+}
+
+impl PreparedDocumentContent {
+    pub fn from_raw_text(raw_text: &str) -> Self {
+        let line_ending = LineEnding::detect(raw_text);
+        let normalized = normalize_line_endings(raw_text);
+        let word_count = count_words_str(&normalized);
+        let rope = Rope::from_str(&normalized);
+        Self {
+            line_ending,
+            rope,
+            word_count,
+        }
+    }
 }
 
 /// Returns `true` when `title` matches the auto-generated `"Untitled <N>"` naming scheme.
@@ -223,6 +279,10 @@ pub struct Document {
     snapshot_revision: Option<u64>,
     cached_word_count: Cell<Option<(u64, usize)>>,
     history: EditHistory,
+    is_loading: bool,
+    load_generation: u64,
+    pending_cursor_offset: usize,
+    pending_has_unsaved_buffer: bool,
 }
 
 impl Document {
@@ -255,18 +315,26 @@ impl Document {
             snapshot_revision: None,
             cached_word_count: Cell::new(Some((0, 0))),
             history: EditHistory::default(),
+            is_loading: false,
+            load_generation: 0,
+            pending_cursor_offset: 0,
+            pending_has_unsaved_buffer: false,
         }
     }
 
-    pub fn from_raw_text(
+    /// Creates a lightweight placeholder document whose text will be populated asynchronously
+    /// from disk or crash-recovery buffers off the UI thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_loading(
         id: impl Into<String>,
         title: impl Into<String>,
         file_path: Option<PathBuf>,
-        raw_text: &str,
         syntax_id: impl Into<String>,
+        line_ending: LineEnding,
+        disk_fingerprint: Option<(u64, Option<SystemTime>)>,
+        pending_cursor_offset: usize,
+        pending_has_unsaved_buffer: bool,
     ) -> Self {
-        let line_ending = LineEnding::detect(raw_text);
-        let normalized = normalize_line_endings(raw_text);
         Self {
             id: id.into(),
             title: title.into(),
@@ -276,8 +344,8 @@ impl Document {
             indent_style: IndentStyle::default(),
             indent_spaces: DEFAULT_INDENT_SPACES,
             indent_customized: false,
-            disk_fingerprint: None,
-            rope: Rope::from_str(&normalized),
+            disk_fingerprint,
+            rope: Rope::new(),
             anchor: 0,
             head: 0,
             preferred_column: None,
@@ -292,9 +360,140 @@ impl Document {
             autosaved_revision: 0,
             last_direct_save_failed_revision: None,
             snapshot_revision: None,
-            cached_word_count: Cell::new(None),
+            cached_word_count: Cell::new(Some((0, 0))),
             history: EditHistory::default(),
+            is_loading: true,
+            load_generation: 1,
+            pending_cursor_offset,
+            pending_has_unsaved_buffer,
         }
+    }
+
+    pub fn from_raw_text(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        file_path: Option<PathBuf>,
+        raw_text: &str,
+        syntax_id: impl Into<String>,
+    ) -> Self {
+        let prepared = PreparedDocumentContent::from_raw_text(raw_text);
+        Self::from_prepared(id, title, file_path, prepared, syntax_id)
+    }
+
+    pub fn from_prepared(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        file_path: Option<PathBuf>,
+        prepared: PreparedDocumentContent,
+        syntax_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            file_path,
+            syntax_id: syntax_id.into(),
+            line_ending: prepared.line_ending,
+            indent_style: IndentStyle::default(),
+            indent_spaces: DEFAULT_INDENT_SPACES,
+            indent_customized: false,
+            disk_fingerprint: None,
+            rope: prepared.rope,
+            anchor: 0,
+            head: 0,
+            preferred_column: None,
+            marked_range: None,
+            scroll_offset_lines: 0.0,
+            scroll_offset_x: 0.0,
+            revision: 0,
+            content_id: 0,
+            next_content_id: 0,
+            saved_content_id: 0,
+            saved_line_ending: prepared.line_ending,
+            autosaved_revision: 0,
+            last_direct_save_failed_revision: None,
+            snapshot_revision: None,
+            cached_word_count: Cell::new(Some((0, prepared.word_count))),
+            history: EditHistory::default(),
+            is_loading: false,
+            load_generation: 0,
+            pending_cursor_offset: 0,
+            pending_has_unsaved_buffer: false,
+        }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.is_loading
+    }
+
+    pub fn load_generation(&self) -> u64 {
+        self.load_generation
+    }
+
+    pub fn pending_cursor_offset(&self) -> usize {
+        self.pending_cursor_offset
+    }
+
+    pub fn pending_has_unsaved_buffer(&self) -> bool {
+        self.pending_has_unsaved_buffer
+    }
+
+    /// Marks an existing document as loading (e.g., before an async reload from disk)
+    /// and returns a new generation token so stale background results are ignored.
+    pub fn begin_loading(&mut self) -> u64 {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.is_loading = true;
+        self.pending_cursor_offset = self.head;
+        self.pending_has_unsaved_buffer = self.file_path.is_none() || self.is_dirty();
+        self.marked_range = None;
+        self.load_generation
+    }
+
+    /// Re-enables a document after a failed async reload while keeping its prior content intact.
+    pub fn cancel_loading(&mut self) {
+        self.is_loading = false;
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.pending_cursor_offset = 0;
+        self.pending_has_unsaved_buffer = false;
+    }
+
+    /// Populates a placeholder document with content prepared off the UI thread and clears
+    /// its loading flag.
+    pub fn finish_loading_prepared(
+        &mut self,
+        prepared: PreparedDocumentContent,
+        line_ending_override: Option<LineEnding>,
+        disk_fingerprint: Option<(u64, Option<SystemTime>)>,
+        cursor_offset: usize,
+        is_recovered_dirty: bool,
+    ) {
+        self.line_ending = line_ending_override.unwrap_or(prepared.line_ending);
+        self.rope = prepared.rope;
+        self.disk_fingerprint = disk_fingerprint;
+        self.marked_range = None;
+        self.preferred_column = None;
+        let clamped_cursor = self.clamp_to_char_boundary(cursor_offset);
+        self.anchor = clamped_cursor;
+        self.head = clamped_cursor;
+        self.scroll_offset_lines = 0.0;
+        self.scroll_offset_x = 0.0;
+        self.revision = self.revision.wrapping_add(1);
+        self.next_content_id = self.next_content_id.wrapping_add(1);
+        self.content_id = self.next_content_id;
+        self.saved_line_ending = self.line_ending;
+        self.last_direct_save_failed_revision = None;
+        self.snapshot_revision = None;
+        self.history.clear();
+        self.is_loading = false;
+        self.pending_cursor_offset = 0;
+        self.pending_has_unsaved_buffer = false;
+        if is_recovered_dirty {
+            self.saved_content_id = self.content_id.wrapping_sub(1);
+            self.autosaved_revision = self.revision;
+        } else {
+            self.mark_saved();
+        }
+        self.cached_word_count
+            .set(Some((self.revision, prepared.word_count)));
     }
 
     pub fn display_title(&self) -> String {
@@ -344,13 +543,28 @@ impl Document {
         raw_text: &str,
         disk_fingerprint: Option<(u64, Option<SystemTime>)>,
     ) {
-        self.line_ending = LineEnding::detect(raw_text);
-        let normalized = normalize_line_endings(raw_text);
-        self.rope = Rope::from_str(&normalized);
+        let prepared = PreparedDocumentContent::from_raw_text(raw_text);
+        self.finish_reload_prepared(prepared, disk_fingerprint);
+    }
+
+    /// Replaces the document text with pre-normalized content prepared off the UI thread,
+    /// preserving tab identity, indentation, and clamped cursor/scroll state.
+    pub fn finish_reload_prepared(
+        &mut self,
+        prepared: PreparedDocumentContent,
+        disk_fingerprint: Option<(u64, Option<SystemTime>)>,
+    ) {
+        self.line_ending = prepared.line_ending;
+        self.rope = prepared.rope;
         self.disk_fingerprint = disk_fingerprint;
         self.marked_range = None;
         self.preferred_column = None;
-        let clamped_cursor = self.clamp_to_char_boundary(self.head);
+        let target_cursor = if self.is_loading {
+            self.pending_cursor_offset
+        } else {
+            self.head
+        };
+        let clamped_cursor = self.clamp_to_char_boundary(target_cursor);
         self.anchor = clamped_cursor;
         self.head = clamped_cursor;
         let max_scroll = self.line_count().saturating_sub(1) as f32;
@@ -364,8 +578,12 @@ impl Document {
         self.autosaved_revision = self.revision;
         self.last_direct_save_failed_revision = None;
         self.snapshot_revision = None;
-        self.cached_word_count.set(None);
+        self.cached_word_count
+            .set(Some((self.revision, prepared.word_count)));
         self.history.clear();
+        self.is_loading = false;
+        self.pending_cursor_offset = 0;
+        self.pending_has_unsaved_buffer = false;
     }
 
     pub fn text(&self) -> String {
@@ -455,6 +673,10 @@ impl Document {
     /// - unsaved tabs that contain text or were given a custom tab name, or
     /// - file-backed tabs with unsaved modifications.
     pub fn needs_close_confirmation(&self) -> bool {
+        if self.is_loading {
+            return self.pending_has_unsaved_buffer
+                || (self.is_untitled() && !is_default_untitled_title(&self.title));
+        }
         if self.is_untitled() {
             !self.is_empty() || !is_default_untitled_title(&self.title)
         } else {

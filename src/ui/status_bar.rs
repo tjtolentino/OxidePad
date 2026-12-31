@@ -1,6 +1,6 @@
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString, Styled,
-    div, px,
+    div, prelude::FluentBuilder, px,
 };
 
 use crate::editor::LineEnding;
@@ -20,6 +20,8 @@ pub struct StatusSnapshot {
     pub autosave_enabled: bool,
     pub syntax_name: String,
     pub status_notice: String,
+    pub is_loading: bool,
+    pub loading_notice: Option<String>,
 }
 
 pub fn render_status_bar(
@@ -27,7 +29,9 @@ pub fn render_status_bar(
     palette: ThemePalette,
     cx: &mut Context<OxideWorkspace>,
 ) -> impl IntoElement {
-    let cursor_info = if snap.selected_chars > 0 {
+    let cursor_info = if snap.is_loading {
+        "Loading...".to_owned()
+    } else if snap.selected_chars > 0 {
         format!(
             "Ln {}, Col {} ({} selected)",
             snap.line, snap.col, snap.selected_chars
@@ -35,12 +39,18 @@ pub fn render_status_bar(
     } else {
         format!("Ln {}, Col {}", snap.line, snap.col)
     };
-    let counts_info = format!("{} words  {} chars", snap.total_words, snap.total_chars);
+    let counts_info = (!snap.is_loading)
+        .then(|| format!("{} words  {} chars", snap.total_words, snap.total_chars));
     let zoom_label = format!("{}%", snap.zoom_percent);
     let autosave_label = if snap.autosave_enabled {
         "Autosave: On"
     } else {
         "Autosave: Off"
+    };
+    let (notice_text, notice_color) = if let Some(loading) = snap.loading_notice.as_ref() {
+        (loading.clone(), palette.accent)
+    } else {
+        (snap.status_notice.clone(), palette.saved_badge)
     };
 
     div()
@@ -60,11 +70,13 @@ pub fn render_status_bar(
                 .items_center()
                 .gap(px(14.0))
                 .child(SharedString::from(cursor_info))
-                .child(
-                    div()
-                        .text_color(palette.text_muted)
-                        .child(SharedString::from(counts_info)),
-                )
+                .when_some(counts_info, |row, counts| {
+                    row.child(
+                        div()
+                            .text_color(palette.text_muted)
+                            .child(SharedString::from(counts)),
+                    )
+                })
                 .child(
                     div()
                         .id("status-notice")
@@ -72,7 +84,7 @@ pub fn render_status_bar(
                         .py(px(2.0))
                         .rounded(px(3.0))
                         .cursor_pointer()
-                        .text_color(palette.saved_badge)
+                        .text_color(notice_color)
                         .hover(move |s| s.bg(palette.tab_hover_bg))
                         .on_mouse_up(
                             MouseButton::Left,
@@ -80,7 +92,7 @@ pub fn render_status_bar(
                                 ws.open_status_log(window, cx);
                             }),
                         )
-                        .child(SharedString::from(snap.status_notice.clone())),
+                        .child(SharedString::from(notice_text)),
                 ),
         )
         .child(
@@ -91,6 +103,7 @@ pub fn render_status_bar(
                 .child(status_pill(
                     "status-autosave",
                     SharedString::from(autosave_label),
+                    true,
                     palette,
                     cx.listener(|ws, _, _window, cx| {
                         ws.toggle_autosave(cx);
@@ -99,6 +112,7 @@ pub fn render_status_bar(
                 .child(status_pill(
                     "status-zoom",
                     SharedString::from(zoom_label),
+                    true,
                     palette,
                     cx.listener(|ws, _, _window, cx| {
                         ws.reset_zoom(cx);
@@ -107,6 +121,7 @@ pub fn render_status_bar(
                 .child(status_pill(
                     "status-indent",
                     SharedString::from(snap.indent_label.clone()),
+                    !snap.is_loading,
                     palette,
                     cx.listener(|ws, _, window, cx| {
                         ws.toggle_indent_picker(window, cx);
@@ -115,6 +130,7 @@ pub fn render_status_bar(
                 .child(status_pill(
                     "status-line-ending",
                     SharedString::from(snap.line_ending.label()),
+                    !snap.is_loading,
                     palette,
                     cx.listener(|ws, _, _window, cx| {
                         ws.toggle_active_line_ending(cx);
@@ -129,6 +145,7 @@ pub fn render_status_bar(
                 .child(status_pill(
                     "status-syntax",
                     SharedString::from(snap.syntax_name.clone()),
+                    !snap.is_loading,
                     palette,
                     cx.listener(|ws, _, _window, cx| {
                         ws.toggle_syntax_picker(cx);
@@ -140,6 +157,7 @@ pub fn render_status_bar(
 fn status_pill<F>(
     id: &'static str,
     label: SharedString,
+    enabled: bool,
     palette: ThemePalette,
     on_click: F,
 ) -> impl IntoElement
@@ -151,12 +169,15 @@ where
         .px(px(6.0))
         .py(px(2.0))
         .rounded(px(3.0))
-        .cursor_pointer()
-        .hover(move |s| {
-            s.bg(palette.tab_hover_bg)
-                .text_color(palette.text_primary)
+        .when(!enabled, |el| el.opacity(0.5))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(move |s| {
+                    s.bg(palette.tab_hover_bg)
+                        .text_color(palette.text_primary)
+                })
+                .on_mouse_up(MouseButton::Left, on_click)
         })
-        .on_mouse_up(MouseButton::Left, on_click)
         .child(label)
 }
 

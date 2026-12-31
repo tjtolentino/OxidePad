@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,15 +20,16 @@ use crate::actions::{
     UseSpacesIndentation, UseTabsIndentation, VerifyHashes, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::editor::{
-    Document, IndentStyle, MAX_INDENT_SPACES, MIN_INDENT_SPACES, is_default_untitled_title,
+    Document, IndentStyle, LineEnding, MAX_INDENT_SPACES, MIN_INDENT_SPACES,
+    PreparedDocumentContent, is_default_untitled_title,
 };
 use crate::storage::{
-    AppSettings, DEFAULT_ZOOM_PERCENT, ExternalFileChange, FileFingerprint,
+    AppSettings, DEFAULT_ZOOM_PERCENT, DeferredTabLoad, ExternalFileChange, FileFingerprint,
     MAX_STARRED_RECENT_FILES, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, OpenRequestReceiver,
-    RecentFilesRef, SessionStore, SingleInstanceHandle, StarToggleOutcome, StatusLog, TabPosition,
-    ZOOM_STEP_PERCENT, bring_current_process_window_to_foreground, current_local_date,
-    file_fingerprint, inspect_external_file_change, is_recent_file_starred, is_status_log_path,
-    normalize_startup_untitled, paths_match, read_regular_file_with_fingerprint,
+    RecentFilesRef, RestoredTabContent, SessionStore, SingleInstanceHandle, StarToggleOutcome,
+    StatusLog, TabPosition, ZOOM_STEP_PERCENT, bring_current_process_window_to_foreground,
+    current_local_date, file_fingerprint, inspect_external_file_change, is_recent_file_starred,
+    is_status_log_path, load_file_content, normalize_startup_untitled, paths_match,
     record_recent_file, register_as_windows_default_handler, should_run_startup_update_check,
     strip_status_log_documents, toggle_starred_recent_file, write_file_atomic,
 };
@@ -72,6 +73,221 @@ enum FileDialogKind {
 enum ExternalNoticeState {
     Modified(FileFingerprint),
     Missing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FileLoadPriority {
+    /// Inactive session tabs or non-active tabs from multi-file opens.
+    Background = 0,
+    /// Explicitly opened files (CLI, File -> Open, Recent Files, Drag & Drop, Explorer).
+    Opening = 1,
+    /// Currently visible active tab (highest priority).
+    ActiveTab = 2,
+}
+
+#[derive(Debug, Clone)]
+enum FileLoadSource {
+    RestoredSession(DeferredTabLoad),
+    OpenNewFile {
+        path: PathBuf,
+        is_status_log: bool,
+    },
+    ReloadExisting {
+        path: PathBuf,
+        is_status_log: bool,
+        from_conflict_modal: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct FileLoadRequest {
+    doc_id: String,
+    display_name: String,
+    generation: u64,
+    priority: FileLoadPriority,
+    source: FileLoadSource,
+    seq: u64,
+}
+
+enum FileLoadOutcome {
+    Restored(Option<RestoredTabContent>),
+    File(anyhow::Result<(PreparedDocumentContent, Option<FileFingerprint>)>),
+}
+
+/// Two-lane priority queue for asynchronous file loading:
+/// - Priority lane (`Opening` / `ActiveTab`) always runs first and exclusively so opening a
+///   large file or switching to an unloaded tab never contends with background session tabs.
+/// - Background lane drains inactive restored tabs sequentially once no priority loads remain.
+#[derive(Debug, Default)]
+struct FileLoadQueue {
+    pending: Vec<FileLoadRequest>,
+    in_flight_priority: Option<(String, u64, String)>,
+    in_flight_background: Option<(String, u64, String)>,
+    next_seq: u64,
+}
+
+impl FileLoadQueue {
+    fn enqueue(
+        &mut self,
+        doc_id: String,
+        display_name: String,
+        generation: u64,
+        priority: FileLoadPriority,
+        source: FileLoadSource,
+    ) {
+        self.pending.retain(|req| req.doc_id != doc_id);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.pending.push(FileLoadRequest {
+            doc_id,
+            display_name,
+            generation,
+            priority,
+            source,
+            seq,
+        });
+    }
+
+    /// Promotes a queued load to `new_priority` (e.g. when the user activates an unloaded tab).
+    fn promote(&mut self, doc_id: &str, new_priority: FileLoadPriority) -> bool {
+        if let Some(req) = self.pending.iter_mut().find(|r| r.doc_id == doc_id) {
+            let bumped = req.priority < new_priority || new_priority == FileLoadPriority::ActiveTab;
+            if req.priority < new_priority {
+                req.priority = new_priority;
+            }
+            if bumped {
+                req.seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+            }
+            return bumped;
+        }
+        false
+    }
+
+    fn cancel(&mut self, doc_id: &str) {
+        self.pending.retain(|req| req.doc_id != doc_id);
+        if self
+            .in_flight_priority
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == doc_id)
+        {
+            self.in_flight_priority = None;
+        }
+        if self
+            .in_flight_background
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == doc_id)
+        {
+            self.in_flight_background = None;
+        }
+    }
+
+    fn has_pending_priority(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|req| req.priority >= FileLoadPriority::Opening)
+    }
+
+    /// Pops the highest-priority `Opening`/`ActiveTab` request (preferring the most recently
+    /// focused or opened tab within the same tier).
+    fn pop_next_priority(&mut self) -> Option<FileLoadRequest> {
+        if self.in_flight_priority.is_some() {
+            return None;
+        }
+        let best_idx = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.priority >= FileLoadPriority::Opening)
+            .max_by_key(|(_, r)| (r.priority, r.seq))
+            .map(|(idx, _)| idx)?;
+        let req = self.pending.remove(best_idx);
+        self.in_flight_priority =
+            Some((req.doc_id.clone(), req.generation, req.display_name.clone()));
+        Some(req)
+    }
+
+    /// Pops the next `Background` request (FIFO) only when no priority loads are pending or
+    /// currently running, guaranteeing full I/O and CPU bandwidth for the active/opened file.
+    fn pop_next_background(&mut self) -> Option<FileLoadRequest> {
+        if self.in_flight_priority.is_some()
+            || self.in_flight_background.is_some()
+            || self.has_pending_priority()
+        {
+            return None;
+        }
+        let best_idx = self
+            .pending
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, r)| r.seq)
+            .map(|(idx, _)| idx)?;
+        let req = self.pending.remove(best_idx);
+        self.in_flight_background =
+            Some((req.doc_id.clone(), req.generation, req.display_name.clone()));
+        Some(req)
+    }
+
+    fn finish_in_flight(&mut self, doc_id: &str, generation: u64) {
+        if self
+            .in_flight_priority
+            .as_ref()
+            .is_some_and(|(id, gen_id, _)| id == doc_id && *gen_id == generation)
+        {
+            self.in_flight_priority = None;
+        }
+        if self
+            .in_flight_background
+            .as_ref()
+            .is_some_and(|(id, gen_id, _)| id == doc_id && *gen_id == generation)
+        {
+            self.in_flight_background = None;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+            && self.in_flight_priority.is_none()
+            && self.in_flight_background.is_none()
+    }
+
+    fn total_loading_count(&self) -> usize {
+        self.pending.len()
+            + usize::from(self.in_flight_priority.is_some())
+            + usize::from(self.in_flight_background.is_some())
+    }
+
+    /// Formats the status bar loading indicator prioritizing the active tab when loading,
+    /// or reporting remaining background loads once the active tab is interactive.
+    fn status_message(
+        &self,
+        active_doc_title: &str,
+        active_is_loading: bool,
+    ) -> Option<String> {
+        if active_is_loading {
+            let other = self.total_loading_count().saturating_sub(1);
+            if other == 0 {
+                return Some(format!("Loading {active_doc_title}..."));
+            }
+            return Some(format!("Loading {active_doc_title}... (+{other} queued)"));
+        }
+        if self.is_empty() {
+            return None;
+        }
+        let total = self.total_loading_count();
+        let current_name = self
+            .in_flight_priority
+            .as_ref()
+            .or(self.in_flight_background.as_ref())
+            .map(|(_, _, name)| name.as_str())
+            .or_else(|| self.pending.first().map(|r| r.display_name.as_str()))
+            .unwrap_or("file");
+        if total == 1 {
+            Some(format!("Loading {current_name}..."))
+        } else {
+            Some(format!("Loading {current_name} ({total} remaining)..."))
+        }
+    }
 }
 
 const EXTERNAL_CHANGE_POLL_INTERVAL_SECS: u64 = 2;
@@ -157,6 +373,9 @@ pub struct OxideWorkspace {
     status_log: StatusLog,
     external_change_notices: HashMap<String, ExternalNoticeState>,
     external_check_in_flight: bool,
+    file_load_queue: FileLoadQueue,
+    pending_incident_scan: bool,
+    startup_incident_recovered: bool,
     status_notice: String,
 }
 
@@ -188,34 +407,36 @@ impl OxideWorkspace {
         let (
             mut settings,
             mut docs,
+            mut deferred_loads,
             mut active_idx,
             mut next_untitled,
             mut recent_files,
             starred_recent_files,
-            recovered_from_incident,
-            recovered_secondary_slots,
-        ) = if let Some(loaded) = session_store.load_session_with_report(&syntax_registry) {
-            let docs: Vec<Document> = loaded.tabs.into_iter().map(|t| t.document).collect();
+            recovered_from_backup_manifest,
+            needs_incident_scan,
+        ) = if let Some(meta) = session_store.load_session_metadata(&syntax_registry) {
             (
-                loaded.manifest.settings,
-                docs,
-                loaded.manifest.active_tab_index,
-                loaded.manifest.next_untitled_index.max(1),
-                loaded.manifest.recent_files,
-                loaded.manifest.starred_recent_files,
-                loaded.recovered_from_incident,
-                loaded.recovered_secondary_slots,
+                meta.manifest.settings,
+                meta.placeholder_documents,
+                meta.deferred_loads,
+                meta.manifest.active_tab_index,
+                meta.manifest.next_untitled_index.max(1),
+                meta.manifest.recent_files,
+                meta.manifest.starred_recent_files,
+                meta.recovered_from_backup_manifest,
+                meta.needs_incident_scan,
             )
         } else {
             (
                 AppSettings::default(),
+                Vec::new(),
                 Vec::new(),
                 0,
                 1,
                 Vec::new(),
                 Vec::new(),
                 false,
-                Vec::new(),
+                true,
             )
         };
 
@@ -223,8 +444,13 @@ impl OxideWorkspace {
         let removed_startup_logs =
             strip_status_log_documents(&mut docs, &mut active_idx, status_log.path());
         let closed_status_log_on_startup = !removed_startup_logs.is_empty();
-        for id in removed_startup_logs {
-            let _ = session_store.remove_tab_recovery_files(&id);
+        if !removed_startup_logs.is_empty() {
+            let removed_set: HashSet<&str> =
+                removed_startup_logs.iter().map(String::as_str).collect();
+            deferred_loads.retain(|spec| !removed_set.contains(spec.doc_id.as_str()));
+            for id in &removed_startup_logs {
+                let _ = session_store.remove_tab_recovery_files(id);
+            }
         }
 
         if recent_files.is_empty() && starred_recent_files.is_empty() {
@@ -239,19 +465,30 @@ impl OxideWorkspace {
             settings.theme_id = resolved_theme;
         }
 
+        let mut file_load_queue = FileLoadQueue::default();
+        let mut cli_doc_ids: Vec<(String, String, u64, PathBuf)> = Vec::new();
+        let mut cli_existing_doc_ids: HashSet<String> = HashSet::new();
         let mut opened_cli_files = false;
         let mut first_cli_open_error: Option<String> = None;
+
         for path in cli_files {
             if let Some(existing) = docs
                 .iter()
                 .position(|d| d.file_path.as_deref().is_some_and(|p| paths_match(p, &path)))
             {
                 active_idx = existing;
+                cli_existing_doc_ids.insert(docs[existing].id.clone());
                 record_recent_file(&mut recent_files, path);
                 opened_cli_files = true;
                 continue;
             }
-            if docs.len() >= MAX_OPEN_TABS {
+            let replace_blank_untitled = docs.len() == 1
+                && !docs[0].is_loading()
+                && docs[0].file_path.is_none()
+                && !docs[0].is_dirty()
+                && docs[0].is_empty()
+                && is_default_untitled_title(&docs[0].title);
+            if !replace_blank_untitled && docs.len() >= MAX_OPEN_TABS {
                 if first_cli_open_error.is_none() {
                     first_cli_open_error = Some(format!(
                         "Tab limit ({MAX_OPEN_TABS}) reached — skipped remaining files"
@@ -259,37 +496,44 @@ impl OxideWorkspace {
                 }
                 break;
             }
-            match read_regular_file_with_fingerprint(&path) {
-                Ok((raw, fp)) => {
-                    let id = loop {
-                        let candidate = format!("tab-{}", next_untitled);
-                        next_untitled = next_untitled.saturating_add(1);
-                        if !docs.iter().any(|d| d.id == candidate) {
-                            break candidate;
-                        }
-                    };
-                    let title = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Untitled")
-                        .to_owned();
-                    let syntax = syntax_registry.detect_syntax_id(Some(&path));
-                    let (indent_style, indent_spaces) = syntax_registry.default_indent_for(&syntax);
-                    record_recent_file(&mut recent_files, path.clone());
-                    let mut doc = Document::from_raw_text(id, title, Some(path), &raw, syntax);
-                    doc.apply_indent_config(indent_style, indent_spaces);
-                    doc.disk_fingerprint = fp;
-                    doc.mark_saved();
-                    docs.push(doc);
-                    active_idx = docs.len() - 1;
-                    opened_cli_files = true;
+
+            let id = loop {
+                let candidate = format!("tab-{}", next_untitled);
+                next_untitled = next_untitled.saturating_add(1);
+                if !docs.iter().any(|d| d.id == candidate) {
+                    break candidate;
                 }
-                Err(err) => {
-                    if first_cli_open_error.is_none() {
-                        first_cli_open_error = Some(format!("Open failed: {err}"));
-                    }
-                }
+            };
+            let title = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Untitled")
+                .to_owned();
+            let syntax = syntax_registry.detect_syntax_id(Some(&path));
+            let (indent_style, indent_spaces) = syntax_registry.default_indent_for(&syntax);
+            record_recent_file(&mut recent_files, path.clone());
+
+            let mut doc = Document::new_loading(
+                id.clone(),
+                title.clone(),
+                Some(path.clone()),
+                syntax,
+                LineEnding::default(),
+                None,
+                0,
+                false,
+            );
+            doc.apply_indent_config(indent_style, indent_spaces);
+            let generation = doc.load_generation();
+            if replace_blank_untitled {
+                docs[0] = doc;
+                active_idx = 0;
+            } else {
+                docs.push(doc);
+                active_idx = docs.len() - 1;
             }
+            cli_doc_ids.push((id, title, generation, path));
+            opened_cli_files = true;
         }
 
         let did_reset_untitled = normalize_startup_untitled(&mut docs, &mut next_untitled);
@@ -311,6 +555,50 @@ impl OxideWorkspace {
             docs.push(doc);
             active_idx = docs.len() - 1;
             opened_update_notes = true;
+        }
+
+        let active_doc_id = docs.get(active_idx).map(|d| d.id.clone());
+
+        // Enqueue restored session tabs with highest priority on the active tab or any
+        // already-open tab explicitly targeted on the command line.
+        for spec in deferred_loads {
+            let Some(doc) = docs.iter().find(|d| d.id == spec.doc_id) else {
+                continue;
+            };
+            let priority = if active_doc_id.as_deref() == Some(spec.doc_id.as_str()) {
+                FileLoadPriority::ActiveTab
+            } else if cli_existing_doc_ids.contains(&spec.doc_id) {
+                FileLoadPriority::Opening
+            } else {
+                FileLoadPriority::Background
+            };
+            file_load_queue.enqueue(
+                spec.doc_id.clone(),
+                doc.display_title(),
+                doc.load_generation(),
+                priority,
+                FileLoadSource::RestoredSession(spec),
+            );
+        }
+
+        // Enqueue newly opened CLI files with priority on the active file being opened.
+        for (doc_id, title, generation, path) in cli_doc_ids {
+            let priority = if active_doc_id.as_deref() == Some(doc_id.as_str()) {
+                FileLoadPriority::ActiveTab
+            } else {
+                FileLoadPriority::Opening
+            };
+            let is_status_log = paths_match(&path, status_log.path());
+            file_load_queue.enqueue(
+                doc_id,
+                title,
+                generation,
+                priority,
+                FileLoadSource::OpenNewFile {
+                    path,
+                    is_status_log,
+                },
+            );
         }
 
         let palette = theme_registry.get_or_fallback(&settings.theme_id);
@@ -490,10 +778,13 @@ impl OxideWorkspace {
             status_log,
             external_change_notices: HashMap::new(),
             external_check_in_flight: false,
+            file_load_queue,
+            pending_incident_scan: needs_incident_scan,
+            startup_incident_recovered: recovered_from_backup_manifest,
             status_notice: String::new(),
         };
 
-        let initial_notice = if recovered_from_incident {
+        let initial_notice = if recovered_from_backup_manifest {
             "Recovered tabs after unexpected close".to_owned()
         } else if opened_update_notes {
             "Updated successfully".to_owned()
@@ -531,20 +822,13 @@ impl OxideWorkspace {
         if did_reset_untitled
             || closed_status_log_on_startup
             || opened_cli_files
-            || recovered_from_incident
+            || recovered_from_backup_manifest
             || opened_update_notes
-            || !recovered_secondary_slots.is_empty()
         {
-            workspace.run_recovery_flush(cx);
-            if !recovered_secondary_slots.is_empty() {
-                // Only clean up crashed secondary slot directories AFTER the merged tabs
-                // have been durably flushed into this primary session.
-                workspace
-                    .session_store
-                    .cleanup_recovered_secondary_slots(&recovered_secondary_slots);
-            }
+            workspace.schedule_recovery_flush(cx);
         }
         workspace.scroll_active_tab_into_view(cx);
+        workspace.pump_file_load_queue(window, cx);
         prewarm_file_dialogs();
         if let Some(rx) = external_open_rx {
             workspace.start_external_open_listener(rx, window, cx);
@@ -555,6 +839,366 @@ impl OxideWorkspace {
             workspace.start_startup_update_check(cx);
         }
         workspace
+    }
+
+    fn is_active_tab_loading(&self, cx: &App) -> bool {
+        self.editor.read(cx).is_disabled()
+    }
+
+    fn dismiss_editor_overlays_for_loading(&mut self, cx: &mut Context<Self>) {
+        self.show_syntax_picker = false;
+        self.show_indent_picker = false;
+        self.indent_input_error = None;
+        self.context_menu_pos = None;
+        if self.overlay_mode.take().is_some() {
+            self.editor.update(cx, |ed, _| {
+                ed.find_query.clear();
+            });
+        }
+    }
+
+    /// Promotes the active tab's queued load (if still pending) to highest priority and
+    /// immediately dispatches it in the priority lane.
+    fn prioritize_active_tab_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_loading = {
+            let ed = self.editor.read(cx);
+            let doc = ed.active_doc();
+            doc.is_loading().then(|| doc.id.clone())
+        };
+        if let Some(doc_id) = active_loading {
+            self.dismiss_editor_overlays_for_loading(cx);
+            self.file_load_queue
+                .promote(&doc_id, FileLoadPriority::ActiveTab);
+            self.pump_file_load_queue(window, cx);
+        }
+    }
+
+    /// Drives the two-lane async file loader: starts priority loads immediately (never
+    /// blocked by a background load), and drains background loads sequentially once idle.
+    fn pump_file_load_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(req) = self.file_load_queue.pop_next_priority() {
+            self.spawn_file_load_task(req, window, cx);
+        }
+        if let Some(req) = self.file_load_queue.pop_next_background() {
+            self.spawn_file_load_task(req, window, cx);
+        }
+        if self.file_load_queue.is_empty() && self.pending_incident_scan {
+            self.pending_incident_scan = false;
+            self.start_background_incident_recovery(window, cx);
+        }
+    }
+
+    fn spawn_file_load_task(
+        &mut self,
+        req: FileLoadRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let store = self.session_store.clone();
+        let req_for_bg = req.clone();
+        cx.spawn_in(window, async move |weak_ws, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    match &req_for_bg.source {
+                        FileLoadSource::RestoredSession(spec) => {
+                            FileLoadOutcome::Restored(store.load_restored_tab_content(spec))
+                        }
+                        FileLoadSource::OpenNewFile { path, .. }
+                        | FileLoadSource::ReloadExisting { path, .. } => {
+                            FileLoadOutcome::File(load_file_content(path))
+                        }
+                    }
+                })
+                .await;
+
+            let _ = weak_ws.update_in(cx, |ws, window, cx| {
+                ws.finish_file_load(req, outcome, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_file_load(
+        &mut self,
+        req: FileLoadRequest,
+        outcome: FileLoadOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_load_queue
+            .finish_in_flight(&req.doc_id, req.generation);
+
+        // Verify the target tab still exists and matches this load generation (not closed/restarted).
+        let target_still_valid = self.editor.read(cx).documents.iter().any(|d| {
+            d.id == req.doc_id && d.is_loading() && d.load_generation() == req.generation
+        });
+        if !target_still_valid {
+            self.pump_file_load_queue(window, cx);
+            cx.notify();
+            return;
+        }
+
+        let mut loaded_is_active = false;
+        let mut should_flush_recovery = false;
+        let mut status_override: Option<String> = None;
+        let mut check_next_reload_conflict = false;
+
+        match (&req.source, outcome) {
+            (FileLoadSource::RestoredSession(_), FileLoadOutcome::Restored(Some(content))) => {
+                if content.recovered_from_incident {
+                    self.startup_incident_recovered = true;
+                }
+                self.editor.update(cx, |ed, cx| {
+                    if let Some(idx) = ed.documents.iter().position(|d| d.id == req.doc_id) {
+                        let doc = &mut ed.documents[idx];
+                        doc.finish_loading_prepared(
+                            content.prepared,
+                            Some(content.line_ending),
+                            content.disk_fingerprint,
+                            content.cursor_offset,
+                            content.is_recovered_dirty,
+                        );
+                        if content.snapshot_already_current {
+                            doc.mark_snapshotted();
+                        } else {
+                            should_flush_recovery = true;
+                        }
+                        if idx == ed.active_index {
+                            loaded_is_active = true;
+                            ed.ensure_cursor_visible();
+                        }
+                        cx.notify();
+                    }
+                });
+                if self.startup_incident_recovered
+                    && self.status_notice == "Ready"
+                {
+                    status_override = Some("Recovered tabs after unexpected close".to_owned());
+                }
+            }
+            (FileLoadSource::RestoredSession(_), FileLoadOutcome::Restored(None)) => {
+                // Restored file disappeared with no backup buffer or snapshot: drop placeholder.
+                self.remove_failed_loading_tab(&req.doc_id, cx);
+                loaded_is_active = !self.is_active_tab_loading(cx);
+                should_flush_recovery = true;
+            }
+            (
+                FileLoadSource::OpenNewFile {
+                    path,
+                    is_status_log,
+                },
+                FileLoadOutcome::File(Ok((prepared, fp))),
+            ) => {
+                self.editor.update(cx, |ed, cx| {
+                    if let Some(idx) = ed.documents.iter().position(|d| d.id == req.doc_id) {
+                        let doc = &mut ed.documents[idx];
+                        doc.finish_loading_prepared(prepared, None, fp, 0, false);
+                        if idx == ed.active_index {
+                            loaded_is_active = true;
+                            ed.ensure_cursor_visible();
+                        }
+                        cx.notify();
+                    }
+                });
+                record_recent_file(&mut self.recent_files, path.clone());
+                if !is_status_log {
+                    status_override = Some(format!("Opened {}", req.display_name));
+                }
+                should_flush_recovery = true;
+            }
+            (FileLoadSource::OpenNewFile { .. }, FileLoadOutcome::File(Err(err))) => {
+                self.remove_failed_loading_tab(&req.doc_id, cx);
+                loaded_is_active = !self.is_active_tab_loading(cx);
+                status_override = Some(format!("Open failed: {err}"));
+                should_flush_recovery = true;
+            }
+            (
+                FileLoadSource::ReloadExisting {
+                    is_status_log,
+                    from_conflict_modal,
+                    ..
+                },
+                FileLoadOutcome::File(Ok((prepared, fp))),
+            ) => {
+                self.editor.update(cx, |ed, cx| {
+                    if let Some(idx) = ed.documents.iter().position(|d| d.id == req.doc_id) {
+                        let doc = &mut ed.documents[idx];
+                        doc.finish_reload_prepared(prepared, fp);
+                        if idx == ed.active_index {
+                            loaded_is_active = true;
+                            ed.ensure_cursor_visible();
+                        }
+                        cx.notify();
+                    }
+                });
+                let _ = self.session_store.remove_recovery_buffer(&req.doc_id);
+                self.external_change_notices.remove(&req.doc_id);
+                self.pending_reload_conflicts.remove_doc(&req.doc_id);
+                if *from_conflict_modal {
+                    status_override = Some(format!(
+                        "Reloaded {} (overwrote unsaved session)",
+                        req.display_name
+                    ));
+                    check_next_reload_conflict = true;
+                } else if !is_status_log {
+                    status_override =
+                        Some(format!("Reloaded {} (changed on disk)", req.display_name));
+                }
+                should_flush_recovery = true;
+            }
+            (
+                FileLoadSource::ReloadExisting {
+                    from_conflict_modal,
+                    ..
+                },
+                FileLoadOutcome::File(Err(err)),
+            ) => {
+                self.editor.update(cx, |ed, cx| {
+                    if let Some(idx) = ed.documents.iter().position(|d| d.id == req.doc_id) {
+                        ed.documents[idx].cancel_loading();
+                        if idx == ed.active_index {
+                            loaded_is_active = true;
+                        }
+                        cx.notify();
+                    }
+                });
+                status_override = Some(if *from_conflict_modal {
+                    format!("Reload failed for {}: {err}", req.display_name)
+                } else {
+                    format!("Open failed: {err}")
+                });
+            }
+            _ => {}
+        }
+
+        if let Some(msg) = status_override {
+            self.set_status_notice(msg);
+        }
+
+        if check_next_reload_conflict {
+            self.prune_stale_reload_conflicts(cx);
+            if !self.pending_reload_conflicts.is_empty() {
+                self.activate_front_reload_conflict_tab(cx);
+            }
+        }
+
+        if loaded_is_active
+            && !self.is_active_tab_loading(cx)
+            && !self.has_active_modal()
+            && self.overlay_mode.is_none()
+            && self.renaming_tab_doc_id.is_none()
+        {
+            self.focus_editor(window, cx);
+        }
+
+        if should_flush_recovery {
+            self.schedule_recovery_flush(cx);
+        }
+
+        self.scroll_active_tab_into_view(cx);
+        self.pump_file_load_queue(window, cx);
+        cx.notify();
+    }
+
+    /// Removes a placeholder tab whose initial load failed, ensuring at least one ready
+    /// untitled tab remains open.
+    fn remove_failed_loading_tab(&mut self, doc_id: &str, cx: &mut Context<Self>) {
+        self.file_load_queue.cancel(doc_id);
+        self.external_change_notices.remove(doc_id);
+        self.pending_reload_conflicts.remove_doc(doc_id);
+        if self.pending_close_doc_id.as_deref() == Some(doc_id) {
+            self.pending_close_doc_id = None;
+        }
+        if self.renaming_tab_doc_id.as_deref() == Some(doc_id) {
+            self.renaming_tab_doc_id = None;
+        }
+        if self
+            .tab_context_menu
+            .as_ref()
+            .is_some_and(|(menu_id, _)| menu_id == doc_id)
+        {
+            self.tab_context_menu = None;
+        }
+
+        self.editor.update(cx, |ed, cx| {
+            let Some(index) = ed.documents.iter().position(|d| d.id == doc_id) else {
+                return;
+            };
+            ed.documents.remove(index);
+            if ed.documents.is_empty() {
+                let doc = ed.new_untitled_document();
+                ed.documents.push(doc);
+                ed.active_index = 0;
+            } else if ed.active_index >= ed.documents.len() {
+                ed.active_index = ed.documents.len() - 1;
+            } else if index < ed.active_index {
+                ed.active_index = ed.active_index.saturating_sub(1);
+            }
+            cx.notify();
+        });
+    }
+
+    /// Scans for orphan `.buffer` files and crashed secondary instance slots off the UI thread
+    /// after all priority startup loads complete, merging any recovered unsaved tabs cleanly.
+    fn start_background_incident_recovery(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let store = self.session_store.clone();
+        let (syntax_registry, seen_ids, next_counter) = {
+            let ed = self.editor.read(cx);
+            let ids: HashSet<String> = ed.documents.iter().map(|d| d.id.clone()).collect();
+            (ed.syntax_registry.clone(), ids, ed.next_untitled_counter)
+        };
+
+        cx.spawn_in(window, async move |weak_ws, cx| {
+            let recovery = cx
+                .background_executor()
+                .spawn(async move {
+                    store.recover_background_incidents(&syntax_registry, seen_ids, next_counter)
+                })
+                .await;
+
+            if recovery.recovered_tabs.is_empty() && recovery.recovered_secondary_slots.is_empty() {
+                return;
+            }
+
+            let _ = weak_ws.update_in(cx, |ws, _window, cx| {
+                let mut merged_any = false;
+                ws.editor.update(cx, |ed, cx| {
+                    for mut tab in recovery.recovered_tabs {
+                        if ed.documents.len() >= MAX_OPEN_TABS {
+                            break;
+                        }
+                        if ed.documents.iter().any(|d| d.id == tab.document.id) {
+                            tab.document.id = ed.allocate_tab_id();
+                        }
+                        ed.documents.push(tab.document);
+                        merged_any = true;
+                    }
+                    if merged_any {
+                        cx.notify();
+                    }
+                });
+
+                if merged_any {
+                    ws.startup_incident_recovered = true;
+                    ws.set_status_notice("Recovered tabs after unexpected close");
+                }
+                if merged_any || !recovery.recovered_secondary_slots.is_empty() {
+                    // Durably flush merged tabs before removing recovered secondary slot directories.
+                    ws.run_recovery_flush(cx);
+                    if !recovery.recovered_secondary_slots.is_empty() {
+                        ws.session_store
+                            .cleanup_recovered_secondary_slots(&recovery.recovered_secondary_slots);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Updates the status bar notice (without timestamp) and queues a timestamped entry
@@ -615,6 +1259,7 @@ impl OxideWorkspace {
         });
 
         for id in removed_ids {
+            self.file_load_queue.cancel(&id);
             if self.pending_close_doc_id.as_deref() == Some(id.as_str()) {
                 self.pending_close_doc_id = None;
             }
@@ -804,6 +1449,9 @@ impl OxideWorkspace {
                 .documents
                 .iter()
                 .filter_map(|doc| {
+                    if doc.is_loading() {
+                        return None;
+                    }
                     let path = doc.file_path.clone()?;
                     doc.disk_fingerprint?;
                     let is_status_log = paths_match(&path, &log_path);
@@ -1203,7 +1851,7 @@ impl OxideWorkspace {
             let ed = self.editor.read(cx);
             ed.documents
                 .get(index)
-                .filter(|doc| doc.is_untitled())
+                .filter(|doc| doc.is_untitled() && !doc.is_loading())
                 .map(|doc| (doc.id.clone(), doc.title.clone()))
         };
         let Some((doc_id, current_title)) = target else {
@@ -1299,8 +1947,11 @@ impl OxideWorkspace {
         });
         self.scroll_active_tab_into_view(cx);
         self.close_menus(cx);
-        self.focus_editor(window, cx);
-        self.run_recovery_flush(cx);
+        self.prioritize_active_tab_load(window, cx);
+        if !self.is_active_tab_loading(cx) {
+            self.focus_editor(window, cx);
+        }
+        self.schedule_recovery_flush(cx);
         self.check_external_file_changes(cx);
     }
 
@@ -1376,9 +2027,10 @@ impl OxideWorkspace {
             };
             let mut removed = ed.documents.remove(index);
             removed_id = Some(removed.id.clone());
-            if !removed.is_empty()
-                || removed.file_path.is_some()
-                || !is_default_untitled_title(&removed.title)
+            if !removed.is_loading()
+                && (!removed.is_empty()
+                    || removed.file_path.is_some()
+                    || !is_default_untitled_title(&removed.title))
             {
                 // Strip undo snapshots before retaining closed tabs in memory.
                 removed.clear_history();
@@ -1400,6 +2052,7 @@ impl OxideWorkspace {
         });
 
         if let Some(id) = removed_id {
+            self.file_load_queue.cancel(&id);
             if self.pending_close_doc_id.as_deref() == Some(id.as_str()) {
                 self.pending_close_doc_id = None;
             }
@@ -1426,8 +2079,11 @@ impl OxideWorkspace {
         }
         self.close_menus(cx);
         self.scroll_active_tab_into_view(cx);
-        self.focus_editor(window, cx);
-        self.run_autosave_pass(false, cx);
+        self.prioritize_active_tab_load(window, cx);
+        if !self.is_active_tab_loading(cx) {
+            self.focus_editor(window, cx);
+        }
+        self.schedule_recovery_flush(cx);
     }
 
     pub fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1462,8 +2118,11 @@ impl OxideWorkspace {
             cx.notify();
         });
         self.scroll_active_tab_into_view(cx);
-        self.focus_editor(window, cx);
-        self.run_recovery_flush(cx);
+        self.prioritize_active_tab_load(window, cx);
+        if !self.is_active_tab_loading(cx) {
+            self.focus_editor(window, cx);
+        }
+        self.schedule_recovery_flush(cx);
     }
 
     pub fn tab_count(&self, cx: &App) -> usize {
@@ -1836,27 +2495,93 @@ impl OxideWorkspace {
             .to_owned();
         let is_status_log = paths_match(&path, self.status_log.path());
 
-        // Fast path: if the file is already open and unchanged on disk, focus its tab
-        // immediately without reading up to 50 MiB from disk unnecessarily.
-        if !is_status_log {
-            let current_fp = file_fingerprint(&path);
-            let existing_unchanged = self.editor.update(cx, |ed, cx| {
-                let idx = ed.documents.iter().position(|d| {
-                    d.file_path
-                        .as_deref()
-                        .is_some_and(|p| paths_match(p, &path))
-                })?;
-                let doc = &ed.documents[idx];
-                let unchanged = doc.disk_fingerprint.is_some() && doc.disk_fingerprint == current_fp;
-                if unchanged {
-                    ed.active_index = idx;
-                    cx.notify();
-                    Some(())
-                } else {
-                    None
+        // Fast path 1: if the file is already open and currently loading, activate its tab
+        // and promote it to highest priority immediately.
+        let existing_loading_id = self.editor.update(cx, |ed, cx| {
+            let idx = ed.documents.iter().position(|d| {
+                d.file_path
+                    .as_deref()
+                    .is_some_and(|p| paths_match(p, &path))
+            })?;
+            if ed.documents[idx].is_loading() {
+                ed.active_index = idx;
+                cx.notify();
+                Some(ed.documents[idx].id.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(doc_id) = existing_loading_id {
+            record_recent_file(&mut self.recent_files, path);
+            self.dismiss_editor_overlays_for_loading(cx);
+            self.file_load_queue
+                .promote(&doc_id, FileLoadPriority::ActiveTab);
+            self.scroll_active_tab_into_view(cx);
+            self.pump_file_load_queue(window, cx);
+            cx.notify();
+            return;
+        }
+
+        // Fast path 2: if the file is already open and loaded, check its disk fingerprint
+        // and either switch immediately, enqueue an async reload, or report a conflict.
+        enum ExistingTabDecision {
+            NotOpen,
+            Unchanged,
+            ReloadQueued { doc_id: String, generation: u64 },
+            NoticeOnly(String, Option<ExternalReloadConflict>),
+        }
+
+        let current_fp = file_fingerprint(&path);
+        let existing_decision = self.editor.update(cx, |ed, cx| {
+            let Some(idx) = ed.documents.iter().position(|d| {
+                d.file_path
+                    .as_deref()
+                    .is_some_and(|p| paths_match(p, &path))
+            }) else {
+                return ExistingTabDecision::NotOpen;
+            };
+            ed.active_index = idx;
+            let auto_reload = ed.settings.auto_reload_changed_files;
+            let doc = &mut ed.documents[idx];
+            let unchanged = !is_status_log
+                && doc.disk_fingerprint.is_some()
+                && doc.disk_fingerprint == current_fp;
+            if unchanged {
+                cx.notify();
+                return ExistingTabDecision::Unchanged;
+            }
+            if !doc.is_dirty() && (auto_reload || force_reload_if_clean || is_status_log) {
+                let generation = doc.begin_loading();
+                let doc_id = doc.id.clone();
+                cx.notify();
+                return ExistingTabDecision::ReloadQueued { doc_id, generation };
+            }
+            cx.notify();
+            if doc.is_dirty() {
+                if auto_reload
+                    && !is_status_log
+                    && let Some(fingerprint) = current_fp
+                {
+                    return ExistingTabDecision::NoticeOnly(
+                        format!("External change detected in {display_name} (unsaved session)"),
+                        Some(ExternalReloadConflict {
+                            doc_id: doc.id.clone(),
+                            path: path.clone(),
+                            fingerprint,
+                            error_message: None,
+                        }),
+                    );
                 }
-            });
-            if existing_unchanged.is_some() {
+                return ExistingTabDecision::NoticeOnly(
+                    format!("{display_name} changed on disk (unsaved edits kept)"),
+                    None,
+                );
+            }
+            ExistingTabDecision::NoticeOnly(format!("Changed on disk: {display_name}"), None)
+        });
+
+        match existing_decision {
+            ExistingTabDecision::Unchanged => {
                 record_recent_file(&mut self.recent_files, path);
                 self.set_status_notice(format!("Switched to {display_name}"));
                 self.focus_editor(window, cx);
@@ -1864,94 +2589,90 @@ impl OxideWorkspace {
                 cx.notify();
                 return;
             }
+            ExistingTabDecision::ReloadQueued { doc_id, generation } => {
+                if is_status_log {
+                    let msg = format!("Opened {display_name}");
+                    let _ = self.status_log.record(&msg);
+                    self.status_notice = msg;
+                }
+                record_recent_file(&mut self.recent_files, path.clone());
+                self.dismiss_editor_overlays_for_loading(cx);
+                self.file_load_queue.enqueue(
+                    doc_id,
+                    display_name,
+                    generation,
+                    FileLoadPriority::ActiveTab,
+                    FileLoadSource::ReloadExisting {
+                        path,
+                        is_status_log,
+                        from_conflict_modal: false,
+                    },
+                );
+                self.scroll_active_tab_into_view(cx);
+                self.pump_file_load_queue(window, cx);
+                cx.notify();
+                return;
+            }
+            ExistingTabDecision::NoticeOnly(msg, conflict) => {
+                if let Some(conflict) = conflict {
+                    self.external_change_notices.insert(
+                        conflict.doc_id.clone(),
+                        ExternalNoticeState::Modified(conflict.fingerprint),
+                    );
+                    self.pending_reload_conflicts.enqueue(conflict);
+                    self.close_menus(cx);
+                }
+                record_recent_file(&mut self.recent_files, path);
+                self.set_status_notice(msg);
+                self.scroll_active_tab_into_view(cx);
+                self.focus_editor(window, cx);
+                cx.notify();
+                return;
+            }
+            ExistingTabDecision::NotOpen => {}
         }
 
         // When opening the status log itself, synchronously flush the open notice before
-        // reading so the loaded tab includes the latest entry and matches its fingerprint.
+        // spawning the background read so the loaded tab includes this entry and matches its fingerprint.
         if is_status_log {
             let msg = format!("Opened {display_name}");
             let _ = self.status_log.record(&msg);
             self.status_notice = msg;
         }
 
-        let (raw, fp) = match read_regular_file_with_fingerprint(&path) {
-            Ok(res) => res,
-            Err(err) => {
-                self.set_status_notice(format!("Open failed: {err}"));
-                cx.notify();
-                return;
-            }
-        };
-
-        let mut notice_override: Option<String> = None;
-        let mut cleared_notice_doc_id: Option<String> = None;
-        let mut conflict_to_enqueue: Option<ExternalReloadConflict> = None;
+        // Create a loading placeholder tab immediately (disabling the editor before loading)
+        // and queue the actual disk read + Rope build on the background executor at highest priority.
         let mut tab_limit_hit = false;
+        let mut queued_doc: Option<(String, u64)> = None;
 
         self.editor.update(cx, |ed, cx| {
-            let auto_reload = ed.settings.auto_reload_changed_files;
-            if let Some(existing) = ed.documents.iter().position(|d| {
-                d.file_path
-                    .as_deref()
-                    .is_some_and(|p| paths_match(p, &path))
-            }) {
-                ed.active_index = existing;
-                let doc = &mut ed.documents[existing];
-                let changed_on_disk = doc.disk_fingerprint.is_some() && doc.disk_fingerprint != fp;
-                if changed_on_disk {
-                    if !doc.is_dirty() && (auto_reload || force_reload_if_clean) {
-                        doc.reload_from_raw_text(&raw, fp);
-                        cleared_notice_doc_id = Some(doc.id.clone());
-                        if !is_status_log {
-                            notice_override =
-                                Some(format!("Reloaded {display_name} (changed on disk)"));
-                        }
-                    } else if doc.is_dirty() {
-                        if auto_reload
-                            && !is_status_log
-                            && let Some(fingerprint) = fp
-                        {
-                            conflict_to_enqueue = Some(ExternalReloadConflict {
-                                doc_id: doc.id.clone(),
-                                path: path.clone(),
-                                fingerprint,
-                                error_message: None,
-                            });
-                            notice_override = Some(format!(
-                                "External change detected in {display_name} (unsaved session)"
-                            ));
-                        } else {
-                            notice_override = Some(format!(
-                                "{display_name} changed on disk (unsaved edits kept)"
-                            ));
-                        }
-                    } else if !is_status_log {
-                        notice_override = Some(format!("Changed on disk: {display_name}"));
-                    }
-                }
-                cx.notify();
-                return;
-            }
-
             let replace_blank_untitled = ed.documents.len() == 1
+                && !ed.documents[0].is_loading()
                 && ed.documents[0].file_path.is_none()
                 && !ed.documents[0].is_dirty()
                 && ed.documents[0].is_empty()
                 && is_default_untitled_title(&ed.documents[0].title);
 
+            if !replace_blank_untitled && ed.documents.len() >= MAX_OPEN_TABS {
+                tab_limit_hit = true;
+                return;
+            }
+
             let id = ed.allocate_tab_id();
             let syntax = ed.syntax_registry.detect_syntax_id(Some(&path));
             let (indent_style, indent_spaces) = ed.syntax_registry.default_indent_for(&syntax);
-            let mut doc = Document::from_raw_text(
-                id,
+            let mut doc = Document::new_loading(
+                id.clone(),
                 display_name.clone(),
                 Some(path.clone()),
-                &raw,
                 syntax,
+                LineEnding::default(),
+                None,
+                0,
+                false,
             );
             doc.apply_indent_config(indent_style, indent_spaces);
-            doc.disk_fingerprint = fp;
-            doc.mark_saved();
+            let generation = doc.load_generation();
 
             if replace_blank_untitled {
                 let replaced_id = ed.documents[0].id.clone();
@@ -1960,48 +2681,38 @@ impl OxideWorkspace {
                 }
                 ed.documents[0] = doc;
                 ed.active_index = 0;
-            } else if ed.documents.len() >= MAX_OPEN_TABS {
-                tab_limit_hit = true;
-                notice_override = Some(format!(
-                    "Tab limit ({MAX_OPEN_TABS}) reached — close a tab before opening more files"
-                ));
-                return;
             } else {
                 ed.documents.push(doc);
                 ed.active_index = ed.documents.len() - 1;
             }
+            queued_doc = Some((id, generation));
             cx.notify();
         });
 
         if tab_limit_hit {
-            if let Some(msg) = notice_override {
-                self.set_status_notice(msg);
-            }
+            self.set_status_notice(format!(
+                "Tab limit ({MAX_OPEN_TABS}) reached — close a tab before opening more files"
+            ));
             cx.notify();
             return;
         }
 
-        if let Some(doc_id) = cleared_notice_doc_id {
-            self.external_change_notices.remove(&doc_id);
-            self.pending_reload_conflicts.remove_doc(&doc_id);
-        }
-        if let Some(conflict) = conflict_to_enqueue {
-            self.external_change_notices.insert(
-                conflict.doc_id.clone(),
-                ExternalNoticeState::Modified(conflict.fingerprint),
+        if let Some((doc_id, generation)) = queued_doc {
+            self.dismiss_editor_overlays_for_loading(cx);
+            self.file_load_queue.enqueue(
+                doc_id,
+                display_name,
+                generation,
+                FileLoadPriority::ActiveTab,
+                FileLoadSource::OpenNewFile {
+                    path,
+                    is_status_log,
+                },
             );
-            self.pending_reload_conflicts.enqueue(conflict);
-            self.close_menus(cx);
+            self.scroll_active_tab_into_view(cx);
+            self.pump_file_load_queue(window, cx);
+            cx.notify();
         }
-        record_recent_file(&mut self.recent_files, path);
-        if let Some(msg) = notice_override {
-            self.set_status_notice(msg);
-        } else if !is_status_log {
-            self.set_status_notice(format!("Opened {display_name}"));
-        }
-        self.scroll_active_tab_into_view(cx);
-        self.focus_editor(window, cx);
-        self.run_autosave_pass(false, cx);
     }
 
     pub fn toggle_recent_file_star(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -2286,12 +2997,19 @@ impl OxideWorkspace {
                     doc.file_path.clone(),
                     suggested_name,
                     filters,
+                    doc.is_loading(),
                 )
             })
         };
-        let Some((target_doc_id, existing_path, suggested_name, filters)) = doc_meta else {
+        let Some((target_doc_id, existing_path, suggested_name, filters, is_loading)) = doc_meta
+        else {
             return;
         };
+        if is_loading {
+            self.set_status_notice("Wait for file to finish loading before saving");
+            cx.notify();
+            return;
+        }
 
         if !force_save_as && let Some(target_path) = existing_path {
             let saved = self.write_doc_by_id_to_path(&target_doc_id, target_path, false, cx);
@@ -2652,8 +3370,8 @@ impl OxideWorkspace {
         self.run_autosave_pass(true, cx);
     }
 
-    /// Reloads the externally modified file from disk, overwriting the current unsaved session
-    /// while keeping Auto-Reload Changed Files enabled.
+    /// Reloads the externally modified file from disk asynchronously, overwriting the
+    /// current unsaved session while keeping Auto-Reload Changed Files enabled.
     pub fn reload_file_for_reload_conflict(
         &mut self,
         window: &mut Window,
@@ -2666,60 +3384,36 @@ impl OxideWorkspace {
             return;
         };
 
-        let target_info = {
-            let ed = self.editor.read(cx);
-            ed.documents
-                .iter()
-                .find(|d| d.id == conflict.doc_id)
-                .map(|doc| {
-                    (
-                        doc.file_path.clone().unwrap_or_else(|| conflict.path.clone()),
-                        doc.display_title(),
-                    )
-                })
-        };
-        let Some((target_path, display_name)) = target_info else {
+        let target_info = self.editor.update(cx, |ed, cx| {
+            let doc = ed.documents.iter_mut().find(|d| d.id == conflict.doc_id)?;
+            let target_path = doc.file_path.clone().unwrap_or_else(|| conflict.path.clone());
+            let display_name = doc.display_title();
+            let generation = doc.begin_loading();
+            cx.notify();
+            Some((target_path, display_name, generation))
+        });
+        let Some((target_path, display_name, generation)) = target_info else {
             self.pending_reload_conflicts.remove_doc(&conflict.doc_id);
             self.focus_editor(window, cx);
             cx.notify();
             return;
         };
 
-        match read_regular_file_with_fingerprint(&target_path) {
-            Ok((raw, new_fp)) => {
-                self.editor.update(cx, |ed, cx| {
-                    if let Some(doc) = ed.documents.iter_mut().find(|d| d.id == conflict.doc_id) {
-                        doc.reload_from_raw_text(&raw, new_fp);
-                        cx.notify();
-                    }
-                });
-                let _ = self.session_store.remove_recovery_buffer(&conflict.doc_id);
-                self.external_change_notices.remove(&conflict.doc_id);
-                self.pending_reload_conflicts.remove_doc(&conflict.doc_id);
-                self.set_status_notice(format!(
-                    "Reloaded {display_name} (overwrote unsaved session)"
-                ));
-                self.run_autosave_pass(false, cx);
-
-                self.prune_stale_reload_conflicts(cx);
-                if !self.pending_reload_conflicts.is_empty() {
-                    self.activate_front_reload_conflict_tab(cx);
-                } else {
-                    self.focus_editor(window, cx);
-                }
-                cx.notify();
-            }
-            Err(err) => {
-                let err_msg = format!("Reload failed: {err}");
-                if let Some(front) = self.pending_reload_conflicts.front_mut()
-                    && front.doc_id == conflict.doc_id
-                {
-                    front.error_message = Some(err_msg);
-                }
-                self.set_status_notice(format!("Reload failed for {display_name}: {err}"));
-                cx.notify();
-            }
-        }
+        self.pending_reload_conflicts.remove_doc(&conflict.doc_id);
+        self.dismiss_editor_overlays_for_loading(cx);
+        self.file_load_queue.enqueue(
+            conflict.doc_id,
+            display_name,
+            generation,
+            FileLoadPriority::ActiveTab,
+            FileLoadSource::ReloadExisting {
+                path: target_path,
+                is_status_log: false,
+                from_conflict_modal: true,
+            },
+        );
+        self.pump_file_load_queue(window, cx);
+        cx.notify();
     }
 
     /// Saves the current unsaved session to disk (overwriting the external changes) and disables
@@ -3279,6 +3973,9 @@ impl OxideWorkspace {
     }
 
     pub fn toggle_active_line_ending(&mut self, cx: &mut Context<Self>) {
+        if self.is_active_tab_loading(cx) {
+            return;
+        }
         self.editor.update(cx, |ed, cx| {
             let doc = ed.active_doc_mut();
             doc.toggle_line_ending();
@@ -3366,6 +4063,9 @@ impl OxideWorkspace {
     }
 
     pub fn toggle_syntax_picker(&mut self, cx: &mut Context<Self>) {
+        if self.is_active_tab_loading(cx) {
+            return;
+        }
         self.show_syntax_picker = !self.show_syntax_picker;
         if self.show_syntax_picker {
             self.open_menu = None;
@@ -3379,6 +4079,9 @@ impl OxideWorkspace {
     }
 
     pub fn toggle_indent_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_active_tab_loading(cx) {
+            return;
+        }
         self.show_indent_picker = !self.show_indent_picker;
         self.indent_input_error = None;
         if self.show_indent_picker {
@@ -3397,6 +4100,9 @@ impl OxideWorkspace {
     }
 
     pub fn open_custom_indent_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_active_tab_loading(cx) {
+            return;
+        }
         let current_spaces = self.editor.update(cx, |ed, cx| {
             let doc = ed.active_doc_mut();
             doc.indent_style = IndentStyle::Spaces;
@@ -3426,6 +4132,9 @@ impl OxideWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_active_tab_loading(cx) {
+            return;
+        }
         let notice = self.editor.update(cx, |ed, cx| {
             let doc = ed.active_doc_mut();
             doc.indent_style = style;
@@ -3442,6 +4151,9 @@ impl OxideWorkspace {
     }
 
     pub fn select_spaces_in_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_active_tab_loading(cx) {
+            return;
+        }
         let (spaces, notice) = self.editor.update(cx, |ed, cx| {
             let doc = ed.active_doc_mut();
             doc.indent_style = IndentStyle::Spaces;
@@ -3461,6 +4173,9 @@ impl OxideWorkspace {
     }
 
     pub fn set_indent_spaces(&mut self, spaces: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_active_tab_loading(cx) {
+            return;
+        }
         let clamped = spaces.clamp(MIN_INDENT_SPACES, MAX_INDENT_SPACES);
         self.editor.update(cx, |ed, cx| {
             let doc = ed.active_doc_mut();
@@ -3477,6 +4192,9 @@ impl OxideWorkspace {
     }
 
     pub fn apply_custom_indent_spaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_active_tab_loading(cx) {
+            return;
+        }
         let raw = self.indent_spaces_input.read(cx).text().to_owned();
         if let Some(count) = parse_custom_indent_spaces(&raw) {
             self.set_indent_spaces(count, window, cx);
@@ -3492,6 +4210,9 @@ impl OxideWorkspace {
     }
 
     pub fn select_syntax(&mut self, syntax_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_active_tab_loading(cx) {
+            return;
+        }
         let notice = self.editor.update(cx, |ed, cx| {
             let (indent_style, indent_spaces) = ed.syntax_registry.default_indent_for(&syntax_id);
             let syntax_name = ed.syntax_registry.display_name(&syntax_id);
@@ -3620,6 +4341,9 @@ impl OxideWorkspace {
     }
 
     pub fn editor_trim_whitespace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_active_tab_loading(cx) {
+            return;
+        }
         let count = self
             .editor
             .update(cx, |ed, cx| ed.trigger_trim_whitespace(window, cx));
@@ -3634,6 +4358,9 @@ impl OxideWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_active_tab_loading(cx) {
+            return;
+        }
         self.overlay_mode = Some(mode);
         self.close_menus(cx);
 
@@ -3733,6 +4460,9 @@ impl OxideWorkspace {
     }
 
     pub fn find_next(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_active_tab_loading(cx) {
+            return;
+        }
         let query = self.find_input.read(cx).text().to_owned();
         self.editor.update(cx, |ed, cx| {
             ed.find_query = query.clone();
@@ -3745,6 +4475,9 @@ impl OxideWorkspace {
     }
 
     pub fn find_previous(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_active_tab_loading(cx) {
+            return;
+        }
         let query = self.find_input.read(cx).text().to_owned();
         self.editor.update(cx, |ed, cx| {
             ed.find_query = query.clone();
@@ -3757,6 +4490,9 @@ impl OxideWorkspace {
     }
 
     pub fn replace_next(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_active_tab_loading(cx) {
+            return;
+        }
         let query = self.find_input.read(cx).text().to_owned();
         let replacement = self.replace_input.read(cx).text().to_owned();
         self.editor.update(cx, |ed, cx| {
@@ -3772,6 +4508,9 @@ impl OxideWorkspace {
     }
 
     pub fn replace_all(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_active_tab_loading(cx) {
+            return;
+        }
         let query = self.find_input.read(cx).text().to_owned();
         let replacement = self.replace_input.read(cx).text().to_owned();
         let replaced = self.editor.update(cx, |ed, cx| {
@@ -3787,6 +4526,9 @@ impl OxideWorkspace {
     }
 
     pub fn execute_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_active_tab_loading(cx) {
+            return;
+        }
         let raw = self.goto_input.read(cx).text().trim().to_owned();
         if let Ok(target_line) = raw.parse::<usize>() {
             self.editor.update(cx, |ed, cx| {
@@ -3926,30 +4668,57 @@ impl Render for OxideWorkspace {
                     doc_id: d.id.clone(),
                     title: d.display_title(),
                     is_dirty: d.is_dirty(),
+                    is_loading: d.is_loading(),
                     is_active: idx == ed.active_index,
                     is_untitled: d.is_untitled(),
                 })
                 .collect();
 
             let active = ed.active_doc();
-            let (line, col) = active.cursor_line_col_1based();
-            let sel_chars = active.selected_char_count();
+            let active_is_loading = active.is_loading();
+            let (line, col) = if active_is_loading {
+                (1, 1)
+            } else {
+                active.cursor_line_col_1based()
+            };
+            let sel_chars = if active_is_loading {
+                0
+            } else {
+                active.selected_char_count()
+            };
             let zoom_percent = usize::from(ed.settings.clamped_zoom_percent());
             let syntax_name = ed.syntax_registry.display_name(&active.syntax_id);
-            let match_count = ed.find_match_count();
+            let match_count = if active_is_loading {
+                0
+            } else {
+                ed.find_match_count()
+            };
+            let loading_notice = self
+                .file_load_queue
+                .status_message(&active.display_title(), active_is_loading);
 
             let snap = StatusSnapshot {
                 line,
                 col,
                 selected_chars: sel_chars,
-                total_chars: active.len_chars(),
-                total_words: active.word_count(),
+                total_chars: if active_is_loading {
+                    0
+                } else {
+                    active.len_chars()
+                },
+                total_words: if active_is_loading {
+                    0
+                } else {
+                    active.word_count()
+                },
                 line_ending: active.line_ending,
                 indent_label: active.indent_status_label(),
                 zoom_percent,
                 autosave_enabled: ed.settings.autosave_enabled,
                 syntax_name,
                 status_notice: self.status_notice.clone(),
+                is_loading: active_is_loading,
+                loading_notice,
             };
 
             let resolved_theme = ed
@@ -4908,5 +5677,90 @@ mod tests {
         assert!(!reorder_slice_tracking_active(&mut items, &mut active, 9, 0));
         assert_eq!(items, vec!["D", "B", "A", "C"]);
         assert_eq!(active, 1);
+    }
+
+    #[test]
+    fn file_load_queue_prioritizes_active_and_opening_tabs_before_background() {
+        let mut queue = FileLoadQueue::default();
+
+        let make_source = |name: &str| FileLoadSource::OpenNewFile {
+            path: PathBuf::from(name),
+            is_status_log: false,
+        };
+
+        // Enqueue 2 background tabs, 1 opening file, and 1 active tab.
+        queue.enqueue(
+            "tab-bg-1".to_owned(),
+            "bg1.txt".to_owned(),
+            1,
+            FileLoadPriority::Background,
+            make_source("bg1.txt"),
+        );
+        queue.enqueue(
+            "tab-bg-2".to_owned(),
+            "bg2.txt".to_owned(),
+            1,
+            FileLoadPriority::Background,
+            make_source("bg2.txt"),
+        );
+        queue.enqueue(
+            "tab-open".to_owned(),
+            "open.txt".to_owned(),
+            1,
+            FileLoadPriority::Opening,
+            make_source("open.txt"),
+        );
+        queue.enqueue(
+            "tab-active".to_owned(),
+            "active.log".to_owned(),
+            1,
+            FileLoadPriority::ActiveTab,
+            make_source("active.log"),
+        );
+
+        // Status message highlights the active loading tab and remaining count.
+        assert_eq!(
+            queue.status_message("active.log", true).as_deref(),
+            Some("Loading active.log... (+3 queued)")
+        );
+
+        // Background lane must stay idle while priority loads are pending.
+        assert!(queue.pop_next_background().is_none());
+
+        // Priority lane pops ActiveTab first.
+        let first = queue.pop_next_priority().expect("active tab pops first");
+        assert_eq!(first.doc_id, "tab-active");
+        // While priority is in-flight, neither priority nor background starts another job.
+        assert!(queue.pop_next_priority().is_none());
+        assert!(queue.pop_next_background().is_none());
+
+        queue.finish_in_flight("tab-active", 1);
+
+        // Next priority item is the Opening file.
+        let second = queue.pop_next_priority().expect("opening tab pops second");
+        assert_eq!(second.doc_id, "tab-open");
+        assert!(queue.pop_next_background().is_none());
+        queue.finish_in_flight("tab-open", 1);
+
+        // Now background lane starts FIFO (bg1 before bg2).
+        let third = queue.pop_next_background().expect("bg1 starts");
+        assert_eq!(third.doc_id, "tab-bg-1");
+        assert_eq!(
+            queue.status_message("active.log", false).as_deref(),
+            Some("Loading bg1.txt (2 remaining)...")
+        );
+
+        // Promoting bg2 while bg1 is mid-flight lets bg2 start immediately on the priority lane!
+        assert!(queue.promote("tab-bg-2", FileLoadPriority::ActiveTab));
+        let promoted = queue
+            .pop_next_priority()
+            .expect("promoted tab starts immediately without waiting for bg1");
+        assert_eq!(promoted.doc_id, "tab-bg-2");
+
+        // Cancelling an in-flight tab clears it immediately from status.
+        queue.cancel("tab-bg-2");
+        queue.finish_in_flight("tab-bg-1", 1);
+        assert!(queue.is_empty());
+        assert_eq!(queue.status_message("active.log", false), None);
     }
 }

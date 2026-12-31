@@ -1038,6 +1038,12 @@ impl EditorView {
         &mut self.documents[self.active_index]
     }
 
+    /// Returns `true` when the active document is still loading asynchronously,
+    /// disabling all editor input, selection, scrolling, and mutations until ready.
+    pub fn is_disabled(&self) -> bool {
+        self.active_doc().is_loading()
+    }
+
     pub fn line_height_px(&self) -> Pixels {
         px((self.settings.effective_font_size() * 1.55).round())
     }
@@ -1125,6 +1131,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_disabled() {
+            return;
+        }
         if let Some(sb) = self.last_scrollbar
             && sb.contains_track(event.position)
         {
@@ -1228,6 +1237,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_disabled() {
+            return;
+        }
         if let Some(sb) = self.last_scrollbar
             && sb.contains_track(event.position)
         {
@@ -1269,6 +1281,16 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_disabled() {
+            self.mouse_selection = None;
+            self.scrollbar_drag = None;
+            self.h_scrollbar_drag = None;
+            self.is_scrollbar_hovered = false;
+            self.is_h_scrollbar_hovered = false;
+            self.hovered_url_active = false;
+            self.hovered_url_tooltip = None;
+            return;
+        }
         self.last_mouse_pos = Some(event.position);
         self.ctrl_held = event.modifiers.control;
 
@@ -1380,6 +1402,9 @@ impl EditorView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_disabled() {
+            return;
+        }
         let zoom_modifier = if cfg!(target_os = "macos") {
             event.modifiers.platform || event.modifiers.control
         } else {
@@ -1431,23 +1456,35 @@ impl EditorView {
 
     // Action handlers
     fn on_backspace(&mut self, _: &EditorBackspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         if self.active_doc_mut().backspace() {
             self.notify_edit(window, cx);
         }
     }
 
     fn on_delete(&mut self, _: &EditorDelete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         if self.active_doc_mut().delete_forward() {
             self.notify_edit(window, cx);
         }
     }
 
     fn on_enter(&mut self, _: &EditorEnter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().insert_newline_auto_indent();
         self.notify_edit(window, cx);
     }
 
     fn on_tab(&mut self, _: &EditorTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         let doc = self.active_doc_mut();
         let style = doc.indent_style;
         let spaces = doc.clamped_indent_spaces();
@@ -1456,6 +1493,9 @@ impl EditorView {
     }
 
     fn on_backtab(&mut self, _: &EditorBacktab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         let doc = self.active_doc_mut();
         let spaces = doc.clamped_indent_spaces();
         doc.unindent_selection(spaces);
@@ -1463,68 +1503,107 @@ impl EditorView {
     }
 
     fn on_left(&mut self, _: &EditorLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_left(false);
         self.notify_selection(window, cx);
     }
 
     fn on_right(&mut self, _: &EditorRight, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_right(false);
         self.notify_selection(window, cx);
     }
 
     fn on_up(&mut self, _: &EditorUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_vertical(-1, false);
         self.notify_selection(window, cx);
     }
 
     fn on_down(&mut self, _: &EditorDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_vertical(1, false);
         self.notify_selection(window, cx);
     }
 
     fn on_word_left(&mut self, _: &EditorWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_word_left(false);
         self.notify_selection(window, cx);
     }
 
     fn on_word_right(&mut self, _: &EditorWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_word_right(false);
         self.notify_selection(window, cx);
     }
 
     fn on_home(&mut self, _: &EditorHome, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_line_home(false);
         self.notify_selection(window, cx);
     }
 
     fn on_end(&mut self, _: &EditorEnd, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_line_end(false);
         self.notify_selection(window, cx);
     }
 
     fn on_doc_start(&mut self, _: &EditorDocStart, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_document_start(false);
         self.notify_selection(window, cx);
     }
 
     fn on_doc_end(&mut self, _: &EditorDocEnd, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_document_end(false);
         self.notify_selection(window, cx);
     }
 
     fn on_page_up(&mut self, _: &EditorPageUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         let step = -(self.last_visible_lines.max(4) as isize - 2);
         self.active_doc_mut().move_vertical(step, false);
         self.notify_selection(window, cx);
     }
 
     fn on_page_down(&mut self, _: &EditorPageDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         let step = self.last_visible_lines.max(4) as isize - 2;
         self.active_doc_mut().move_vertical(step, false);
         self.notify_selection(window, cx);
     }
 
     fn on_select_left(&mut self, _: &EditorSelectLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_left(true);
         self.notify_selection(window, cx);
     }
@@ -1535,16 +1614,25 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_right(true);
         self.notify_selection(window, cx);
     }
 
     fn on_select_up(&mut self, _: &EditorSelectUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_vertical(-1, true);
         self.notify_selection(window, cx);
     }
 
     fn on_select_down(&mut self, _: &EditorSelectDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_vertical(1, true);
         self.notify_selection(window, cx);
     }
@@ -1555,6 +1643,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_word_left(true);
         self.notify_selection(window, cx);
     }
@@ -1565,16 +1656,25 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_word_right(true);
         self.notify_selection(window, cx);
     }
 
     fn on_select_home(&mut self, _: &EditorSelectHome, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_line_home(true);
         self.notify_selection(window, cx);
     }
 
     fn on_select_end(&mut self, _: &EditorSelectEnd, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_line_end(true);
         self.notify_selection(window, cx);
     }
@@ -1585,6 +1685,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_document_start(true);
         self.notify_selection(window, cx);
     }
@@ -1595,6 +1698,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().move_document_end(true);
         self.notify_selection(window, cx);
     }
@@ -1636,24 +1742,36 @@ impl EditorView {
     }
 
     pub fn trigger_uppercase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         if self.active_doc_mut().transform_selection_uppercase() {
             self.notify_edit(window, cx);
         }
     }
 
     pub fn trigger_lowercase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         if self.active_doc_mut().transform_selection_lowercase() {
             self.notify_edit(window, cx);
         }
     }
 
     pub fn trigger_sort_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         if self.active_doc_mut().sort_selected_lines() {
             self.notify_edit(window, cx);
         }
     }
 
     pub fn trigger_trim_whitespace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        if self.is_disabled() {
+            return 0;
+        }
         let count = self.active_doc_mut().trim_trailing_whitespace();
         if count > 0 {
             self.notify_edit(window, cx);
@@ -1662,6 +1780,9 @@ impl EditorView {
     }
 
     fn on_select_all(&mut self, _: &EditorSelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().select_all();
         window.notify_text_selection_changed(&self.focus_handle);
         cx.emit(EditorViewEvent::SelectionChanged);
@@ -1669,6 +1790,9 @@ impl EditorView {
     }
 
     fn on_copy(&mut self, _: &EditorCopy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         let doc = self.active_doc();
         let text = if doc.has_selection() {
             doc.selected_text()
@@ -1682,6 +1806,9 @@ impl EditorView {
     }
 
     fn on_cut(&mut self, _: &EditorCut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         let doc = self.active_doc_mut();
         if doc.has_selection() {
             let text = doc.selected_text();
@@ -1693,6 +1820,9 @@ impl EditorView {
     }
 
     fn on_paste(&mut self, _: &EditorPaste, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let doc = self.active_doc();
             let target = doc.marked_range.clone().unwrap_or_else(|| doc.selected_range());
@@ -1708,12 +1838,18 @@ impl EditorView {
     }
 
     fn on_undo(&mut self, _: &EditorUndo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         if self.active_doc_mut().undo() {
             self.notify_edit(window, cx);
         }
     }
 
     fn on_redo(&mut self, _: &EditorRedo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         if self.active_doc_mut().redo() {
             self.notify_edit(window, cx);
         }
@@ -1725,6 +1861,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().duplicate_current_line();
         self.notify_edit(window, cx);
     }
@@ -1735,6 +1874,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_disabled() {
+            return;
+        }
         if self.active_doc_mut().delete_selected_lines() {
             self.notify_edit(window, cx);
         }
@@ -1783,6 +1925,9 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_disabled() {
+            return;
+        }
         let doc = self.active_doc_mut();
         let utf8 = doc.utf16_range_to_utf8(&range_utf16);
         doc.set_selection(utf8.start, utf8.end);
@@ -1801,6 +1946,9 @@ impl EntityInputHandler for EditorView {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disabled() {
+            return;
+        }
         self.active_doc_mut().marked_range = None;
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
@@ -1813,6 +1961,9 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_disabled() {
+            return;
+        }
         let doc = self.active_doc_mut();
         let target = range_utf16
             .as_ref()
@@ -1835,6 +1986,9 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_disabled() {
+            return;
+        }
         let doc = self.active_doc_mut();
         let had_marked = doc.marked_range.is_some();
         let target = range_utf16
@@ -1991,6 +2145,31 @@ impl Element for EditorCanvasElement {
         let palette = view.palette();
         let font_size = px(view.settings.effective_font_size());
         let line_height = view.line_height_px();
+        if doc.is_loading() {
+            let visible_capacity = ((f32::from(bounds.size.height) / f32::from(line_height))
+                .ceil() as usize)
+                .max(1);
+            return CanvasPrepaint {
+                gutter_bg: None,
+                gutter_border: None,
+                text_clip_bounds: bounds,
+                scrollbar_track: None,
+                scrollbar_thumb: None,
+                scrollbar_metrics: None,
+                h_scrollbar_track: None,
+                h_scrollbar_thumb: None,
+                h_scrollbar_metrics: None,
+                max_scroll_x: 0.0,
+                viewport_text_width: f32::from(bounds.size.width).max(40.0),
+                cell_px: (f32::from(font_size) * 0.6).max(6.0),
+                tab_stop_px: (f32::from(font_size) * 0.6 * doc.clamped_indent_spaces() as f32)
+                    .max(6.0),
+                refined_scroll_x: None,
+                hidden_glyphs: None,
+                rows: Vec::new(),
+                visible_line_capacity: visible_capacity,
+            };
+        }
         let show_whitespace = view.settings.show_whitespace;
         let text_style = window.text_style();
         let base_font = text_style.font();
@@ -2746,17 +2925,23 @@ impl Element for EditorCanvasElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (focus_handle, lh) = {
+        let (focus_handle, lh, is_disabled) = {
             let view = self.editor.read(cx);
-            (view.focus_handle.clone(), view.line_height_px())
+            (
+                view.focus_handle.clone(),
+                view.line_height_px(),
+                view.is_disabled(),
+            )
         };
-        let is_focused = focus_handle.is_focused(window);
+        let is_focused = !is_disabled && focus_handle.is_focused(window);
 
-        window.handle_input(
-            &focus_handle,
-            ElementInputHandler::new(bounds, self.editor.clone()),
-            cx,
-        );
+        if !is_disabled {
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.editor.clone()),
+                cx,
+            );
+        }
 
         if let Some(bg) = prepaint.gutter_bg.take() {
             window.paint_quad(bg);
@@ -2898,7 +3083,10 @@ impl Render for EditorView {
         let ui_font = window.text_style().font_family;
         let font_size = px(self.settings.effective_font_size());
         let line_height = self.line_height_px();
-        let cursor_style = if self.is_scrollbar_hovered
+        let is_disabled = self.is_disabled();
+        let loading_label = is_disabled.then(|| format!("Loading {}...", self.active_doc().display_title()));
+        let cursor_style = if is_disabled
+            || self.is_scrollbar_hovered
             || self.scrollbar_drag.is_some()
             || self.is_h_scrollbar_hovered
             || self.h_scrollbar_drag.is_some()
@@ -2909,18 +3097,19 @@ impl Render for EditorView {
         } else {
             CursorStyle::IBeam
         };
-        let url_tooltip_pos =
-            self.hovered_url_tooltip
-                .zip(self.last_bounds)
-                .map(|(anchor, bounds)| {
-                    compute_url_tooltip_position(
-                        anchor,
-                        f32::from(bounds.left()),
-                        f32::from(bounds.top()),
-                        f32::from(bounds.size.width),
-                        f32::from(bounds.size.height),
-                    )
-                });
+        let url_tooltip_pos = (!is_disabled)
+            .then_some(self.hovered_url_tooltip)
+            .flatten()
+            .zip(self.last_bounds)
+            .map(|(anchor, bounds)| {
+                compute_url_tooltip_position(
+                    anchor,
+                    f32::from(bounds.left()),
+                    f32::from(bounds.top()),
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                )
+            });
 
         div()
             .id("oxide-editor-surface")
@@ -2996,6 +3185,46 @@ impl Render for EditorView {
             .on_scroll(cx.listener(Self::on_scroll))
             .child(EditorCanvasElement {
                 editor: cx.entity(),
+            })
+            .when_some(loading_label, |surface, label| {
+                surface.child(
+                    div()
+                        .id("editor-loading-overlay")
+                        .occlude()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui::Rgba {
+                            a: 0.72,
+                            ..palette.editor_bg
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .px(px(16.0))
+                                .py(px(10.0))
+                                .rounded(px(6.0))
+                                .bg(palette.elevated_bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .font_family(ui_font.clone())
+                                .text_size(px(12.5))
+                                .line_height(px(18.0))
+                                .text_color(palette.text_secondary)
+                                .child(
+                                    div()
+                                        .w(px(8.0))
+                                        .h(px(8.0))
+                                        .rounded(px(4.0))
+                                        .bg(palette.accent),
+                                )
+                                .child(SharedString::from(label)),
+                        ),
+                )
             })
             .when_some(url_tooltip_pos, |surface, (left, top)| {
                 surface.child(

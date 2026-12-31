@@ -2,9 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use oxidepad::editor::{
-    Document, IndentStyle, LineEnding, find_urls_in_line, is_default_untitled_title,
-    next_available_untitled_number, sanitize_openable_url, spaces_to_next_tab_stop,
-    split_line_for_wrap, visual_column_after,
+    Document, IndentStyle, LineEnding, PreparedDocumentContent, find_urls_in_line,
+    is_default_untitled_title, next_available_untitled_number, normalize_line_endings,
+    sanitize_openable_url, spaces_to_next_tab_stop, split_line_for_wrap, visual_column_after,
 };
 
 #[test]
@@ -1002,6 +1002,88 @@ fn word_range_at_selects_full_word_punctuation_whitespace_and_stops_at_line_brea
     // 6. End-of-document click right after last word selects that last word.
     assert_eq!(&source[doc.word_range_at(source.len())], "bar");
 }
+
+#[test]
+fn prepared_document_content_normalizes_mixed_line_endings_and_precomputes_word_count() {
+    let raw = "hello world\r\nsecond\rline\nthird  café\r\n";
+    assert_eq!(
+        normalize_line_endings(raw),
+        "hello world\nsecond\nline\nthird  café\n"
+    );
+
+    let prepared = PreparedDocumentContent::from_raw_text(raw);
+    assert_eq!(prepared.line_ending, LineEnding::CrLf);
+    assert_eq!(prepared.word_count, 6);
+
+    let mut loading = Document::new_loading(
+        "tab-async-1",
+        "big.log",
+        Some(PathBuf::from("big.log")),
+        "plain",
+        LineEnding::Lf,
+        None,
+        12,
+        false,
+    );
+    assert!(loading.is_loading());
+    assert!(!loading.needs_close_confirmation());
+    assert_eq!(loading.pending_cursor_offset(), 12);
+
+    loading.finish_loading_prepared(prepared, None, None, 12, false);
+    assert!(!loading.is_loading());
+    assert!(!loading.is_dirty());
+    assert_eq!(loading.line_ending, LineEnding::CrLf);
+    assert_eq!(loading.word_count(), 6);
+    assert_eq!(loading.cursor_offset(), 12);
+    assert_eq!(loading.text(), "hello world\nsecond\nline\nthird  café\n");
+}
+
+#[test]
+fn loading_document_lifecycle_handles_reload_cancel_and_unsaved_close_guard() {
+    // 1. Restored loading tab with unsaved recovery buffer still requires close confirmation.
+    let unsaved_loading = Document::new_loading(
+        "tab-async-2",
+        "draft.txt",
+        Some(PathBuf::from("draft.txt")),
+        "plain",
+        LineEnding::Lf,
+        None,
+        4,
+        true,
+    );
+    assert!(unsaved_loading.is_loading());
+    assert!(unsaved_loading.needs_close_confirmation());
+
+    // 2. Existing loaded tab entering async reload can cancel cleanly on failure or finish cleanly.
+    let mut doc = Document::from_raw_text(
+        "tab-async-3",
+        "notes.txt",
+        Some(PathBuf::from("notes.txt")),
+        "alpha beta\ngamma",
+        "plain",
+    );
+    doc.set_cursor(6);
+    doc.mark_saved();
+
+    let gen1 = doc.begin_loading();
+    assert!(doc.is_loading());
+    assert_eq!(doc.load_generation(), gen1);
+    doc.cancel_loading();
+    assert!(!doc.is_loading());
+    assert_eq!(doc.text(), "alpha beta\ngamma");
+    assert_eq!(doc.cursor_offset(), 6);
+
+    let gen2 = doc.begin_loading();
+    assert!(gen2 != gen1);
+    let updated = PreparedDocumentContent::from_raw_text("one two three four\n");
+    doc.finish_reload_prepared(updated, None);
+    assert!(!doc.is_loading());
+    assert!(!doc.is_dirty());
+    assert_eq!(doc.word_count(), 4);
+    assert_eq!(doc.text(), "one two three four\n");
+    assert_eq!(doc.cursor_offset(), 6);
+}
+
 
 
 

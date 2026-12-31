@@ -36,6 +36,7 @@ pub struct TabSummary {
     pub doc_id: String,
     pub title: String,
     pub is_dirty: bool,
+    pub is_loading: bool,
     pub is_active: bool,
     pub is_untitled: bool,
 }
@@ -688,7 +689,17 @@ fn render_horizontal_tab_item(
                 .items_center()
                 .gap(px(6.0))
                 .overflow_hidden()
-                .when_some(tab.is_dirty.then_some(()), |el, _| {
+                .when(tab.is_loading, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(3.0))
+                            .bg(palette.accent),
+                    )
+                })
+                .when(!tab.is_loading && tab.is_dirty, |el| {
                     el.child(
                         div()
                             .flex_shrink_0()
@@ -1158,7 +1169,17 @@ fn render_vertical_tab_item(
                 .items_center()
                 .gap(px(7.0))
                 .overflow_hidden()
-                .when_some(tab.is_dirty.then_some(()), |el, _| {
+                .when(tab.is_loading, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(3.0))
+                            .bg(palette.accent),
+                    )
+                })
+                .when(!tab.is_loading && tab.is_dirty, |el| {
                     el.child(
                         div()
                             .flex_shrink_0()
@@ -1336,6 +1357,7 @@ mod tests {
                 doc_id: format!("tab-{i}"),
                 title: format!("Tab {i}"),
                 is_dirty: false,
+                is_loading: false,
                 is_active: i == 0,
                 is_untitled: true,
             })
