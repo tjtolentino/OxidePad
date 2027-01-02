@@ -1811,6 +1811,65 @@ impl Document {
         true
     }
 
+    /// Deletes backward by one word (`Ctrl+Backspace`):
+    /// - If text is selected, deletes the selection.
+    /// - At column 0 (right after `\n`), deletes only the newline.
+    /// - Otherwise stays on the current line: skips horizontal whitespace, stops at the start
+    ///   of the line when only indentation precedes the cursor, or removes the preceding
+    ///   contiguous word or punctuation run in a single undoable edit.
+    pub fn delete_word_backward(&mut self) -> bool {
+        if self.has_selection() {
+            self.replace_byte_range(self.selected_range(), "");
+            return true;
+        }
+        if self.head == 0 {
+            return false;
+        }
+
+        let end = self.clamp_to_char_boundary(self.head);
+        let mut char_idx = self.rope.byte_to_char(end);
+
+        if self.rope.char(char_idx - 1) == '\n' {
+            let start = self.rope.char_to_byte(char_idx - 1);
+            self.replace_byte_range(start..end, "");
+            return true;
+        }
+
+        let mut skipped_ws = false;
+        while char_idx > 0 {
+            let ch = self.rope.char(char_idx - 1);
+            if ch == '\n' || !is_word_whitespace(ch) {
+                break;
+            }
+            char_idx -= 1;
+            skipped_ws = true;
+        }
+
+        if skipped_ws && (char_idx == 0 || self.rope.char(char_idx - 1) == '\n') {
+            let start = self.rope.char_to_byte(char_idx);
+            self.replace_byte_range(start..end, "");
+            return true;
+        }
+
+        if char_idx > 0 && self.rope.char(char_idx - 1) != '\n' {
+            let target_is_word = is_word_char(self.rope.char(char_idx - 1));
+            while char_idx > 0 {
+                let ch = self.rope.char(char_idx - 1);
+                if ch == '\n' || is_word_whitespace(ch) || is_word_char(ch) != target_is_word {
+                    break;
+                }
+                char_idx -= 1;
+            }
+        }
+
+        let start = self.rope.char_to_byte(char_idx);
+        if start == end {
+            return false;
+        }
+        self.replace_byte_range(start..end, "");
+        true
+    }
+
     pub fn delete_forward(&mut self) -> bool {
         if self.has_selection() {
             self.replace_byte_range(self.selected_range(), "");

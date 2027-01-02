@@ -45,6 +45,7 @@ actions!(
         QuitApp,
         // Editor text & navigation actions
         EditorBackspace,
+        EditorDeleteWordBackward,
         EditorDelete,
         EditorEnter,
         EditorTab,
@@ -81,6 +82,7 @@ actions!(
         EditorDeleteLine,
         // Mini single-line input actions (Find / Replace / Go-to-Line)
         MiniBackspace,
+        MiniDeleteWordBackward,
         MiniDelete,
         MiniLeft,
         MiniRight,

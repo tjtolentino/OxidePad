@@ -80,3 +80,4 @@
 
 - Added a top-right Pin button with tooltip to toggle keeping the window always on top (per session).
 - Added automatic closing for HTML/XML tags (configurable per language via `auto_close_tags` in syntax TOML files).
+- Added `Ctrl+Backspace` to delete whole words at a time in the editor and input boxes.

@@ -10,8 +10,8 @@ use gpui::{
 };
 
 use crate::actions::{
-    MiniBackspace, MiniCopy, MiniCut, MiniDelete, MiniEnd, MiniHome, MiniLeft, MiniPaste,
-    MiniRight, MiniSelectAll, MiniSelectLeft, MiniSelectRight, MiniSubmit,
+    MiniBackspace, MiniCopy, MiniCut, MiniDelete, MiniDeleteWordBackward, MiniEnd, MiniHome,
+    MiniLeft, MiniPaste, MiniRight, MiniSelectAll, MiniSelectLeft, MiniSelectRight, MiniSubmit,
 };
 use crate::theme::ThemePalette;
 
@@ -275,9 +275,51 @@ impl MiniTextInput {
         cx.notify();
     }
 
+    fn prev_word_boundary(&self, offset: usize) -> usize {
+        let clamped = self.clamp_char_boundary(offset);
+        let mut iter = self.content[..clamped].char_indices().rev().peekable();
+        let mut pos = clamped;
+
+        while let Some(&(idx, ch)) = iter.peek() {
+            if !ch.is_whitespace() {
+                break;
+            }
+            pos = idx;
+            iter.next();
+        }
+        let Some(&(_, first)) = iter.peek() else {
+            return 0;
+        };
+        let target_is_word = first.is_alphanumeric() || first == '_';
+        while let Some(&(idx, ch)) = iter.peek() {
+            if ch.is_whitespace() || (ch.is_alphanumeric() || ch == '_') != target_is_word {
+                break;
+            }
+            pos = idx;
+            iter.next();
+        }
+        pos
+    }
+
     fn backspace(&mut self, _: &MiniBackspace, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             let prev = self.prev_boundary(self.cursor_offset());
+            if prev == self.cursor_offset() {
+                return;
+            }
+            self.select_to(prev, window, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn delete_word_backward(
+        &mut self,
+        _: &MiniDeleteWordBackward,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_range.is_empty() {
+            let prev = self.prev_word_boundary(self.cursor_offset());
             if prev == self.cursor_offset() {
                 return;
             }
@@ -747,6 +789,7 @@ impl Render for MiniTextInput {
             .line_height(line_h)
             .text_color(palette.text_primary)
             .on_action(cx.listener(Self::backspace))
+            .on_action(cx.listener(Self::delete_word_backward))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))

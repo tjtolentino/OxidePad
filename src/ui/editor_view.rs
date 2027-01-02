@@ -14,11 +14,12 @@ use gpui::{
 
 use crate::actions::{
     EditorBackspace, EditorBacktab, EditorCopy, EditorCut, EditorDelete, EditorDeleteLine,
-    EditorDocEnd, EditorDocStart, EditorDown, EditorDuplicateLine, EditorEnd, EditorEnter,
-    EditorHome, EditorLeft, EditorPageDown, EditorPageUp, EditorPaste, EditorRedo, EditorRight,
-    EditorSelectAll, EditorSelectDocEnd, EditorSelectDocStart, EditorSelectDown, EditorSelectEnd,
-    EditorSelectHome, EditorSelectLeft, EditorSelectRight, EditorSelectUp, EditorSelectWordLeft,
-    EditorSelectWordRight, EditorTab, EditorUndo, EditorUp, EditorWordLeft, EditorWordRight,
+    EditorDeleteWordBackward, EditorDocEnd, EditorDocStart, EditorDown, EditorDuplicateLine,
+    EditorEnd, EditorEnter, EditorHome, EditorLeft, EditorPageDown, EditorPageUp, EditorPaste,
+    EditorRedo, EditorRight, EditorSelectAll, EditorSelectDocEnd, EditorSelectDocStart,
+    EditorSelectDown, EditorSelectEnd, EditorSelectHome, EditorSelectLeft, EditorSelectRight,
+    EditorSelectUp, EditorSelectWordLeft, EditorSelectWordRight, EditorTab, EditorUndo, EditorUp,
+    EditorWordLeft, EditorWordRight,
 };
 use crate::editor::{
     Document, UrlSpan, find_urls_in_line, next_available_untitled_number, sanitize_openable_url,
@@ -1460,6 +1461,20 @@ impl EditorView {
             return;
         }
         if self.active_doc_mut().backspace() {
+            self.notify_edit(window, cx);
+        }
+    }
+
+    fn on_delete_word_backward(
+        &mut self,
+        _: &EditorDeleteWordBackward,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_disabled() {
+            return;
+        }
+        if self.active_doc_mut().delete_word_backward() {
             self.notify_edit(window, cx);
         }
     }
@@ -3133,6 +3148,7 @@ impl Render for EditorView {
             .line_height(line_height)
             .text_color(palette.syntax.plain)
             .on_action(cx.listener(Self::on_backspace))
+            .on_action(cx.listener(Self::on_delete_word_backward))
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_enter))
             .on_action(cx.listener(Self::on_tab))

@@ -64,6 +64,7 @@ fn register_keybindings(cx: &mut App) {
         // Main code editor navigation & editing
         KeyBinding::new("backspace", EditorBackspace, Some("EditorView")),
         KeyBinding::new("shift-backspace", EditorBackspace, Some("EditorView")),
+        bind_mod!("backspace", EditorDeleteWordBackward, Some("EditorView")),
         KeyBinding::new("delete", EditorDelete, Some("EditorView")),
         KeyBinding::new("enter", EditorEnter, Some("EditorView")),
         KeyBinding::new("tab", EditorTab, Some("EditorView")),
@@ -101,6 +102,7 @@ fn register_keybindings(cx: &mut App) {
         bind_mod!("shift-k", EditorDeleteLine, Some("EditorView")),
         // Single-line overlay inputs (Find / Replace / Go to Line)
         KeyBinding::new("backspace", MiniBackspace, Some("MiniTextInput")),
+        bind_mod!("backspace", MiniDeleteWordBackward, Some("MiniTextInput")),
         KeyBinding::new("delete", MiniDelete, Some("MiniTextInput")),
         KeyBinding::new("left", MiniLeft, Some("MiniTextInput")),
         KeyBinding::new("right", MiniRight, Some("MiniTextInput")),

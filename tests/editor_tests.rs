@@ -1222,6 +1222,71 @@ fn auto_close_tags_completes_closing_tag_on_slash_without_duplicating_balanced_t
     assert_eq!(balanced.text(), "<div></</div>");
 }
 
+#[test]
+fn delete_word_backward_removes_words_punctuation_indentation_newlines_and_selections() {
+    // 1. Deletes whole word, trailing spaces + previous word, and punctuation runs in steps.
+    let mut doc = Document::from_raw_text(
+        "tab-del-word-1",
+        "notes.txt",
+        None,
+        "hello world_123::  ",
+        "plain",
+    );
+    doc.set_cursor(doc.len_bytes());
+
+    assert!(doc.delete_word_backward());
+    assert_eq!(doc.text(), "hello world_123");
+    assert!(doc.delete_word_backward());
+    assert_eq!(doc.text(), "hello ");
+    assert!(doc.delete_word_backward());
+    assert_eq!(doc.text(), "");
+    // At byte 0, returns false (no-op).
+    assert!(!doc.delete_word_backward());
+
+    // Undo restores the deleted word atomically.
+    assert!(doc.undo());
+    assert_eq!(doc.text(), "hello ");
+
+    // 2. Deletes partial word from mid-word cursor without touching the suffix.
+    let mut mid = Document::from_raw_text("tab-del-word-2", "mid.txt", None, "foobar", "plain");
+    mid.set_cursor(3);
+    assert!(mid.delete_word_backward());
+    assert_eq!(mid.text(), "bar");
+    assert_eq!(mid.cursor_offset(), 0);
+
+    // 3. Respects line boundaries: leading indentation stops at column 0, then deletes `\n` only.
+    let mut lines = Document::from_raw_text(
+        "tab-del-word-3",
+        "lines.txt",
+        None,
+        "first line\n    second",
+        "plain",
+    );
+    let indent_end = "first line\n    ".len();
+    lines.set_cursor(indent_end);
+    assert!(lines.delete_word_backward());
+    assert_eq!(lines.text(), "first line\nsecond");
+    assert_eq!(lines.cursor_offset(), "first line\n".len());
+
+    assert!(lines.delete_word_backward());
+    assert_eq!(lines.text(), "first linesecond");
+    assert_eq!(lines.cursor_offset(), "first line".len());
+
+    // 4. With active selection, deletes only the selected range.
+    let mut sel = Document::from_raw_text(
+        "tab-del-word-4",
+        "sel.txt",
+        None,
+        "alpha beta gamma",
+        "plain",
+    );
+    sel.set_selection(6, 10);
+    assert!(sel.delete_word_backward());
+    assert_eq!(sel.text(), "alpha  gamma");
+    assert_eq!(sel.cursor_offset(), 6);
+}
+
+
 
 
 
