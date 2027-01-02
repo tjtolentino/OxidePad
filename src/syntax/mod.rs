@@ -54,6 +54,9 @@ pub trait SyntaxModule: Send + Sync {
     fn default_indent_spaces(&self) -> usize {
         DEFAULT_INDENT_SPACES
     }
+    fn auto_close_tags(&self) -> bool {
+        false
+    }
     fn is_external_plugin(&self) -> bool {
         false
     }
@@ -120,6 +123,7 @@ pub struct RegexSyntaxModule {
     pub extensions: Vec<String>,
     pub indent_style: IndentStyle,
     pub indent_spaces: usize,
+    pub auto_close_tags: bool,
     pub line_comments: Vec<String>,
     pub block_comment: Option<(String, String)>,
     pub rules: Vec<CompiledRule>,
@@ -135,6 +139,7 @@ impl RegexSyntaxModule {
             extensions: vec!["txt".to_owned(), "text".to_owned(), "log".to_owned()],
             indent_style: IndentStyle::Tabs,
             indent_spaces: DEFAULT_INDENT_SPACES,
+            auto_close_tags: false,
             line_comments: Vec::new(),
             block_comment: None,
             rules: Vec::new(),
@@ -166,6 +171,10 @@ impl SyntaxModule for RegexSyntaxModule {
 
     fn default_indent_spaces(&self) -> usize {
         self.indent_spaces
+    }
+
+    fn auto_close_tags(&self) -> bool {
+        self.auto_close_tags
     }
 
     fn is_external_plugin(&self) -> bool {

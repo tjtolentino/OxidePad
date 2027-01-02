@@ -10,6 +10,7 @@ name = "Lua"
 extensions = ["lua"]
 indent_style = "spaces" # optional: "tabs" (default) or "spaces"
 indent_spaces = 2       # optional: 1-16 (default: 4)
+auto_close_tags = false # optional: true for HTML/XML-like tag languages (default: false)
 line_comments = ["--"]
 block_comment_start = "--[["
 block_comment_end = "]]"

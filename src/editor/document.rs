@@ -22,6 +22,10 @@ const MAX_SELECTION_OCCURRENCE_WINDOW_BYTES: usize = 256 * 1024;
 const MAX_SELECTION_OCCURRENCES_PER_VIEW: usize = 2_048;
 /// Maximum byte distance scanned in one direction when locating a matching bracket partner.
 const MAX_BRACKET_SCAN_BYTES: usize = 256 * 1024;
+/// Maximum byte window scanned backward to inspect an opening markup tag when typing `>`.
+const MAX_OPEN_TAG_SCAN_BYTES: usize = 4 * 1024;
+/// Maximum byte window scanned in each direction when resolving an unclosed ancestor tag for `</`.
+const MAX_TAG_BALANCE_SCAN_BYTES: usize = 16 * 1024;
 
 /// Allowed bounds and default width for space-based indentation.
 pub const MIN_INDENT_SPACES: usize = 1;
@@ -249,6 +253,254 @@ fn should_auto_close_before(next_char: Option<char>) -> bool {
             ch.is_whitespace() || matches!(ch, ')' | ']' | '}' | ',' | ';' | ':' | '.' | '"' | '\'')
         }
     }
+}
+
+fn is_tag_name_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+fn is_tag_name_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.')
+}
+
+/// HTML5 void elements that never take a separate closing tag.
+fn is_html_void_tag(tag_name: &str) -> bool {
+    matches!(
+        tag_name.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn tag_names_match(a: &str, b: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// Scans `prefix` (ending immediately before a newly typed `>` or existing `>`) and returns
+/// the opening tag name when the cursor sits at the end of a non-self-closing start tag
+/// (such as `<div` or `<div class="a > b"`). Ignores comments, closing tags, declarations,
+/// processing instructions, unclosed attribute quotes, and self-closing tags ending in `/`.
+fn extract_unclosed_opening_tag_before(prefix: &str) -> Option<&str> {
+    let bytes = prefix.as_bytes();
+    let mut i = 0usize;
+    let mut in_comment = false;
+    let mut open_tag_start: Option<usize> = None;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        if in_comment {
+            if bytes[i..].starts_with(b"-->") {
+                in_comment = false;
+                i += 3;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = quote {
+            if bytes[i] == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if open_tag_start.is_none() && bytes[i..].starts_with(b"<!--") {
+            in_comment = true;
+            i += 4;
+            continue;
+        }
+        match bytes[i] {
+            b'<' => {
+                // Only treat `<` as a markup tag start when followed by a valid tag/directive
+                // opener so comparisons like `a < b` never open a fake tag context.
+                let next = bytes.get(i + 1).copied();
+                if next.is_some_and(|b| is_tag_name_start(b) || matches!(b, b'/' | b'!' | b'?')) {
+                    open_tag_start = Some(i);
+                }
+                i += 1;
+            }
+            b'>' => {
+                open_tag_start = None;
+                i += 1;
+            }
+            b'"' | b'\'' if open_tag_start.is_some() => {
+                quote = Some(bytes[i]);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if in_comment || quote.is_some() {
+        return None;
+    }
+
+    let start = open_tag_start?;
+    let inner = &prefix[start + 1..];
+    let inner_bytes = inner.as_bytes();
+    let first = *inner_bytes.first()?;
+    if !is_tag_name_start(first) {
+        return None;
+    }
+    let name_len = inner_bytes
+        .iter()
+        .take_while(|&&b| is_tag_name_char(b))
+        .count();
+    let tag_name = &inner[..name_len];
+    let rest = &inner[name_len..];
+
+    if !rest.is_empty() && !rest.as_bytes()[0].is_ascii_whitespace() {
+        return None;
+    }
+    // Since `quote` is `None`, a trailing `/` outside quotes denotes a self-closing tag.
+    if rest.trim_end().ends_with('/') {
+        return None;
+    }
+
+    Some(tag_name)
+}
+
+/// Returns `true` when `suffix` starts directly with `</tag_name>` (allowing optional ASCII
+/// whitespace before `>`).
+fn starts_with_closing_tag(suffix: &str, tag_name: &str, case_insensitive: bool) -> bool {
+    let Some(after_slash) = suffix.strip_prefix("</") else {
+        return false;
+    };
+    let bytes = after_slash.as_bytes();
+    if bytes.len() < tag_name.len() + 1 {
+        return false;
+    }
+    let candidate_len = bytes
+        .iter()
+        .take_while(|&&b| is_tag_name_char(b))
+        .count();
+    if candidate_len != tag_name.len() {
+        return false;
+    }
+    if !tag_names_match(&after_slash[..candidate_len], tag_name, case_insensitive) {
+        return false;
+    }
+    let rest = after_slash[candidate_len..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+    rest.starts_with('>')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScannedTag<'a> {
+    Opening(&'a str),
+    Closing(&'a str),
+}
+
+/// Scans complete HTML/XML opening and closing tags in `text`, skipping comments,
+/// declarations, processing instructions, self-closing tags, and optional HTML5 void tags.
+/// Returns `(tags, ends_in_comment)`.
+fn scan_complete_tags<'a>(text: &'a str, skip_html_void_tags: bool) -> (Vec<ScannedTag<'a>>, bool) {
+    let bytes = text.as_bytes();
+    let mut tags = Vec::new();
+    let mut i = 0usize;
+    let mut in_comment = false;
+
+    while i < bytes.len() {
+        if in_comment {
+            if bytes[i..].starts_with(b"-->") {
+                in_comment = false;
+                i += 3;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            in_comment = true;
+            i += 4;
+            continue;
+        }
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+
+        let Some(&next_b) = bytes.get(i + 1) else {
+            break;
+        };
+        if !(is_tag_name_start(next_b) || next_b == b'/') {
+            i += 1;
+            continue;
+        }
+
+        // Scan forward to the matching unquoted `>` for this tag.
+        let mut j = i + 1;
+        let mut quote: Option<u8> = None;
+        let mut found_end = None;
+        while j < bytes.len() {
+            if let Some(q) = quote {
+                if bytes[j] == q {
+                    quote = None;
+                }
+            } else if matches!(bytes[j], b'"' | b'\'') {
+                quote = Some(bytes[j]);
+            } else if bytes[j] == b'>' {
+                found_end = Some(j);
+                break;
+            } else if bytes[j] == b'<' {
+                // Unterminated `<` followed by another `<`; abort this candidate cleanly.
+                break;
+            }
+            j += 1;
+        }
+
+        let Some(end_idx) = found_end else {
+            i += 1;
+            continue;
+        };
+
+        let inner = &text[i + 1..end_idx];
+        if let Some(close_rest) = inner.strip_prefix('/') {
+            let close_bytes = close_rest.as_bytes();
+            if close_bytes.first().copied().is_some_and(is_tag_name_start) {
+                let len = close_bytes
+                    .iter()
+                    .take_while(|&&b| is_tag_name_char(b))
+                    .count();
+                let tail = &close_rest[len..];
+                if tail.trim().is_empty() {
+                    tags.push(ScannedTag::Closing(&close_rest[..len]));
+                }
+            }
+        } else {
+            let open_bytes = inner.as_bytes();
+            let len = open_bytes
+                .iter()
+                .take_while(|&&b| is_tag_name_char(b))
+                .count();
+            let name = &inner[..len];
+            let rest = &inner[len..];
+            let valid_sep = rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace();
+            let self_closing = rest.trim_end().ends_with('/');
+            if valid_sep && !self_closing && !(skip_html_void_tags && is_html_void_tag(name)) {
+                tags.push(ScannedTag::Opening(name));
+            }
+        }
+
+        i = end_idx + 1;
+    }
+
+    (tags, in_comment)
 }
 
 #[derive(Debug, Clone)]
@@ -1148,7 +1400,13 @@ impl Document {
     /// (placing the cursor between the pair so the user can keep typing its contents) and
     /// smart skip-over when typing an already-present closing delimiter.
     pub fn insert_typed_text(&mut self, text: &str) {
-        // Bypass bracket auto-close / skip-over during active IME composition so preedit
+        self.insert_typed_text_with_options(text, false);
+    }
+
+    /// Inserts directly typed keyboard text with optional HTML/XML tag auto-closing
+    /// enabled by the active language's syntax configuration (`auto_close_tags = true`).
+    pub fn insert_typed_text_with_options(&mut self, text: &str, auto_close_tags: bool) {
+        // Bypass bracket/tag auto-close & skip-over during active IME composition so preedit
         // replacement replaces `marked_range` directly without corrupting IME state.
         if self.marked_range.is_some() {
             self.insert_text(text);
@@ -1162,6 +1420,15 @@ impl Document {
         };
 
         if let Some(ch) = single_char {
+            if auto_close_tags && !self.has_selection() {
+                if ch == '>' && self.try_auto_close_tag_on_gt() {
+                    return;
+                }
+                if ch == '/' && self.try_auto_close_tag_on_slash() {
+                    return;
+                }
+            }
+
             if let Some(close) = matching_closing_bracket(ch) {
                 let sel = self.selected_range();
                 if !sel.is_empty() {
@@ -1195,6 +1462,131 @@ impl Document {
         }
 
         self.insert_text(text);
+    }
+
+    /// Returns `true` when HTML5 void elements (`<br>`, `<img>`, `<input>`, etc.) should not
+    /// be auto-closed. Disabled for XML documents where every non-self-closing tag needs a closer.
+    fn should_skip_html_void_tags(&self) -> bool {
+        if self.syntax_id.eq_ignore_ascii_case("xml") {
+            return false;
+        }
+        !self
+            .file_path
+            .as_deref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+    }
+
+    /// Handles typing `>` at the end of an opening tag (e.g. `<div class="x"|`), inserting
+    /// `></tag>` and leaving the cursor between the opening and closing tags.
+    fn try_auto_close_tag_on_gt(&mut self) -> bool {
+        let cursor = self.head;
+        let scan_start = self.clamp_to_char_boundary(cursor.saturating_sub(MAX_OPEN_TAG_SCAN_BYTES));
+        let prefix = self.slice_bytes(scan_start..cursor);
+        let Some(tag_name) = extract_unclosed_opening_tag_before(&prefix) else {
+            return false;
+        };
+
+        let skip_void = self.should_skip_html_void_tags();
+        if skip_void && is_html_void_tag(tag_name) {
+            return false;
+        }
+
+        // Avoid duplicating an existing closing tag immediately following the cursor (e.g.
+        // when the user deletes `>` in `<div></div>` and re-types `>`).
+        let suffix_end = self.clamp_to_char_boundary(
+            cursor.saturating_add(tag_name.len().saturating_add(16)),
+        );
+        let suffix = self.slice_bytes(cursor..suffix_end);
+        if starts_with_closing_tag(&suffix, tag_name, skip_void) {
+            return false;
+        }
+
+        let inserted = format!("></{tag_name}>");
+        let after_gt = cursor + 1;
+        self.replace_byte_range(cursor..cursor, &inserted);
+        self.set_cursor(after_gt);
+        true
+    }
+
+    /// Handles typing `/` immediately after `<` (`</`), completing the nearest unclosed
+    /// ancestor tag (`</tag>`) when no matching closing tag already exists after the cursor.
+    fn try_auto_close_tag_on_slash(&mut self) -> bool {
+        let cursor = self.head;
+        if cursor == 0 || self.char_before_byte(cursor) != Some('<') {
+            return false;
+        }
+        if let Some(next_ch) = self.char_at_byte(cursor)
+            && !next_ch.is_whitespace()
+            && next_ch != '<'
+        {
+            return false;
+        }
+
+        let skip_void = self.should_skip_html_void_tags();
+        let before_end = cursor - 1;
+        let before_start =
+            self.clamp_to_char_boundary(before_end.saturating_sub(MAX_TAG_BALANCE_SCAN_BYTES));
+        let before_slice = self.slice_bytes(before_start..before_end);
+        let (before_tags, ends_in_comment) = scan_complete_tags(&before_slice, skip_void);
+        if ends_in_comment {
+            return false;
+        }
+
+        let mut open_stack: Vec<&str> = Vec::new();
+        for tag in before_tags {
+            match tag {
+                ScannedTag::Opening(name) => open_stack.push(name),
+                ScannedTag::Closing(name) => {
+                    if let Some(pos) = open_stack
+                        .iter()
+                        .rposition(|open| tag_names_match(open, name, skip_void))
+                    {
+                        open_stack.truncate(pos);
+                    }
+                }
+            }
+        }
+
+        let Some(&target_tag) = open_stack.last() else {
+            return false;
+        };
+
+        // Do not auto-insert a duplicate closing tag if an unmatched closing tag for the same
+        // element already follows the cursor.
+        let unclosed_before = open_stack
+            .iter()
+            .filter(|open| tag_names_match(open, target_tag, skip_void))
+            .count();
+        let after_end =
+            self.clamp_to_char_boundary(cursor.saturating_add(MAX_TAG_BALANCE_SCAN_BYTES));
+        let after_slice = self.slice_bytes(cursor..after_end);
+        let (after_tags, _) = scan_complete_tags(&after_slice, skip_void);
+        let mut nested_opens_after = 0usize;
+        let mut unmatched_closes_after = 0usize;
+        for tag in after_tags {
+            match tag {
+                ScannedTag::Opening(name) if tag_names_match(name, target_tag, skip_void) => {
+                    nested_opens_after += 1;
+                }
+                ScannedTag::Closing(name) if tag_names_match(name, target_tag, skip_void) => {
+                    if nested_opens_after > 0 {
+                        nested_opens_after -= 1;
+                    } else {
+                        unmatched_closes_after += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if unclosed_before <= unmatched_closes_after {
+            return false;
+        }
+
+        let inserted = format!("/{target_tag}>");
+        self.replace_byte_range(cursor..cursor, &inserted);
+        true
     }
 
     fn char_at_byte(&self, byte_offset: usize) -> Option<char> {
@@ -1233,6 +1625,10 @@ impl Document {
     }
 
     pub fn insert_newline_auto_indent(&mut self) {
+        self.insert_newline_auto_indent_with_options(false);
+    }
+
+    pub fn insert_newline_auto_indent_with_options(&mut self, auto_close_tags: bool) {
         let sel = self.selected_range();
         let (line_idx, _) = self.byte_to_line_col(sel.start);
         let line = self.line_text(line_idx);
@@ -1257,8 +1653,38 @@ impl Document {
             return;
         }
 
+        // When pressing Enter directly between a matching empty tag pair like `<div>|</div>`,
+        // expand onto an indented inner line with the closing tag aligned below.
+        if auto_close_tags && sel.is_empty() && self.is_between_matching_tag_pair(sel.start) {
+            let indent_unit = self.indent_style.indent_unit(self.clamped_indent_spaces());
+            let inner_prefix = format!("\n{leading_ws}{indent_unit}");
+            let cursor_target = sel.start + inner_prefix.len();
+            let inserted = format!("{inner_prefix}\n{leading_ws}");
+            self.replace_byte_range(sel, &inserted);
+            self.set_cursor(cursor_target);
+            return;
+        }
+
         let inserted = format!("\n{}", leading_ws);
         self.replace_byte_range(sel, &inserted);
+    }
+
+    fn is_between_matching_tag_pair(&self, cursor: usize) -> bool {
+        if cursor == 0 || self.char_before_byte(cursor) != Some('>') {
+            return false;
+        }
+        let before_gt = cursor - 1;
+        let scan_start =
+            self.clamp_to_char_boundary(before_gt.saturating_sub(MAX_OPEN_TAG_SCAN_BYTES));
+        let prefix = self.slice_bytes(scan_start..before_gt);
+        let Some(tag_name) = extract_unclosed_opening_tag_before(&prefix) else {
+            return false;
+        };
+        let suffix_end = self.clamp_to_char_boundary(
+            cursor.saturating_add(tag_name.len().saturating_add(16)),
+        );
+        let suffix = self.slice_bytes(cursor..suffix_end);
+        starts_with_closing_tag(&suffix, tag_name, self.should_skip_html_void_tags())
     }
 
     pub fn indent_selection(&mut self, style: IndentStyle, tab_spaces: usize) {

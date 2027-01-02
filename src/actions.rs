@@ -22,6 +22,7 @@ actions!(
         ToggleWordWrap,
         ToggleLineNumbers,
         ToggleShowWhitespace,
+        ToggleAlwaysOnTop,
         UseTabsIndentation,
         UseSpacesIndentation,
         ToggleAutosave,

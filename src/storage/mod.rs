@@ -28,7 +28,7 @@ pub use session::{
 pub use single_instance::{
     MAX_IPC_PATHS_PER_REQUEST, MAX_IPC_PAYLOAD_BYTES, OpenRequestReceiver, SingleInstanceHandle,
     StartupAction, bring_current_process_window_to_foreground, coordinate_startup,
-    resolve_cli_paths, validate_and_decode_request,
+    resolve_cli_paths, set_current_process_window_always_on_top, validate_and_decode_request,
 };
 pub use status_log::{
     MAX_STATUS_LOG_ENTRIES, STATUS_LOG_FILENAME, StatusLog, current_local_date,

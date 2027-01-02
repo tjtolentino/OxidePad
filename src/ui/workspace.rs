@@ -15,7 +15,7 @@ use crate::actions::{
     FindPreviousAction, MoveTabBackward, MoveTabForward, NewTab, NextTab, OpenFile, PreviousTab,
     QuitApp, ReloadPlugins, RenameTab, ReopenClosedTab, SaveFile, SaveFileAs,
     SetDefaultFileHandler, SetTabsLeft, SetTabsRight, SetTabsTop, ShowAbout, ShowFind,
-    ShowGoToLine, ShowReplace, ToggleAutoReloadChangedFiles, ToggleAutosave,
+    ShowGoToLine, ShowReplace, ToggleAlwaysOnTop, ToggleAutoReloadChangedFiles, ToggleAutosave,
     ToggleCheckUpdatesOnStartup, ToggleLineNumbers, ToggleShowWhitespace, ToggleWordWrap,
     UseSpacesIndentation, UseTabsIndentation, VerifyHashes, ZoomIn, ZoomOut, ZoomReset,
 };
@@ -30,7 +30,8 @@ use crate::storage::{
     StatusLog, TabPosition, ZOOM_STEP_PERCENT, bring_current_process_window_to_foreground,
     current_local_date, file_fingerprint, inspect_external_file_change, is_recent_file_starred,
     is_status_log_path, load_file_content, normalize_startup_untitled, paths_match,
-    record_recent_file, register_as_windows_default_handler, should_run_startup_update_check,
+    record_recent_file, register_as_windows_default_handler,
+    set_current_process_window_always_on_top, should_run_startup_update_check,
     strip_status_log_documents, toggle_starred_recent_file, write_file_atomic,
 };
 use crate::syntax::{SyntaxInfo, SyntaxRegistry};
@@ -360,6 +361,7 @@ pub struct OxideWorkspace {
     file_dialog_guard: FileDialogGuard,
     registering_default_handler: bool,
     is_window_active: bool,
+    always_on_top: bool,
     recent_files: Vec<PathBuf>,
     starred_recent_files: Vec<PathBuf>,
     preferred_fonts: Vec<String>,
@@ -765,6 +767,7 @@ impl OxideWorkspace {
             file_dialog_guard: FileDialogGuard::default(),
             registering_default_handler: false,
             is_window_active: window.is_window_active(),
+            always_on_top: false,
             recent_files,
             starred_recent_files,
             preferred_fonts,
@@ -3269,6 +3272,22 @@ impl OxideWorkspace {
         self.run_autosave_pass(true, cx);
     }
 
+    /// Toggles window always-on-top z-order for the current window session (not persisted).
+    pub fn toggle_always_on_top(&mut self, cx: &mut Context<Self>) {
+        let next = !self.always_on_top;
+        if set_current_process_window_always_on_top(next) {
+            self.always_on_top = next;
+            self.set_status_notice(if next {
+                "Window pinned on top"
+            } else {
+                "Window unpinned"
+            });
+        } else {
+            self.set_status_notice("Unable to change always-on-top state");
+        }
+        cx.notify();
+    }
+
     pub fn toggle_autosave(&mut self, cx: &mut Context<Self>) {
         let enabled = self.editor.update(cx, |ed, cx| {
             ed.settings.autosave_enabled = !ed.settings.autosave_enabled;
@@ -4953,6 +4972,12 @@ impl Render for OxideWorkspace {
                 }
                 ws.toggle_show_whitespace(cx);
             }))
+            .on_action(cx.listener(|ws, _: &ToggleAlwaysOnTop, _window, cx| {
+                if ws.has_active_modal() {
+                    return;
+                }
+                ws.toggle_always_on_top(cx);
+            }))
             .on_action(cx.listener(|ws, _: &UseTabsIndentation, window, cx| {
                 if ws.has_active_modal() {
                     return;
@@ -5077,7 +5102,12 @@ impl Render for OxideWorkspace {
             .on_drop(cx.listener(|ws, external: &ExternalPaths, window, cx| {
                 ws.handle_dropped_paths(external.paths(), window, cx);
             }))
-            .child(render_menu_bar(self.open_menu, palette, cx))
+            .child(render_menu_bar(
+                self.open_menu,
+                self.always_on_top,
+                palette,
+                cx,
+            ))
             .when(tab_pos == TabPosition::Top, |root| {
                 root.child(render_horizontal_tabs(
                     TabBarProps {

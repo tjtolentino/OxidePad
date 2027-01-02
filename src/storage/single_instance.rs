@@ -392,6 +392,20 @@ pub fn bring_current_process_window_to_foreground() {
     }
 }
 
+/// Toggles whether the current process's top-level window stays above non-topmost windows.
+/// Returns `true` when the OS window z-order was updated successfully.
+pub fn set_current_process_window_always_on_top(always_on_top: bool) -> bool {
+    #[cfg(windows)]
+    {
+        win32_ipc::set_current_process_window_always_on_top_win(always_on_top)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = always_on_top;
+        false
+    }
+}
+
 #[cfg(windows)]
 use win32_ipc::{PlatformWorker, platform_start_worker, platform_try_forward};
 
@@ -472,6 +486,11 @@ mod win32_ipc {
 
     const GW_OWNER: u32 = 4;
     const SW_RESTORE: i32 = 9;
+    const HWND_TOPMOST: *mut c_void = (-1isize) as *mut c_void;
+    const HWND_NOTOPMOST: *mut c_void = (-2isize) as *mut c_void;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
     const PIPE_BUFFER_SIZE: u32 = 64 * 1024;
 
     #[repr(C)]
@@ -587,6 +606,16 @@ mod win32_ipc {
         fn ShowWindow(h_wnd: *mut c_void, n_cmd_show: i32) -> i32;
         fn BringWindowToTop(h_wnd: *mut c_void) -> i32;
         fn SetForegroundWindow(h_wnd: *mut c_void) -> i32;
+        fn GetActiveWindow() -> *mut c_void;
+        fn SetWindowPos(
+            h_wnd: *mut c_void,
+            h_wnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
     }
 
     struct WinHandle(*mut c_void);
@@ -1261,9 +1290,22 @@ mod win32_ipc {
         1
     }
 
-    pub(super) fn bring_current_process_window_to_foreground_win() {
+    fn find_current_process_main_window_hwnd() -> *mut c_void {
+        let current_pid = unsafe { GetCurrentProcessId() };
+        // Prefer the active window on the UI thread when it is a top-level window of this process.
+        let active_hwnd = unsafe { GetActiveWindow() };
+        if !active_hwnd.is_null() {
+            let mut active_pid: u32 = 0;
+            unsafe {
+                let _ = GetWindowThreadProcessId(active_hwnd, &mut active_pid);
+            }
+            if active_pid == current_pid && unsafe { GetWindow(active_hwnd, GW_OWNER) }.is_null() {
+                return active_hwnd;
+            }
+        }
+
         let mut ctx = EnumForegroundCtx {
-            target_pid: unsafe { GetCurrentProcessId() },
+            target_pid: current_pid,
             found_hwnd: ptr::null_mut(),
         };
         unsafe {
@@ -1272,15 +1314,44 @@ mod win32_ipc {
                 (&mut ctx as *mut EnumForegroundCtx) as isize,
             );
         }
-        if !ctx.found_hwnd.is_null() {
+        ctx.found_hwnd
+    }
+
+    pub(super) fn bring_current_process_window_to_foreground_win() {
+        let hwnd = find_current_process_main_window_hwnd();
+        if !hwnd.is_null() {
             unsafe {
-                if IsIconic(ctx.found_hwnd) != 0 {
-                    let _ = ShowWindow(ctx.found_hwnd, SW_RESTORE);
+                if IsIconic(hwnd) != 0 {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
-                let _ = BringWindowToTop(ctx.found_hwnd);
-                let _ = SetForegroundWindow(ctx.found_hwnd);
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
             }
         }
+    }
+
+    pub(super) fn set_current_process_window_always_on_top_win(always_on_top: bool) -> bool {
+        let hwnd = find_current_process_main_window_hwnd();
+        if hwnd.is_null() {
+            return false;
+        }
+        let insert_after = if always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let ok = unsafe {
+            SetWindowPos(
+                hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+        ok != 0
     }
 }
 

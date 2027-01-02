@@ -38,6 +38,8 @@ pub struct PluginSyntaxManifest {
     #[serde(default, alias = "indent_size")]
     pub indent_spaces: Option<usize>,
     #[serde(default)]
+    pub auto_close_tags: bool,
+    #[serde(default)]
     pub line_comments: Vec<String>,
     #[serde(default)]
     pub block_comment_start: Option<String>,
@@ -186,6 +188,7 @@ impl PluginSyntaxManifest {
             extensions,
             indent_style,
             indent_spaces,
+            auto_close_tags: self.auto_close_tags,
             line_comments,
             block_comment,
             rules: compiled_rules,

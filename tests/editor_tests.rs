@@ -1084,6 +1084,145 @@ fn loading_document_lifecycle_handles_reload_cancel_and_unsaved_close_guard() {
     assert_eq!(doc.cursor_offset(), 6);
 }
 
+#[test]
+fn auto_close_tags_handles_opening_attributes_void_tags_comments_xml_and_enter_expand() {
+    // 1. Disabled when `auto_close_tags == false`.
+    let mut plain_doc = Document::from_raw_text("tab-tag-off", "a.rs", None, "<div", "rust");
+    plain_doc.set_cursor(plain_doc.len_bytes());
+    plain_doc.insert_typed_text_with_options(">", false);
+    assert_eq!(plain_doc.text(), "<div>");
+
+    // 2. Basic HTML opening tag auto-closes and places cursor between tags; single-step undo works.
+    let mut html_doc = Document::from_raw_text(
+        "tab-tag-html",
+        "index.html",
+        Some(PathBuf::from("index.html")),
+        "<div",
+        "html",
+    );
+    html_doc.apply_indent_config(IndentStyle::Spaces, 2);
+    html_doc.set_cursor(html_doc.len_bytes());
+    html_doc.insert_typed_text_with_options(">", true);
+    assert_eq!(html_doc.text(), "<div></div>");
+    assert_eq!(html_doc.cursor_offset(), 5);
+
+    // Pressing Enter between `<div>|</div>` expands onto an indented inner line.
+    html_doc.insert_newline_auto_indent_with_options(true);
+    assert_eq!(html_doc.text(), "<div>\n  \n</div>");
+    assert_eq!(html_doc.cursor_line_col_1based(), (2, 3));
+
+    // Undo reverts Enter, then reverts the auto-closed `></div>` atomically.
+    assert!(html_doc.undo());
+    assert_eq!(html_doc.text(), "<div></div>");
+    assert!(html_doc.undo());
+    assert_eq!(html_doc.text(), "<div");
+
+    // 3. Attributes (including `>` inside quotes and multiline attributes) and namespaced tags.
+    let mut attr_doc = Document::from_raw_text(
+        "tab-tag-attr",
+        "page.html",
+        Some(PathBuf::from("page.html")),
+        "<svg:g\n  data-cmp=\"a > b\"\n  class=\"hero\"",
+        "html",
+    );
+    attr_doc.set_cursor(attr_doc.len_bytes());
+    attr_doc.insert_typed_text_with_options(">", true);
+    assert_eq!(
+        attr_doc.text(),
+        "<svg:g\n  data-cmp=\"a > b\"\n  class=\"hero\"></svg:g>"
+    );
+
+    // 4. HTML void tags, self-closing tags, comments, DOCTYPE, processing instructions, and
+    //    unclosed attribute quotes do NOT auto-close.
+    for (label, prefix) in [
+        ("html void br", "<br"),
+        ("html void img", "<img src=\"logo.png\""),
+        ("html void input", "<input type=\"text\""),
+        ("self-closing", "<custom-card /"),
+        ("self-closing compact", "<custom-card/"),
+        ("closing tag", "</div"),
+        ("comment", "<!-- comment --"),
+        ("doctype", "<!DOCTYPE html"),
+        ("xml pi", "<?xml version=\"1.0\"?"),
+        ("inside quote", "<div title=\"a"),
+        ("url-like", "<https://example.com"),
+    ] {
+        let mut doc = Document::from_raw_text(
+            "tab-tag-skip",
+            "page.html",
+            Some(PathBuf::from("page.html")),
+            prefix,
+            "html",
+        );
+        doc.set_cursor(doc.len_bytes());
+        doc.insert_typed_text_with_options(">", true);
+        assert_eq!(
+            doc.text(),
+            format!("{prefix}>"),
+            "unexpected auto-close for case '{label}'"
+        );
+    }
+
+    // 5. XML files DO auto-close tags whose names overlap HTML5 void tags (e.g. `<link>`).
+    let mut xml_doc = Document::from_raw_text(
+        "tab-tag-xml",
+        "feed.xml",
+        Some(PathBuf::from("feed.xml")),
+        "<link",
+        "html",
+    );
+    xml_doc.set_cursor(xml_doc.len_bytes());
+    xml_doc.insert_typed_text_with_options(">", true);
+    assert_eq!(xml_doc.text(), "<link></link>");
+    assert_eq!(xml_doc.cursor_offset(), 6);
+
+    // 6. Re-typing `>` immediately before an existing `</div>` does not duplicate the closer.
+    let mut dup_doc = Document::from_raw_text(
+        "tab-tag-dup",
+        "index.html",
+        Some(PathBuf::from("index.html")),
+        "<div</div>",
+        "html",
+    );
+    dup_doc.set_cursor(4);
+    dup_doc.insert_typed_text_with_options(">", true);
+    assert_eq!(dup_doc.text(), "<div></div>");
+    assert_eq!(dup_doc.cursor_offset(), 5);
+}
+
+#[test]
+fn auto_close_tags_completes_closing_tag_on_slash_without_duplicating_balanced_tags() {
+    // Typing `/` after `<` closes the nearest unclosed ancestor tag.
+    let mut doc = Document::from_raw_text(
+        "tab-tag-slash",
+        "index.html",
+        Some(PathBuf::from("index.html")),
+        "<section>\n  <p>Hello\n  <",
+        "html",
+    );
+    doc.set_cursor(doc.len_bytes());
+    doc.insert_typed_text_with_options("/", true);
+    assert_eq!(doc.text(), "<section>\n  <p>Hello\n  </p>");
+
+    // Typing `</` again now closes the outer `<section>`.
+    doc.insert_typed_text_with_options("\n<", true);
+    doc.insert_typed_text_with_options("/", true);
+    assert_eq!(doc.text(), "<section>\n  <p>Hello\n  </p>\n</section>");
+
+    // Already-balanced `<div><|</div>` does not insert a duplicate `</div>`.
+    let mut balanced = Document::from_raw_text(
+        "tab-tag-balanced",
+        "index.html",
+        Some(PathBuf::from("index.html")),
+        "<div><</div>",
+        "html",
+    );
+    balanced.set_cursor(6);
+    balanced.insert_typed_text_with_options("/", true);
+    assert_eq!(balanced.text(), "<div></</div>");
+}
+
+
 
 
 

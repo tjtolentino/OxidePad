@@ -75,3 +75,8 @@
 - Made file and session loading asynchronous with priority on the opened file or active tab so large files no longer freeze OxidePad on launch.
 - Disabled the editor while a file is loading, re-enabled it automatically once ready, and showed loading progress in the status bar.
 - Stored settings, sessions, recovery files, and plugins in the same folder as the app (with automatic one-time migration from `%LOCALAPPDATA%\OxidePad` and read-only folder fallback).
+
+## 2027-01-02
+
+- Added a top-right Pin button with tooltip to toggle keeping the window always on top (per session).
+- Added automatic closing for HTML/XML tags (configurable per language via `auto_close_tags` in syntax TOML files).

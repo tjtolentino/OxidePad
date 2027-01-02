@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, ElementId, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, SharedString, Size, StatefulInteractiveElement, Styled, div, px, svg,
+    AnyElement, AppContext, Context, ElementId, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, Render, SharedString, Size, StatefulInteractiveElement, Styled, Window,
+    div, px, svg,
 };
 
 use crate::editor::IndentStyle;
@@ -13,6 +15,7 @@ use crate::ui::indent_popover::PRESET_INDENT_SPACES;
 use crate::ui::workspace::OxideWorkspace;
 
 const NOTEPAD_GLYPH_SVG: &[u8] = include_bytes!("../../assets/oxidepad_glyph.svg");
+const PIN_GLYPH_SVG: &[u8] = include_bytes!("../../assets/pin_glyph.svg");
 const PRESET_FONT_SIZES: &[u32] = &[10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32];
 const PRESET_ZOOM_LEVELS: &[u16] = &[50, 75, 100, 125, 150, 200, 250, 300];
 
@@ -53,11 +56,40 @@ impl ActiveSubmenu {
     }
 }
 
+struct MenuBarTooltip {
+    text: SharedString,
+    palette: ThemePalette,
+}
+
+impl Render for MenuBarTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(4.0))
+            .bg(self.palette.elevated_bg)
+            .border_1()
+            .border_color(self.palette.border)
+            .text_size(px(11.0))
+            .text_color(self.palette.text_primary)
+            .shadow_md()
+            .whitespace_nowrap()
+            .child(self.text.clone())
+    }
+}
+
 pub fn render_menu_bar(
     open_menu: Option<ActiveMenu>,
+    always_on_top: bool,
     palette: ThemePalette,
     cx: &mut Context<OxideWorkspace>,
 ) -> impl IntoElement {
+    let pin_tooltip: SharedString = if always_on_top {
+        "Unpin window (Always on top)".into()
+    } else {
+        "Pin window on top".into()
+    };
+
     div()
         .flex()
         .items_center()
@@ -89,6 +121,67 @@ pub fn render_menu_bar(
         .child(menu_trigger("Edit", ActiveMenu::Edit, open_menu, palette, cx))
         .child(menu_trigger("View", ActiveMenu::View, open_menu, palette, cx))
         .child(menu_trigger("Help", ActiveMenu::Help, open_menu, palette, cx))
+        .child(div().flex_1())
+        .child(
+            div()
+                .id("pin-window-button")
+                .group("pin-window-button")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(26.0))
+                .h(px(24.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(if always_on_top {
+                    palette.accent
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .bg(if always_on_top {
+                    palette.accent_soft
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .cursor_pointer()
+                .hover(move |s| {
+                    s.bg(if always_on_top {
+                        palette.accent_soft
+                    } else {
+                        palette.tab_hover_bg
+                    })
+                })
+                .tooltip_show_delay(Duration::from_millis(250))
+                .tooltip(move |_window, cx| {
+                    let text = pin_tooltip.clone();
+                    cx.new(move |_| MenuBarTooltip { text, palette }).into()
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|ws, _, _window, cx| {
+                        cx.stop_propagation();
+                        ws.close_menus(cx);
+                        ws.toggle_always_on_top(cx);
+                    }),
+                )
+                .child(
+                    svg()
+                        .data(PIN_GLYPH_SVG)
+                        .size(px(14.0))
+                        .text_color(if always_on_top {
+                            palette.accent
+                        } else {
+                            palette.text_secondary
+                        })
+                        .group_hover("pin-window-button", move |s| {
+                            s.text_color(if always_on_top {
+                                palette.accent
+                            } else {
+                                palette.text_primary
+                            })
+                        }),
+                ),
+        )
 }
 
 fn menu_trigger(

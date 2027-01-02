@@ -1,6 +1,6 @@
 [package]
 name = "oxidepad"
-version = "27.1.1"
+version = "27.1.2"
 edition = "2024"
 default-run = "oxidepad"
 authors = ["tjtolentino"]

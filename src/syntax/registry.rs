@@ -132,6 +132,11 @@ impl SyntaxRegistry {
             .unwrap_or((IndentStyle::Tabs, DEFAULT_INDENT_SPACES))
     }
 
+    /// Returns whether automatic HTML/XML tag closing is enabled for `syntax_id`.
+    pub fn auto_close_tags_for(&self, syntax_id: &str) -> bool {
+        self.get(syntax_id).is_some_and(|m| m.auto_close_tags())
+    }
+
     pub fn available_syntaxes(&self) -> Vec<SyntaxInfo> {
         self.ordered_ids
             .iter()

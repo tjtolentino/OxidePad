@@ -411,3 +411,44 @@ fn bundled_syntax_plugins_load_indent_settings_and_default_missing_to_tabs() {
     assert_eq!(custom_reg.default_indent_for("aliases"), (IndentStyle::Spaces, 3));
 }
 
+#[test]
+fn syntax_plugins_configure_auto_close_tags_flag_only_where_enabled() {
+    let mut reg = SyntaxRegistry::new_plain_only();
+    reg.load_plugins_dir(Path::new("plugins/syntax"));
+
+    // Built-in Plain Text and non-markup languages default to disabled.
+    assert!(!reg.auto_close_tags_for("plain"));
+    assert!(!reg.auto_close_tags_for("unknown"));
+    assert!(reg.auto_close_tags_for("html"));
+
+    for syn in reg.available_syntaxes() {
+        let expected = syn.id == "html";
+        assert_eq!(
+            reg.auto_close_tags_for(&syn.id),
+            expected,
+            "unexpected auto_close_tags default for syntax '{}'",
+            syn.id
+        );
+    }
+
+    // Custom TOML plugins can opt in or omit the flag (defaulting to false).
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        temp.path().join("custom_xml.toml"),
+        "id = \"custom_xml\"\nname = \"Custom XML\"\nextensions = [\"cxml\"]\nauto_close_tags = true\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("custom_plain.toml"),
+        "id = \"custom_plain\"\nname = \"Custom Plain\"\nextensions = [\"cpl\"]\n",
+    )
+    .unwrap();
+
+    let mut custom_reg = SyntaxRegistry::new_plain_only();
+    assert_eq!(custom_reg.load_plugins_dir(temp.path()), 2);
+    assert!(custom_reg.load_warnings.is_empty());
+    assert!(custom_reg.auto_close_tags_for("custom_xml"));
+    assert!(!custom_reg.auto_close_tags_for("custom_plain"));
+}
+
+

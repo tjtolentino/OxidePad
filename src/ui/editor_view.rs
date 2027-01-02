@@ -1477,7 +1477,11 @@ impl EditorView {
         if self.is_disabled() {
             return;
         }
-        self.active_doc_mut().insert_newline_auto_indent();
+        let auto_close_tags = self
+            .syntax_registry
+            .auto_close_tags_for(&self.active_doc().syntax_id);
+        self.active_doc_mut()
+            .insert_newline_auto_indent_with_options(auto_close_tags);
         self.notify_edit(window, cx);
     }
 
@@ -1964,6 +1968,9 @@ impl EntityInputHandler for EditorView {
         if self.is_disabled() {
             return;
         }
+        let auto_close_tags = self
+            .syntax_registry
+            .auto_close_tags_for(&self.active_doc().syntax_id);
         let doc = self.active_doc_mut();
         let target = range_utf16
             .as_ref()
@@ -1971,7 +1978,7 @@ impl EntityInputHandler for EditorView {
             .or_else(|| doc.marked_range.clone())
             .unwrap_or_else(|| doc.selected_range());
         if doc.marked_range.is_none() && target == doc.selected_range() {
-            doc.insert_typed_text(new_text);
+            doc.insert_typed_text_with_options(new_text, auto_close_tags);
         } else {
             doc.replace_byte_range(target, new_text);
         }

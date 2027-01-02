@@ -3,6 +3,7 @@ name = "HTML / XML"
 extensions = ["html", "htm", "xml", "svg", "xhtml"]
 indent_style = "spaces"
 indent_spaces = 2
+auto_close_tags = true
 block_comment_start = "<!--"
 block_comment_end = "-->"
 
